@@ -279,3 +279,102 @@ def test_ai_first_judges_the_authorization_card_before_the_program_confirms(monk
     finally:
         dola_responder.apply_settings({})
     assert any("授权卡" in k.get("situation", "") for k in seen)
+
+
+def test_authorization_card_pointing_to_web_followup_does_not_fabricate_video_ability(monkeypatch, tmp_path):
+    """2026-12-21 实测：普通「确认生成」无 chat_ability 时，授权卡确认必须以隐藏 _web_followup 重发，
+    不能凭空造 ability_type=17 或重复附隐藏图片（否则触发二次参数确认并让豆包改走 image_search）。"""
+    no_ai(monkeypatch)
+    monkeypatch.setattr(doubao_gen.config, "DOUBAO_CONFIRM_MATERIAL_AUTH", True)
+    reference = tmp_path / "ref.jpg"
+    reference.write_bytes(b"jpg")
+    uploaded = {"uri": "tos-cn-i-a9rns2rl98/real_portrait.jpg", "image_ori": {"width": 1, "height": 1}}
+    dp = _FakeDP([(0, CONFIRM, []), (1, AUTH_TEXT, [CARD_BUTTON], AUTH_EXT),
+                  (2, FREE_ACCEPTED, [])], vid_after=2)
+    real_fetch = dp.fetch_single_chain
+
+    def fetch_plain_confirm(*a, **k):
+        chain = real_fetch(*a, **k)
+        if dp.replies:
+            chain["downlink_body"]["pull_singe_chain_downlink_body"]["messages"].append({
+                "message_id": "631",
+                "index_in_conv": 4,
+                "user_type": 1,
+                "ext": {"chat_ability": "{}"},
+                "content_block": [{"content": {"text_block": {"text": "确认生成"}}, "is_finish": True}],
+            })
+        return chain
+
+    dp.fetch_single_chain = fetch_plain_confirm
+    dp.normalize_image_paths = lambda paths: [Path(p) for p in paths]
+    dp.upload_image = lambda *a, **k: dict(uploaded)
+    assert _gen(monkeypatch, tmp_path, dp, reference_image_paths=[str(reference)])["unwatermarked"] is True
+    assert dp.replies == ["确认生成", "确认生成"]
+    assert dp.reply_images == [[], []]
+    sent = dp.reply_payloads[1]
+    assert all(m["message_status"] == 1 for m in sent["messages"])
+    assert "chat_ability" not in sent
+    assert sent["ext"]["creation_btn_rely_info"] == RELY
+    assert sent["option"]["agent_mode"] == 2
+
+
+def test_reference_substitution_error_catches_image_search_and_allows_matching_uploads():
+    uploaded_uri = "tos-cn-i-a9rns2rl98/6b8080cddb034daa8bbdc3ad8ea87fa1.jpg"
+    vid = "v0369cg10004dck6efla0nc7isj5dg00"
+
+    def make_chain(tool_names, ref_uris):
+        uc = {
+            "64755076492964098": {
+                "ref_content": json.dumps({
+                    "ref_images": [{"image_ori": {"uri": u}} for u in ref_uris],
+                }),
+            }
+        }
+        return {
+            "messages": [
+                {
+                    "message_id": "1",
+                    "index_in_conv": 1,
+                    "user_type": 1,
+                    "content_block": [{"content": {"attachment_block": {"attachments": [
+                        {"image": {"uri": uploaded_uri}}
+                    ]}}}],
+                },
+                {
+                    "message_id": "28",
+                    "index_in_conv": 28,
+                    "user_type": 2,
+                    "ext": {
+                        "ai_creation_tool_list": json.dumps([{
+                            "task_id": 64755076492964098,
+                            "tool_name": "image_to_video",
+                            "tool_name_list": tool_names,
+                        }]),
+                        "user_creation": json.dumps(uc),
+                    },
+                    "content_block": [{"content": {"creation_block": {"creations": [
+                        {"id": "64755076492964098", "video": {"vid": vid}, "gen_detail": {"ref_images": []}}
+                    ]}}}],
+                },
+            ]
+        }
+
+    # 豆包偷偷用 image_search 搜来的网图替代：必须拦截
+    bad_chain = make_chain(["image_search"], ["isp-i18n-media/image/0c86cb53aa", "labis/image/6578f854"])
+    err = doubao_gen.reference_substitution_error(bad_chain, vid, {uploaded_uri})
+    assert "image_search" in err and "拦截" in err
+    # 恢复路径不传 uploaded_uris 也能从会话附件中自动提取并拦截
+    assert "image_search" in doubao_gen.reference_substitution_error(bad_chain, vid, has_images=True)
+
+    # 无 image_search 但实际 URI 与上传完全不重合：也拦截
+    mismatch_chain = make_chain([], ["ecom-shop-material/other"])
+    assert "不匹配" in doubao_gen.reference_substitution_error(mismatch_chain, vid, {uploaded_uri})
+
+    # 正常使用了本次上传的参考图 URI：放行
+    good_chain = make_chain([], [uploaded_uri])
+    assert doubao_gen.reference_substitution_error(good_chain, vid, {uploaded_uri}) == ""
+
+    # 纯文生视频（无参考图且会话无附件）：不拦截
+    text_only_chain = {"messages": [bad_chain["messages"][1]]}
+    assert doubao_gen.reference_substitution_error(text_only_chain, vid, set(), has_images=False) == ""
+

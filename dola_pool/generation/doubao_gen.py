@@ -308,7 +308,15 @@ def wants_creation_confirmation(text: str) -> bool:
         r"(?:生成.{0,8}视频|视频.{0,4}生成|(?:发起|开始|启动|提交)(?:这个|这条|该)?生成)" + _NOT_A_VIDEO, value))
 
 
-_REFUSES_VIDEO = r"(?:无法|不能|没办法|不支持).{0,12}(?:(?:生成|导出|发起).{0,6}视频|视频.{0,4}生成)"
+_REFUSES_VIDEO = r"(?:无法|不能|没办法|没法|不支持|暂不支持|没有).{0,16}(?:(?:生成|导出|发起|调用).{0,10}视频|视频.{0,6}(?:生成|执行能力))"
+
+
+def plain_skill_handoff_candidate(text: str) -> bool:
+    """普通助手在催促后仍自称无视频生成能力、且不含会员/付费限制时，可用「确认生成」触发 multi_agent 切入创作代理。"""
+    value = _compact(text)
+    if re.search(r"升级|开通|会员|付费|购买|套餐|充值|订阅", value):
+        return False
+    return bool(re.search(_REFUSES_VIDEO, value) or dola_responder._CANT.search(value))
 
 
 _OFFERS_LAUNCH = r"(?:要不要|是否|需要我|要我|你想|想要).{0,16}(?:出片|发起|开始生成|生成(?:这个|这条|该)?视频(?!提示词))"
@@ -338,6 +346,158 @@ def creation_reference_error(messages: list[dict], has_images: bool) -> str:
         return ""
     return next((reference_failure(m.get("text") or "") for m in reversed(messages)
                  if m.get("bot") and m.get("finished") and reference_failure(m.get("text") or "")), "")
+
+
+def _iter_raw_messages(chain: Any) -> list[dict]:
+    found: dict[str, dict] = {}
+
+    def walk(obj):
+        if isinstance(obj, dict):
+            if "index_in_conv" in obj and "message_id" in obj and isinstance(obj.get("content_block"), list):
+                found[str(obj["message_id"])] = obj
+            for value in obj.values():
+                walk(value)
+        elif isinstance(obj, list):
+            for value in obj:
+                walk(value)
+
+    walk(chain)
+    return sorted(found.values(), key=lambda m: int(m.get("index_in_conv") or 0))
+
+
+def uploaded_reference_uris(chain: Any) -> set[str]:
+    """从会话的用户附件消息中提取本次实际上传的参考图 URI（如 tos-cn-i-...）。"""
+    uris: set[str] = set()
+    for raw in _iter_raw_messages(chain):
+        if str(raw.get("user_type")) == "2":
+            continue
+        for block in raw.get("content_block") or []:
+            if not isinstance(block, dict):
+                continue
+            attachments = ((block.get("content") or {}).get("attachment_block") or {}).get("attachments") or []
+            for att in attachments:
+                uri = str(((att or {}).get("image") or {}).get("uri") or "").strip()
+                if uri:
+                    uris.add(uri)
+    return uris
+
+
+def _extract_ref_uris(obj: Any) -> set[str]:
+    uris: set[str] = set()
+
+    def walk(node):
+        if isinstance(node, dict):
+            uri = node.get("uri")
+            if isinstance(uri, str) and uri.strip():
+                uris.add(uri.strip())
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(obj)
+    return uris
+
+
+def reference_substitution_error(chain: Any, vid: str, uploaded_uris: set[str] | list[str] | None = None, *,
+                                 has_images: bool = False) -> str:
+    """校验出片消息里豆包实际喂给 Seedance 的参考图是否被丢弃或替换为 image_search 网图。
+
+    只在本次任务带了参考图（uploaded_uris 或 has_images）且回包包含结构化工具/创作元数据时生效，
+    缺失元数据的精简回包不误报。
+    """
+    expected = {str(u).strip() for u in (uploaded_uris or ()) if str(u or "").strip()}
+    if not expected:
+        expected = uploaded_reference_uris(chain)
+    if not expected and not has_images:
+        return ""
+    if not vid:
+        return ""
+
+    target_raw = None
+    creation_ids: set[str] = set()
+    gen_detail_uris: set[str] = set()
+    for raw in _iter_raw_messages(chain):
+        if str(raw.get("user_type")) != "2":
+            continue
+        for block in raw.get("content_block") or []:
+            if not isinstance(block, dict):
+                continue
+            creations = ((block.get("content") or {}).get("creation_block") or {}).get("creations") or []
+            for item in creations:
+                if not isinstance(item, dict):
+                    continue
+                item_vid = str(((item.get("video") or {}).get("vid")) or "").strip()
+                if item_vid == str(vid):
+                    target_raw = raw
+                    if item.get("id") is not None:
+                        creation_ids.add(str(item["id"]))
+                    gd = item.get("gen_detail")
+                    if isinstance(gd, dict):
+                        gen_detail_uris |= _extract_ref_uris(gd.get("ref_images"))
+    if target_raw is None:
+        return ""
+
+    ext = target_raw.get("ext") if isinstance(target_raw.get("ext"), dict) else {}
+    tool_list_raw = ext.get("ai_creation_tool_list")
+    if isinstance(tool_list_raw, str):
+        try:
+            tool_list = json.loads(tool_list_raw)
+        except (ValueError, TypeError):
+            tool_list = []
+    elif isinstance(tool_list_raw, list):
+        tool_list = tool_list_raw
+    else:
+        tool_list = []
+
+    used_image_search = False
+    for record in tool_list if isinstance(tool_list, list) else []:
+        if not isinstance(record, dict):
+            continue
+        rec_id = str(record.get("task_id") or "")
+        if creation_ids and rec_id and rec_id not in creation_ids:
+            continue
+        names = record.get("tool_name_list") or []
+        if isinstance(names, list) and any(str(n).lower() == "image_search" for n in names):
+            used_image_search = True
+
+    uc_raw = ext.get("user_creation")
+    if isinstance(uc_raw, str):
+        try:
+            uc_map = json.loads(uc_raw)
+        except (ValueError, TypeError):
+            uc_map = {}
+    elif isinstance(uc_raw, dict):
+        uc_map = uc_raw
+    else:
+        uc_map = {}
+
+    actual_uris: set[str] = set(gen_detail_uris)
+    if isinstance(uc_map, dict):
+        entries = ([uc_map[cid] for cid in creation_ids if cid in uc_map]
+                   if creation_ids and any(cid in uc_map for cid in creation_ids)
+                   else list(uc_map.values()))
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            ref_content = entry.get("ref_content")
+            if isinstance(ref_content, str) and ref_content.strip():
+                try:
+                    ref_content = json.loads(ref_content)
+                except (ValueError, TypeError):
+                    ref_content = None
+            if isinstance(ref_content, dict):
+                actual_uris |= _extract_ref_uris(ref_content.get("ref_images"))
+                actual_uris |= _extract_ref_uris(ref_content.get("ref_resources"))
+
+    if expected and actual_uris and actual_uris.isdisjoint(expected):
+        if used_image_search:
+            return "豆包未绑定上传的参考图，改为联网搜图（image_search）替代生成，已拦截交付"
+        return "豆包实际用于生成的参考图与本次上传素材不匹配，已拦截交付"
+    if used_image_search and (not expected or not actual_uris or not actual_uris.issubset(expected)):
+        return "豆包生成过程中触发了联网搜图（image_search）替代参考图，已拦截交付"
+    return ""
 
 
 def video_ratio_error(video_model: str, ratio: str | None) -> str:
@@ -521,8 +681,15 @@ def _reply(dp, session, ctx, headers, conversation_id: str, text: str = CONFIRM_
     except Exception as exc:
         raise TimeoutError(f"豆包确认前读取原会话失败（{type(exc).__name__}），保留原会话核对，未重复提交") from None
     if button_ext:
-        skill = bool(model)
-        hook = _hidden_resend(_keep_reply_text(dp, text) if model else None, ability=ability, extra_ext=button_ext)
+        if ability:
+            skill = bool(model)
+            hook = _hidden_resend(_keep_reply_text(dp, text) if model else None, ability=ability, extra_ext=button_ext)
+        else:
+            # 卡片指向普通回话（如 _web_followup 发出的「确认生成」，原消息无 chat_ability）时，
+            # 照原消息以隐藏 _web_followup + creation_btn_rely_info 重发：不凭空构造 ability_type=17，
+            # 也不重复附带隐藏参考图消息，避免触发二次参数确认导致豆包丢弃原图改走 image_search。
+            skill, images = False, []
+            hook = _hidden_resend(_web_followup(dp), ability=None, extra_ext=button_ext)
     else:
         skill, images, hook = False, [], _web_followup(dp)
     result = dp.submit_chat_completion(
@@ -1044,6 +1211,7 @@ def generate_doubao_video(
         failure_seen: tuple = (None, 0)
         creation_confirmation = False
         video_pushed = False      # 已要求普通助手直接生成视频
+        skill_handoff = False     # 催促后普通助手仍自称无法生成视频时，已用「确认生成」尝试切入创作代理
         plain_pushes = 0          # 普通助手只给文字时已催过几次（AI 优先最多两次：AI 一次 + AI 换说法一次）
         authorized = False
         responder = dola_responder.DialogueResponder(
@@ -1211,6 +1379,17 @@ def generate_doubao_video(
                             _emit_note_text(on_poll, f"豆包：普通对话只给了提示词，已要求直接生成视频：{push}")
                             continue
                         if video_pushed:
+                            if not skill_handoff and plain_skill_handoff_candidate(text):
+                                mismatch = confirm_mismatch(text, duration=duration, model_display=display, ratio=ratio)
+                                if mismatch:
+                                    raise UpstreamReplyError("参数不符", mismatch, generation_started=False,
+                                                             allow_account_retry=False)
+                                _reply(dp, session, ctx, headers, conversation_id,
+                                       model=upstream_model, duration=duration, ratio=ratio)
+                                skill_handoff = True
+                                responder.note(text, CONFIRM_REPLY)
+                                _emit_note_text(on_poll, "豆包：普通助手仍未切入视频创作，已发送「确认生成」触发创作代理")
+                                continue
                             raise VideoSkillUnavailableError(
                                 f"{account} 已要求豆包直接生成视频，仍由普通对话助手回复，未进入视频创作。上游原文：{text[:1000]}")
                         # 普通助手以提问收尾（例如问要不要发起生成）：先请 AI 判断，只代答一次；
@@ -1319,8 +1498,11 @@ def generate_doubao_video(
         models = video_models(chain)
         video_model = next((raw for raw in models
                             if str((json.loads(raw).get("vid") or json.loads(raw).get("video_id") or "")) == str(vid)), "")
+        expected_uris = {str(img.get("uri") or "").strip() for img in images if isinstance(img, dict) and img.get("uri")}
+        sub_error = reference_substitution_error(chain, vid, expected_uris, has_images=bool(images))
         validation_error = "; ".join(filter(None, (
             f"参考图未用于生成：{reference_error}" if reference_error else "",
+            sub_error,
             video_ratio_error(video_model, ratio))))
         policy, req_unwm = video_link.resolve_policy(model, requested=delivery_policy,
                                                      require_unwatermarked=require_unwatermarked)
@@ -1461,7 +1643,10 @@ def fetch_conversation_video(cookie_state_path, conversation_id: str, *, proxy: 
             from dola_pool.dialogue.work_reply import video_models
             vm = next((raw for raw in video_models(chain)
                        if str(json.loads(raw).get("vid") or json.loads(raw).get("video_id") or "") == vid), "")
+            sub_error = reference_substitution_error(
+                chain, vid, has_images=bool(reference_count or any(m.get("references") for m in msgs if not m["bot"])))
             errors = [f"参考图未用于生成：{reference_error}" if reference_error else "",
+                      sub_error,
                       video_ratio_error(vm, ratio)]
             if policy == "link_only":
                 try:

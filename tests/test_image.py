@@ -16,10 +16,11 @@ from dola_pool.generation import sites
 
 
 @pytest.fixture(autouse=True)
-def _stubs():
+def _stubs(monkeypatch):
     v = types.ModuleType("dola_pool.automation.video_worker_ui")
     for exc in ("AccountLimitedError", "CreditInsufficientError",
-                "LoginExpiredError", "RiskControlError", "SendFailedError"):
+                "LoginExpiredError", "RiskControlError", "SendFailedError",
+                "SubmissionUnconfirmedError"):
         setattr(v, exc, type(exc, (Exception,), {}))
 
     async def _gen(*_a, **_k):
@@ -27,7 +28,7 @@ def _stubs():
 
     v.generate_video = _gen
     v.resume_video = _gen
-    sys.modules["dola_pool.automation.video_worker_ui"] = v
+    monkeypatch.setitem(sys.modules, "dola_pool.automation.video_worker_ui", v)
     yield
 
 
@@ -249,3 +250,163 @@ def test_pool_image_without_site_accounts(tmp_path, monkeypatch):
     bp = _pool(tmp_path, monkeypatch, doubao=())
     with pytest.raises(RuntimeError, match="没有能生图的豆包号"):
         _run(bp.generate_image("猫", "doubao-seedream-5.0-pro"))
+
+
+def test_pool_image_round_robin_sequential_and_concurrent(tmp_path, monkeypatch):
+    import threading
+    import time
+    from dola_pool.generation import image_gen
+
+    accounts = ("db1", "db2", "db3", "db4")
+    bp = _pool(tmp_path, monkeypatch, dola=("acc1",), doubao=accounts)
+    picked = []
+    tried_events = []
+
+    def fake(**k):
+        picked.append(k["account"])
+        return {"images": [{"local_path": f"{k['account']}.png"}], "account": k["account"], "model": k["model"]}
+
+    monkeypatch.setattr(image_gen, "generate_image", fake)
+
+    # 顺序调用 9 次：4 个号应严格轮询（3, 2, 2, 2）
+    for _ in range(9):
+        _run(bp.generate_image(
+            "猫",
+            "doubao-seedream-5.0-flash",
+            on_account_try=lambda acc, tried: tried_events.append((acc, tried)),
+        ))
+    assert picked[:4] == ["db1", "db2", "db3", "db4"]
+    assert picked[4:8] == ["db1", "db2", "db3", "db4"]
+    assert picked[8] == "db1"
+    assert tried_events[0] == ("db1", ["db1"])
+
+    # 并发调用 6 次：应优先铺满 4 个空闲号，再均匀复用
+    conc_picked = []
+    lock = threading.Lock()
+
+    def slow_fake(**k):
+        time.sleep(0.05)
+        with lock:
+            conc_picked.append(k["account"])
+        return {"images": [{"local_path": f"{k['account']}.png"}], "account": k["account"], "model": k["model"]}
+
+    monkeypatch.setattr(image_gen, "generate_image", slow_fake)
+
+    async def burst():
+        bp.set_max_concurrency(0)
+        await asyncio.gather(*[bp.generate_image("狗", "doubao-seedream-5.0-flash") for _ in range(6)])
+
+    _run(burst())
+    counts = {name: conc_picked.count(name) for name in accounts}
+    assert max(counts.values()) - min(counts.values()) <= 1
+    assert sum(counts.values()) == 6
+
+
+def test_store_isolates_image_tasks_from_video_queues_and_stats(tmp_path):
+    from dola_pool.tasks.store import TaskStore
+
+    st = TaskStore(str(tmp_path / "tasks.db"))
+    k = st.create_key("client", daily_limit=1)
+    kh = st.hash_api_key(k["key"])
+
+    # 创建并跑完 1 条生图任务（不占视频 daily_limit，不污染视频队列/统计）
+    st.create(
+        "img_1", "doubao-seedream-5.0-flash", "画一只猫", "16:9", 0,
+        api_key_hash=kh, api_key_name="client", daily_limit=1, max_pending=1,
+        execution_mode="image", task_type="image",
+    )
+    st.update("img_1", status="processing", account="db1", started_at=100.0)
+    assert st.pending_task_count() == 0
+    assert st.recoverable_tasks() == []
+    assert st.recoverable_queued_tasks() == []
+    assert st.busy_account_ids() == {"db1"}
+    assert st.queue_progress(created_at=None, duration=None)["running"] == 0
+    assert st.stale_pending_tasks(stale_seconds=0, wait_cap_seconds=0) == {"stuck": [], "waiting": [], "orphans": []}
+    assert st.claim("db2") is None
+
+    # 重启恢复：生图任务直接标 failed，不回退 queued
+    recovered = st.recover_runtime_jobs()
+    assert recovered == ["img_1"]
+    img_row = st.get("img_1")
+    assert img_row["status"] == "failed" and "生图任务" in img_row["error"]
+
+    # 完成 1 条生图任务（也不占视频统计 / 视频管理 / 自动超分 / 云转存）
+    st.create(
+        "img_2", "doubao-seedream-5.0-flash", "画一只狗", "1:1", 0,
+        api_key_hash=kh, api_key_name="client", daily_limit=1, max_pending=1,
+        execution_mode="image", task_type="image",
+    )
+    st.update(
+        "img_2", status="completed", account="db2",
+        video_url="http://127.0.0.1:8002/videos/img_2.png",
+        upscale_auto=1, started_at=100.0, finished_at=110.0,
+    )
+    assert st.auto_upscale_pending() == []
+    assert st.storage_pending(since=0) == []
+    assert st.video_stats() == {"total": 0, "available": 0}
+    assert st.key_usage(kh)["total"] == 0
+    assert st.stats()["today_completed"] == 0
+    assert st.stats()["today_failed"] == 0
+    assert st.search_tasks("", 50, status="completed", task_type="video") == []
+
+    # 但任务列表（recent_tasks / search_tasks 无 task_type）必须包含生图任务
+    recent_ids = {r["id"] for r in st.recent_tasks(50)}
+    assert {"img_1", "img_2"} <= recent_ids
+    assert {r["id"] for r in st.search_tasks("狗", 50)} == {"img_2"}
+
+    # 视频任务依然正常受 daily_limit / max_pending 约束
+    st.create(
+        "video_1", "doubao-seedance-2.0-mini", "猫跑", "16:9", 5,
+        api_key_hash=kh, api_key_name="client", daily_limit=1, max_pending=1,
+    )
+    assert st.pending_task_count() == 1
+    assert st.key_usage(kh)["total"] == 1
+    assert [r["id"] for r in st.waiting_unassigned()] == ["video_1"]
+
+
+def test_task_ui_renders_image_rows_without_video_controls():
+    import shutil
+    import subprocess
+    if not shutil.which("node"):
+        pytest.skip("node not installed")
+    html_path = Path(__file__).resolve().parents[1] / "web" / "index.html"
+    script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+function extractFn(name) {
+  const s = html.indexOf('function ' + name + '(');
+  if (s < 0) throw new Error('missing ' + name);
+  const p = html.indexOf(')', s);
+  let i = html.indexOf('{', p), d = 0;
+  for (; i < html.length; i++) {
+    if (html[i] === '{') d++;
+    else if (html[i] === '}') { d--; if (d === 0) return html.slice(s, i + 1); }
+  }
+  throw new Error('unterminated ' + name);
+}
+const sandbox = {
+  esc: (v) => String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;'),
+  upscaleCell: () => '<UPSCALE>',
+  deliveryBadge: () => '',
+  watermarkBadge: () => '',
+  quotaClaimBadge: () => '',
+  sourceDetailLine: () => '',
+};
+vm.createContext(sandbox);
+vm.runInContext(extractFn('taskVideoCell'), sandbox);
+const cell = sandbox.taskVideoCell({
+  id: 'img_abc123', task_type: 'image', mode: 'image',
+  video_url: 'http://127.0.0.1:8002/videos/img_abc123.png',
+  video_width: 2048, video_height: 2048, status: 'completed',
+});
+assert(cell.includes('previewImage'), 'must use previewImage');
+assert(!cell.includes('playVideo'), 'must not use playVideo');
+assert(!cell.includes('<UPSCALE>'), 'must not render upscale button');
+assert(cell.includes('2048×2048'), 'must display image dimensions');
+console.log('OK');
+"""
+    proc = subprocess.run(["node", "-e", script, str(html_path)], capture_output=True, text=True, check=True)
+    assert proc.stdout.strip() == "OK"
+

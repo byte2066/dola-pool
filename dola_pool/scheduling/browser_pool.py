@@ -258,6 +258,8 @@ class BrowserPool:
         self._locks: dict[str, asyncio.Lock] = {}
         self._activities = {}
         self._phases = {}
+        self._image_rr_seq: dict[str, int] = {}
+        self._image_pick_seq: int = 0
         self._upload_routes = {}
         self._work_suspect: dict[str, float] = {}   # 工作模式发出后结果不明的号 → 时间
         self._browser_probe_lock = asyncio.Lock()
@@ -2359,8 +2361,9 @@ class BrowserPool:
     async def generate_image(self, prompt: str, model: str, *, ratio: str | None = None,
                              size: str | None = None, n: int | None = None,
                              reference_image_paths: list[str] | None = None,
-                             max_attempts: int = 3, deadline: float | None = None) -> dict:
-        """生图（只接豆包）：挑豆包的纯 API 号，失败换号（最多 max_attempts 个号）。
+                             max_attempts: int = 3, deadline: float | None = None,
+                             on_account_try=None) -> dict:
+        """生图（只接豆包）：按均匀轮询挑豆包的纯 API 号，失败换号（最多 max_attempts 个号）。
 
         生图额度和视频点数是否共用还没实测清楚，所以**不记视频点数、不按点数分组挑号**：
         只跳过风控 / 待激活 / 异常 / 调度关闭 / 出口限流中 / 正在出片（同号互斥）的号。
@@ -2388,9 +2391,23 @@ class BrowserPool:
                 if not free:
                     await asyncio.sleep(WAIT_FREE_ACCOUNT_STEP)      # 能接的号都在出片：等一会儿再挑
                     continue
+                # 均匀轮询：优先派给本进程内最久未被派过生图的号；
+                # 启动后尚未派过的号按 last_used_at 升序、再按账号名打破平局。
+                free.sort(key=lambda a: (
+                    self._image_rr_seq.get(a["name"], 0),
+                    float(a.get("last_used_at") or 0),
+                    a["name"],
+                ))
                 account = free[0]["name"]
+                self._image_pick_seq += 1
+                self._image_rr_seq[account] = self._image_pick_seq
                 async with self._use_account(account, "generating"):
                     tried.append(account)
+                    if on_account_try is not None:
+                        try:
+                            on_account_try(account, list(tried))
+                        except Exception:  # noqa: BLE001
+                            pass
                     probe = await self.probe_hello_async(account)
                     if not probe.get("ok"):
                         last_err = RuntimeError(f"{account} 派单前探测没过：{probe.get('reason') or probe.get('status')}")

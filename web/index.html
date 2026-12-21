@@ -5238,12 +5238,14 @@ async function loadTasks(){
   selPrune('tasks',r.tasks.filter(t=>!running(t)).map(t=>t.id));
   const rows=r.tasks.map(t=>[
     selBox('tasks',t.id,running(t),running(t)?'还在排队/生成中，不能删除':''),
-    '<span class="tiny" title="'+esc(t.id)+'">'+t.id.replace('video_','').slice(0,10)+'</span>',
+    '<span class="tiny" title="'+esc(t.id)+'">'+t.id.replace(/^(video|img)_/,'').slice(0,10)+'</span>',
     '<span class="prompt" translate="no" title="'+esc(t.prompt||'')+'">'+esc(t.prompt||'')+'</span>'
       +'<button class="btn" style="margin-left:6px" onclick="openPrompt(\''+esc(t.id)+'\')">查看</button>',
     refCell(t)+(t.reference_source==='ai_generated'?'<div class="tiny task-source" title="调用方已声明参考图人物完全由 AI 生成；提交时附加来源说明">AI 素材</div>':''),
     accChain(t),
-    (t.duration||10)+'秒'+(Number(t.video_count)>1?' × '+t.video_count:'')+(t.mode?'<div class="tiny">'+esc(t.mode)+'</div>':''),
+    (t.task_type==='image'||t.mode==='image')
+      ?('<span class="badge b-gray">图片</span>'+(t.ratio&&t.ratio!=='auto'?'<div class="tiny" translate="no">'+esc(t.ratio)+'</div>':''))
+      :((t.duration||10)+'秒'+(Number(t.video_count)>1?' × '+t.video_count:'')+(t.mode?'<div class="tiny">'+esc(t.mode)+'</div>':'')),
     t.status==='failed'
       ?'<button type="button" class="badge b-red st-btn" aria-haspopup="menu" aria-expanded="false" data-id="'+esc(t.id)+'"'
         +' onclick="toggleTaskMenu(this,event)" onkeydown="taskMenuBtnKey(event,this)">失败'
@@ -5259,7 +5261,7 @@ async function loadTasks(){
       :((t.recover_state||t.upstream_note||queueNote(t)||t.retry_of)?'':'<span class="tiny">—</span>'))
   ]);
   q('#tasksTable').innerHTML=table(
-    [selAllBox('tasks'),'ID','提示词','参考图','账号','时长','状态','耗时','创建时间','视频','报错/备注'],rows);
+    [selAllBox('tasks'),'ID','提示词','参考图','账号','时长 / 类型','状态','耗时','创建时间','结果','报错/备注'],rows);
   mountThumbnails();
   selUpdate('tasks');
 }
@@ -5313,7 +5315,15 @@ function mountThumbnails(){
 function showThumb(id,index){
   thumbList=refThumbs(TASK_MAP[id]||{});
   if(!thumbList[index])return;
+  const h=q('#thumbModal h2');if(h)h.textContent='参考图';
+  q('#thumbPrev').style.display='';q('#thumbNext').style.display='';q('#thumbPosition').style.display='';
   thumbIndex=index;show('thumbModal');stepThumb(0);
+}
+function previewImage(url){
+  const h=q('#thumbModal h2');if(h)h.textContent='图片预览';
+  const img=q('#thumbImg');img.src=url;img.alt='生成图片';
+  q('#thumbPrev').style.display='none';q('#thumbNext').style.display='none';q('#thumbPosition').style.display='none';
+  show('thumbModal');
 }
 function stepThumb(delta){
   thumbIndex+=delta;
@@ -5328,7 +5338,9 @@ function stepThumb(delta){
 
 function openPrompt(id){
   const t=TASK_MAP[id]||{};
-  q('#promptMeta').innerHTML=esc(id)+' · '+esc(pubModel(t.model))+' · '+(t.duration||10)+'秒 · '
+  const isImg=t.task_type==='image'||t.mode==='image';
+  const spec=isImg?('图片'+(t.ratio&&t.ratio!=='auto'?' ('+esc(t.ratio)+')':'')):((t.duration||10)+'秒');
+  q('#promptMeta').innerHTML=esc(id)+' · '+esc(pubModel(t.model))+' · '+spec+' · '
     +(t.api_key_name?('客户 '+noTr(t.api_key_name)):'');
   q('#promptBody').textContent=(t.prompt&&String(t.prompt).length)?t.prompt:'（空提示词）';
   q('#promptCopyBtn').textContent='复制';
@@ -5350,6 +5362,12 @@ function quotaClaimBadge(t){
 function taskVideoCell(t){
   let videos=[];try{videos=JSON.parse(t.work_video_results||'[]');}catch(e){}
   if(!videos.length&&t.video_url)videos=[{video_url:t.video_url}];
+  if(t.task_type==='image'||t.mode==='image'){
+    if(!videos.length)return '—';
+    const links=videos.map((v,i)=>'<div class="video-wrap"><a href="'+esc(v.video_url)+'" target="_blank">打开'+(videos.length>1?' '+(i+1):'')+'</a><button type="button" class="btn" onclick="previewImage(&quot;'+esc(v.video_url)+'&quot;)">预览</button></div>').join('');
+    const dims=(t.video_width&&t.video_height)?'<div class="tiny" translate="no">'+esc(String(t.video_width))+'×'+esc(String(t.video_height))+'</div>':'';
+    return links+dims;
+  }
   const noRelay=t.delivery_policy==='link_only';
   const tags=[deliveryBadge(t),watermarkBadge(t),quotaClaimBadge(t)].filter(Boolean).join(' ');
   const tagLine=tags?'<div style="margin-top:4px">'+tags+'</div>':'';

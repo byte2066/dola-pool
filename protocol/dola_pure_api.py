@@ -1682,7 +1682,7 @@ def pre_handle_audio_attachments(
     return warnings, current_pre_generate_id
 
 
-def pre_handle_image_attachments(
+def pre_handle_image_attachments_with_id(
     session: requests.Session,
     ctx: dict[str, str],
     images: list[dict[str, Any]],
@@ -1690,12 +1690,16 @@ def pre_handle_image_attachments(
     conversation_id: str = "",
     section_id: str = "",
     local_message_id: str = "",
-) -> list[str]:
+    pre_generate_id: str = "",
+) -> tuple[list[str], str]:
     """豆包网页传完图会先登记附件（pre_handle_v2*），identifier 与随后消息里的附件一致。
 
-    不登记的图会进会话，但创作智能体取图时报「图1资源已失效」。登记失败只记警告，不拦提交。
+    新会话首轮用 pre_handle_v2_without_conv 登记时，服务端返回 pre_generate_id；
+    后续参考图与 /chat/completion ext 必须串联同一 pre_generate_id，否则创作代理会丢弃参考图。
+    登记失败只记警告，不拦提交。
     """
     warnings: list[str] = []
+    current_pre_generate_id = pre_generate_id
     for image in images:
         uri = image.get("uri") or ""
         if not uri or uri.startswith("data:"):
@@ -1715,14 +1719,42 @@ def pre_handle_image_attachments(
         else:
             endpoint = "/alice/message/pre_handle_v2_without_conv"
             body = {"uplink_entity": entity, "bot_id": BOT_ID, "local_message_id": local_message_id}
+            if current_pre_generate_id:
+                body["pre_generate_id"] = current_pre_generate_id
         try:
-            dola_api_post_json(session, ctx, endpoint, body, label=endpoint,
-                               referer=f"{BASE}/chat/{conversation_id or ''}")
+            data = dola_api_post_json(session, ctx, endpoint, body, label=endpoint,
+                                      referer=f"{BASE}/chat/{conversation_id or ''}")
+            returned_data = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else {}
+            returned_pgid = str(returned_data.get("pre_generate_id") or "")
+            if returned_pgid:
+                current_pre_generate_id = returned_pgid
             log(f"Registered image attachment: {image.get('name')}")
         except Exception as exc:  # noqa: BLE001
             warning = f"{image.get('name')}: {endpoint} failed: {str(exc).replace(chr(10), ' ')[:300]}"
             warnings.append(warning)
             log(f"WARNING: {warning}")
+    return warnings, current_pre_generate_id
+
+
+def pre_handle_image_attachments(
+    session: requests.Session,
+    ctx: dict[str, str],
+    images: list[dict[str, Any]],
+    *,
+    conversation_id: str = "",
+    section_id: str = "",
+    local_message_id: str = "",
+    pre_generate_id: str = "",
+) -> list[str]:
+    warnings, _ = pre_handle_image_attachments_with_id(
+        session,
+        ctx,
+        images,
+        conversation_id=conversation_id,
+        section_id=section_id,
+        local_message_id=local_message_id,
+        pre_generate_id=pre_generate_id,
+    )
     return warnings
 
 
@@ -1939,8 +1971,10 @@ def build_payload(
     attachment_msg_id = local_message_id or str(uuid.uuid1())
     audios = audios or []
     text_msg_id = str(uuid.uuid4()) if (images or audios) else attachment_msg_id
-    # 2026-12-05 豆包网页首轮：option.collect_id 和 ext.collection_id 都是空串（12-01 时是同一个 uuid）
-    collect_id = "" if (SITE == "doubao" and video_ability) else str(uuid.uuid4())
+    # 2026-12-05 纯文生视频首轮：option.collect_id 和 ext.collection_id 为空串；
+    # 2026-12-21 核验 3.50.6 前端 (s2-submit-node-generate-message)：图文分两条消息发送时
+    # 必须共享同一个 UUID collection_id，否则 Agent-Creation 会丢弃首条参考图附件。
+    collect_id = "" if (SITE == "doubao" and video_ability and not (images or audios)) else str(uuid.uuid4())
     prompt_text = build_prompt_text(prompt, ratio_value, duration) if video_ability else (prompt or "")
     messages: list[dict[str, Any]] = []
     if images or audios:
@@ -2423,9 +2457,12 @@ def submit_chat_completion(
     pre_generate_id = ""
     if SITE == "doubao" and images:
         log("   pre_handle image attachments")
-        pre_handle_warnings.extend(pre_handle_image_attachments(
+        img_warnings, img_pre_generate_id = pre_handle_image_attachments_with_id(
             session, ctx, images, conversation_id=conversation_id, section_id=section_id,
-            local_message_id=local_message_id))
+            local_message_id=local_message_id, pre_generate_id=pre_generate_id)
+        pre_handle_warnings.extend(img_warnings)
+        if img_pre_generate_id:
+            pre_generate_id = img_pre_generate_id
     if audios:
         log("   pre_handle audio attachments")
         audio_warnings, pre_generate_id = pre_handle_audio_attachments(
@@ -2436,6 +2473,7 @@ def submit_chat_completion(
             conversation_id=conversation_id,
             section_id=section_id,
             local_message_id=local_message_id,
+            pre_generate_id=pre_generate_id,
         )
         pre_handle_warnings.extend(audio_warnings)
 

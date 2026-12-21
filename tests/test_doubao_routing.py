@@ -478,3 +478,60 @@ def test_plain_switch_setting_defaults_on_and_saves():
     assert r.normalize({})['plain_switch'] is True
     assert r.normalize({'plain_switch': False})['plain_switch'] is False
     assert r.normalize({'plain_switch': None})['plain_switch'] is True
+
+
+def test_doubao_multi_image_chains_pre_generate_id_and_shares_collection_id(monkeypatch):
+    from protocol import doubao_site
+
+    dp = doubao_site.load()
+    calls = []
+
+    def fake_post(_s, _c, endpoint, body, **_k):
+        calls.append((endpoint, dict(body)))
+        return {'code': 0, 'data': {'pre_generate_id': 'pg-999'}}
+
+    monkeypatch.setattr(dp, 'dola_api_post_json', fake_post)
+    images = [
+        {'name': 'a.jpg', 'uri': 'tos-cn-i-a9rns2rl98/a.jpg', 'width': 640, 'height': 360, 'ext': 'jpg', 'identifier': 'id-a'},
+        {'name': 'b.jpg', 'uri': 'tos-cn-i-a9rns2rl98/b.jpg', 'width': 640, 'height': 360, 'ext': 'jpg', 'identifier': 'id-b'},
+    ]
+    warnings, pgid = dp.pre_handle_image_attachments_with_id(None, {}, images, local_message_id='msg-1')
+    assert warnings == [] and pgid == 'pg-999'
+    assert 'pre_generate_id' not in calls[0][1]
+    assert calls[1][1]['pre_generate_id'] == 'pg-999'
+
+    payload, _, _ = dp.build_payload(images, '写实短剧', {'fp': 't'}, 5, 'seedance_v2.0', '9:16',
+                                     pre_generate_id=pgid, local_message_id='msg-1')
+    assert payload['ext']['pre_generate_id'] == 'pg-999'
+    assert payload['option']['collect_id'] and payload['option']['collect_id'] == payload['ext']['collection_id']
+
+    # 纯文生视频仍保持 collect_id / collection_id 为空串
+    text_only, _, _ = dp.build_payload([], '写实短剧', {'fp': 't'}, 5, 'seedance_v2.0', '9:16')
+    assert text_only['option']['collect_id'] == '' and text_only['ext']['collection_id'] == ''
+
+
+def test_plain_refusal_after_push_triggers_single_confirm_handoff_to_creation(tmp_path, monkeypatch):
+    from dola_pool.dialogue.generation_errors import VideoSkillUnavailableError
+
+    turn1 = '很抱歉，我目前没办法直接生成这段视频。如果你需要，我可以帮你整理提示词。'
+    turn2_refusal = '很抱歉，我当前没有直接调用视频生成并上传参考图生成的执行能力。'
+    dp = _FakeDP([(0, turn1, [], PLAIN), (1, turn2_refusal, [], PLAIN), (2, FREE_ACCEPTED, [])], vid_after=2)
+    result = bounded_gen(monkeypatch, tmp_path, dp)
+    assert result['site'] == 'doubao'
+    assert len(dp.replies) == 2
+    assert dp.replies[0].startswith('请直接调用视频生成功能')
+    assert dp.replies[1] == '确认生成'
+
+    # 切入尝试后仍由普通助手回复：停止并抛 VideoSkillUnavailableError，不循环也不挂超时
+    dp_stuck = _FakeDP([(0, turn1, [], PLAIN), (1, turn2_refusal, [], PLAIN), (2, turn2_refusal, [], PLAIN)])
+    with pytest.raises(VideoSkillUnavailableError):
+        bounded_gen(monkeypatch, tmp_path, dp_stuck)
+    assert len(dp_stuck.replies) == 2 and dp_stuck.replies[1] == '确认生成' and not dp_stuck.downloaded
+
+    # 涉及会员/升级限制时绝不发「确认生成」
+    paid_refusal = '很抱歉，当前账号未开通会员套餐，无法调用视频生成功能，请升级套餐。'
+    dp_paid = _FakeDP([(0, turn1, [], PLAIN), (1, paid_refusal, [], PLAIN)])
+    with pytest.raises(VideoSkillUnavailableError):
+        bounded_gen(monkeypatch, tmp_path, dp_paid)
+    assert len(dp_paid.replies) == 1 and '确认生成' not in dp_paid.replies
+

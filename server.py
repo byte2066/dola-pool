@@ -681,6 +681,8 @@ def _is_work_task(row: dict) -> bool:
 
 def _task_mode(row: dict) -> str:
     """给人看的实际执行方式。老任务存的 auto 按当时的规则换算。"""
+    if (row.get("task_type") or "video") == "image" or row.get("execution_mode") == "image":
+        return "image"
     if _is_work_task(row):
         return "work"
     if (row.get("execution_mode") or "auto") == "auto" and sites.is_doubao_model(row.get("model")) and not row.get("account"):
@@ -2991,19 +2993,92 @@ async def _generate_images(client, raw: dict) -> dict:
                 raise HTTPException(422, str(exc)) from exc
             root, paths = await download_reference_images(refs, job_id)
         started = time.time()
+        stored_refs = [
+            "[data-url]" if isinstance(r, str) and r.startswith("data:") else r
+            for r in refs
+        ]
+        ratio_value = sites.pick_image_ratio(req.ratio, req.size) or "auto"
+        store.create(
+            job_id,
+            req.model,
+            req.prompt,
+            ratio_value,
+            0,
+            reference_images=json.dumps(stored_refs, ensure_ascii=False),
+            api_key_hash=client.get("api_key_hash"),
+            api_key_name=client.get("api_key_name"),
+            execution_mode="image",
+            task_type="image",
+        )
+        store.update(job_id, status="processing", started_at=started)
+
+        def _on_account_try(account_name: str, tried_list: list[str]) -> None:
+            store.update(
+                job_id,
+                account=account_name,
+                attempted_accounts=json.dumps(tried_list, ensure_ascii=False),
+                attempt=len(tried_list),
+            )
+
         try:
-            result = await asyncio.wait_for(pool.generate_image(
-                req.prompt, req.model, ratio=req.ratio, size=req.size, n=req.n,
-                reference_image_paths=paths or None,
-                deadline=time.time() + config.IMAGE_REQUEST_TIMEOUT), timeout=config.IMAGE_REQUEST_TIMEOUT + 60)
+            gen_kwargs = {
+                "ratio": req.ratio,
+                "size": req.size,
+                "n": req.n,
+                "reference_image_paths": paths or None,
+                "deadline": time.time() + config.IMAGE_REQUEST_TIMEOUT,
+            }
+            if _accepts_kwarg(pool.generate_image, "on_account_try"):
+                gen_kwargs["on_account_try"] = _on_account_try
+            result = await asyncio.wait_for(
+                pool.generate_image(req.prompt, req.model, **gen_kwargs),
+                timeout=config.IMAGE_REQUEST_TIMEOUT + 60,
+            )
         except asyncio.TimeoutError:
-            raise HTTPException(504, f"生图超时（{config.IMAGE_REQUEST_TIMEOUT} 秒）")
-        except HTTPException:
+            err_msg = f"生图超时（{config.IMAGE_REQUEST_TIMEOUT} 秒）"
+            store.update(job_id, status="failed", error=err_msg, finished_at=time.time())
+            raise HTTPException(504, err_msg)
+        except HTTPException as exc:
+            store.update(job_id, status="failed", error=str(exc.detail), finished_at=time.time())
             raise
         except Exception as exc:
-            raise HTTPException(502, failure_text.summarize(str(exc))) from exc
+            err_msg = failure_text.summarize(str(exc))
+            store.update(job_id, status="failed", error=err_msg, finished_at=time.time())
+            raise HTTPException(502, err_msg) from exc
+        images = result.get("images") or []
+        first_item = images[0] if images else {}
+        first_path = Path(first_item["local_path"]) if first_item.get("local_path") else None
+        file_url = f"{config.PUBLIC_BASE}/videos/{first_path.name}" if first_path else ""
+        file_size = None
+        if first_path and first_path.exists():
+            try:
+                file_size = first_path.stat().st_size
+            except OSError:
+                file_size = None
+        work_results = ""
+        if len(images) > 1:
+            work_results = json.dumps([
+                {
+                    "video_url": f"{config.PUBLIC_BASE}/videos/{Path(it['local_path']).name}",
+                    "width": it.get("width"),
+                    "height": it.get("height"),
+                }
+                for it in images if it.get("local_path")
+            ], ensure_ascii=False)
+        store.update(
+            job_id,
+            status="completed",
+            account=result.get("account") or None,
+            conversation_id=result.get("conversation_id") or None,
+            video_url=file_url,
+            video_size=file_size,
+            video_width=first_item.get("width"),
+            video_height=first_item.get("height"),
+            work_video_results=work_results,
+            finished_at=time.time(),
+        )
         print(f"[image] {client.get('api_key_name') or ''} {req.model} → {result.get('account')} "
-              f"{len(result.get('images') or [])} 张，{time.time() - started:.1f}s", flush=True)
+              f"{len(images)} 张，{time.time() - started:.1f}s", flush=True)
         return _image_response(result, req.response_format)
     finally:
         if root:
@@ -4089,6 +4164,8 @@ def _task_reference_list(row: dict) -> list[str]:
 
 def _retry_block(row: dict) -> str:
     """失败任务不能重试的原因；能重试返回空串。"""
+    if (row.get("task_type") or "video") == "image":
+        return "生图任务暂不支持从面板重试"
     if row.get("status") != "failed":
         return "只有失败的任务可以重试"
     if row.get("quota_claim_state") == "pending_reconcile":
@@ -4994,13 +5071,13 @@ async def admin_tasks(limit: int | None = None, q: str = "", x_admin_key: str | 
         else:
             task_site = ""
         t["site"] = task_site if task_site in (sites.DOLA, sites.DOUBAO) else sites.site_for_model(t.get("model"))
+        t["task_type"] = t.get("task_type") or "video"
         t["upscale_public_url"] = _upscale_public_url(t)
         t["mode"] = _task_mode(t)
         t["retry_block"] = _retry_block(t) if t.get("status") == "failed" else ""
         _sanitize_task_public(t)   # 剔除签名直链、vid、续签元数据与本地路径
-        # 排队中 / 生成中的任务带上预计耗时（与客户接口的 progress 同一口径：
-        # 同时长近 3 天已完成任务的平均生成耗时，样本不足用兜底表）
-        if t.get("status") in ("queued", "processing"):
+        # 排队中 / 生成中的视频任务带上预计耗时（生图任务为同步短任务，不套用视频 ETA）
+        if t.get("status") in ("queued", "processing") and t["task_type"] != "image":
             t["progress"] = _progress_payload(status=t["status"], created_at=t.get("created_at"),
                                               duration=t.get("duration"))
     # 服务器当前时间：面板用它校正浏览器时钟偏差，实时计时才准
@@ -5014,10 +5091,10 @@ async def admin_videos(limit: int | None = None, q: str = "", x_admin_key: str |
     if limit is None:
         limit = max(config.PANEL_VIDEO_LIMIT, 500) if q.strip() else config.PANEL_VIDEO_LIMIT
     limit = min(max(limit, 1), 2000)
-    rows = store.search_tasks(q, limit, status="completed")
+    rows = store.search_tasks(q, limit, status="completed", task_type="video")
     out = []
     for r in rows:
-        if r.get("status") != "completed":
+        if r.get("status") != "completed" or (r.get("task_type") or "video") == "image":
             continue
         item = dict(r)
         if item.get("video_url"):
@@ -5083,7 +5160,7 @@ async def admin_video_delete(task_id: str, x_admin_key: str | None = Header(defa
     """删除视频文件并同步删除对应的任务记录。"""
     _admin_auth(x_admin_key)
     row = store.get(task_id)
-    if not row or row.get("status") != "completed":
+    if not row or row.get("status") != "completed" or (row.get("task_type") or "video") == "image":
         raise HTTPException(404, "task not found")
     _delete_task_files_and_record(row)
     return {"ok": True, "deleted": task_id}

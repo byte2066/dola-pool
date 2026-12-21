@@ -152,6 +152,8 @@ class TaskStore:
                 # 客户请求的分辨率（720p / 1080p / 2k / 4k）；upscale_auto=1 表示出片后自动超分到它
                 ("requested_resolution", "TEXT"),
                 ("upscale_auto", "INTEGER DEFAULT 0"),
+                # 任务类型：video / image（默认 video，兼容旧库与视频队列）
+                ("task_type", "TEXT DEFAULT 'video'"),
                 # 云存储桶转存（object_storage）：对象路径、交付地址、失败原因、最后一次转存时间
                 ("storage_key", "TEXT"),
                 ("storage_url", "TEXT"),
@@ -258,6 +260,7 @@ class TaskStore:
         "validation_issues": 4000,
         "quota_claim_state": 32,
         "quota_claim_error": 500,
+        "task_type": 16,
     }
 
     @classmethod
@@ -293,8 +296,10 @@ class TaskStore:
         require_unwatermarked=0,
         source_strategy="",
         allow_source_fallback=0,
+        task_type="video",
     ):
         now = time.time()
+        normalized_type = "image" if task_type == "image" else "video"
         try:
             refs = json.loads(reference_images or "[]")
             reference_count = len(refs) if isinstance(refs, list) else None
@@ -310,21 +315,24 @@ class TaskStore:
             "prompt_supplement": prompt_supplement,
             "delivery_policy": delivery_policy,
             "source_strategy": source_strategy or "",
+            "task_type": normalized_type,
         })
         with _LOCK:
-            if max_pending > 0:
+            if max_pending > 0 and normalized_type != "image":
                 pending = self._conn.execute(
-                    "SELECT COUNT(*) FROM tasks WHERE status IN ('queued','processing')"
+                    "SELECT COUNT(*) FROM tasks WHERE status IN ('queued','processing') "
+                    "AND COALESCE(task_type, 'video') != 'image'"
                 ).fetchone()[0]
                 if pending >= max_pending:
                     raise PendingTaskLimitExceeded(
                         f"待处理任务已达到服务上限（{max_pending}）"
                     )
-            if daily_limit > 0 and api_key_hash:
+            if daily_limit > 0 and api_key_hash and normalized_type != "image":
                 day = datetime.date.today().isoformat()
                 used = self._conn.execute(
                     "SELECT COUNT(*) FROM tasks "
-                    "WHERE api_key_hash=? AND date(created_at,'unixepoch','localtime')=?",
+                    "WHERE api_key_hash=? AND COALESCE(task_type, 'video') != 'image' "
+                    "AND date(created_at,'unixepoch','localtime')=?",
                     (api_key_hash, day),
                 ).fetchone()[0]
                 if used >= daily_limit:
@@ -337,8 +345,8 @@ class TaskStore:
                 "conversation_id,deadline_at,last_poll_at,failure_code,reference_images,"
                 "api_key_hash,api_key_name,started_at,finished_at,client_concurrency_limit,"
                 "reference_source,prompt_supplement,execution_mode,requested_mode,video_count,reference_count,"
-                "delivery_policy,require_unwatermarked,source_strategy,allow_source_fallback"
-                ") VALUES (?,?,?,?,?,'queued',?,?,?,NULL,NULL,0,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "delivery_policy,require_unwatermarked,source_strategy,allow_source_fallback,task_type"
+                ") VALUES (?,?,?,?,?,'queued',?,?,?,NULL,NULL,0,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     task_id,
                     clamped["model"],
@@ -364,6 +372,7 @@ class TaskStore:
                     1 if require_unwatermarked else 0,
                     clamped["source_strategy"],
                     1 if allow_source_fallback else 0,
+                    clamped["task_type"],
                 ),
             )
             self._conn.commit()
@@ -383,10 +392,11 @@ class TaskStore:
                 )
 
     def auto_upscale_pending(self) -> list[dict]:
-        """已出片、请求了高分辨率、还没开始超分的任务（跳过严格仅直链任务）。"""
+        """已出片、请求了高分辨率、还没开始超分的任务（跳过严格仅直链任务和生图任务）。"""
         with _LOCK:
             rows = self._conn.execute(
                 "SELECT * FROM tasks WHERE status='completed' AND upscale_auto=1 "
+                "AND COALESCE(task_type, 'video') != 'image' "
                 "AND COALESCE(delivery_policy, '') != 'link_only' "
                 "AND (upscale_status IS NULL OR upscale_status='')").fetchall()
         return [dict(r) for r in rows]
@@ -395,7 +405,8 @@ class TaskStore:
         """服务重启后要接着查的超分任务。"""
         with _LOCK:
             rows = self._conn.execute(
-                "SELECT * FROM tasks WHERE upscale_status IN ('queued','processing')").fetchall()
+                "SELECT * FROM tasks WHERE upscale_status IN ('queued','processing') "
+                "AND COALESCE(task_type, 'video') != 'image'").fetchall()
         return [dict(r) for r in rows]
 
     def get_global_concurrency(self, default: int) -> int:
@@ -593,7 +604,8 @@ class TaskStore:
         with _LOCK:
             rows = self._conn.execute(
                 "SELECT model, account, status, error, started_at, created_at, attempt_history FROM tasks "
-                "WHERE (duration IN (15, 30) OR execution_mode='work') AND created_at>=?", (since,)).fetchall()
+                "WHERE COALESCE(task_type, 'video') != 'image' "
+                "AND (duration IN (15, 30) OR execution_mode='work') AND created_at>=?", (since,)).fetchall()
         out = []
         for r in rows:
             model = str(r["model"] or "").lower().replace("_", "-")
@@ -628,6 +640,7 @@ class TaskStore:
         with _LOCK:
             rows = self._conn.execute(
                 "SELECT * FROM tasks WHERE status IN ('queued','processing') "
+                "AND COALESCE(task_type, 'video') != 'image' "
                 "AND conversation_id IS NOT NULL AND account IS NOT NULL "
                 "ORDER BY created_at"
             ).fetchall()
@@ -646,6 +659,7 @@ class TaskStore:
         with _LOCK:
             rows = self._conn.execute(
                 "SELECT * FROM tasks WHERE status IN ('queued','processing') "
+                "AND COALESCE(task_type, 'video') != 'image' "
                 "AND (conversation_id IS NULL OR account IS NULL OR account='') "
                 "ORDER BY created_at"
             ).fetchall()
@@ -654,7 +668,8 @@ class TaskStore:
     def pending_task_count(self) -> int:
         with _LOCK:
             return self._conn.execute(
-                "SELECT COUNT(*) FROM tasks WHERE status IN ('queued','processing')"
+                "SELECT COUNT(*) FROM tasks WHERE status IN ('queued','processing') "
+                "AND COALESCE(task_type, 'video') != 'image'"
             ).fetchone()[0]
 
     def queue_progress(self, *, created_at: float | None, duration: int | None) -> dict:
@@ -667,19 +682,23 @@ class TaskStore:
         with _LOCK:
             if created_at:
                 ahead = self._conn.execute(
-                    "SELECT COUNT(*) FROM tasks WHERE status='queued' AND created_at < ?",
+                    "SELECT COUNT(*) FROM tasks WHERE status='queued' "
+                    "AND COALESCE(task_type, 'video') != 'image' AND created_at < ?",
                     (created_at,),
                 ).fetchone()[0]
             else:
                 ahead = self._conn.execute(
-                    "SELECT COUNT(*) FROM tasks WHERE status='queued'").fetchone()[0]
+                    "SELECT COUNT(*) FROM tasks WHERE status='queued' "
+                    "AND COALESCE(task_type, 'video') != 'image'").fetchone()[0]
             running = self._conn.execute(
-                "SELECT COUNT(*) FROM tasks WHERE status='processing'").fetchone()[0]
+                "SELECT COUNT(*) FROM tasks WHERE status='processing' "
+                "AND COALESCE(task_type, 'video') != 'image'").fetchone()[0]
             typical = None
             if duration:
                 row = self._conn.execute(
                     "SELECT AVG(finished_at - started_at) AS avg_seconds, COUNT(*) AS n"
-                    " FROM tasks WHERE status='completed' AND duration=?"
+                    " FROM tasks WHERE status='completed' AND COALESCE(task_type, 'video') != 'image' "
+                    "   AND duration=?"
                     "   AND finished_at > ? AND started_at > 0 AND finished_at > started_at",
                     (int(duration), time.time() - 3 * 86400),
                 ).fetchone()
@@ -708,7 +727,8 @@ class TaskStore:
             stuck = [dict(r) for r in self._conn.execute(
                 "SELECT id, account, conversation_id, status, updated_at,"
                 " COALESCE(NULLIF(last_poll_at,0), NULLIF(started_at,0), created_at) AS age_from"
-                " FROM tasks WHERE status='processing' AND conversation_id IS NOT NULL"
+                " FROM tasks WHERE status='processing' AND COALESCE(task_type, 'video') != 'image'"
+                "   AND conversation_id IS NOT NULL"
                 "   AND COALESCE(NULLIF(last_poll_at,0), NULLIF(started_at,0), created_at)"
                 "       < ?",
                 (now - stale_seconds,),
@@ -716,13 +736,14 @@ class TaskStore:
             waiting = [dict(r) for r in self._conn.execute(
                 "SELECT id, account, conversation_id, status, created_at,"
                 " COALESCE(NULLIF(updated_at,0), created_at) AS queued_since"
-                " FROM tasks WHERE status='queued'"
+                " FROM tasks WHERE status='queued' AND COALESCE(task_type, 'video') != 'image'"
                 "   AND COALESCE(NULLIF(updated_at,0), created_at) < ?",
                 (now - wait_cap_seconds,),
             ).fetchall()]
             orphans = [dict(r) for r in self._conn.execute(
                 "SELECT id, account, conversation_id, status, started_at, created_at"
-                " FROM tasks WHERE status='processing' AND conversation_id IS NULL"
+                " FROM tasks WHERE status='processing' AND COALESCE(task_type, 'video') != 'image'"
+                "   AND conversation_id IS NULL"
                 "   AND COALESCE(NULLIF(last_poll_at,0), NULLIF(started_at,0), created_at) < ?",
                 (now - stale_seconds,),
             ).fetchall()]
@@ -732,7 +753,8 @@ class TaskStore:
         """排队中尚未分配到账号的任务（api-pool job store 语义）。"""
         with _LOCK:
             rows = self._conn.execute(
-                "SELECT * FROM tasks WHERE status='queued' AND (account IS NULL OR account='') "
+                "SELECT * FROM tasks WHERE status='queued' AND COALESCE(task_type, 'video') != 'image' "
+                "AND (account IS NULL OR account='') "
                 "ORDER BY created_at"
             ).fetchall()
         return [dict(r) for r in rows]
@@ -752,7 +774,8 @@ class TaskStore:
         """
         with _LOCK:
             row = self._conn.execute(
-                "SELECT id FROM tasks WHERE status='queued' AND (account IS NULL OR account='') "
+                "SELECT id FROM tasks WHERE status='queued' AND COALESCE(task_type, 'video') != 'image' "
+                "AND (account IS NULL OR account='') "
                 "ORDER BY created_at LIMIT 1"
             ).fetchone()
             if not row:
@@ -770,26 +793,33 @@ class TaskStore:
         return claimed
 
     def recover_runtime_jobs(self) -> list:
-        """崩溃重启恢复：把 processing 任务回退为 queued。
+        """崩溃重启恢复：视频 processing 任务回退为 queued；生图同步任务直接置为 failed。
 
-        已拿到 conversation_id 的保留 account + conversation_id（后续只轮询不重发）；
+        已拿到 conversation_id 的视频保留 account + conversation_id（后续只轮询不重发）；
         未拿到的清空 account，等待重新派号。
         """
         recovered: list[str] = []
+        now = time.time()
         with _LOCK:
             rows = self._conn.execute(
-                "SELECT id, conversation_id FROM tasks WHERE status='processing'"
+                "SELECT id, conversation_id, COALESCE(task_type, 'video') AS task_type "
+                "FROM tasks WHERE status='processing'"
             ).fetchall()
             for row in rows:
-                if row["conversation_id"]:
+                if row["task_type"] == "image":
+                    self._conn.execute(
+                        "UPDATE tasks SET status='failed', error=?, finished_at=?, updated_at=? WHERE id=?",
+                        ("服务重启中断，生图任务未继续", now, now, row["id"]),
+                    )
+                elif row["conversation_id"]:
                     self._conn.execute(
                         "UPDATE tasks SET status='queued', updated_at=? WHERE id=?",
-                        (time.time(), row["id"]),
+                        (now, row["id"]),
                     )
                 else:
                     self._conn.execute(
                         "UPDATE tasks SET status='queued', account=NULL, updated_at=? WHERE id=?",
-                        (time.time(), row["id"]),
+                        (now, row["id"]),
                     )
                 recovered.append(row["id"])
             self._conn.commit()
@@ -798,7 +828,8 @@ class TaskStore:
     SEARCH_COLUMNS = ("id", "prompt", "account", "api_key_name", "status", "model", "error",
                       "attempted_accounts", "conversation_id")
 
-    def search_tasks(self, q: str, limit: int = 50, status: str | None = None) -> list:
+    def search_tasks(self, q: str, limit: int = 50, status: str | None = None,
+                     task_type: str | None = None) -> list:
         """管理面板搜索：空格分隔的每个词都要在任务的某一列里出现（不区分大小写），查整个历史。"""
         terms = [t for t in str(q or "").split() if t][:8]
         where, args = [], []
@@ -809,6 +840,10 @@ class TaskStore:
         if status:
             where.append("status=?")
             args.append(status)
+        if task_type == "video":
+            where.append("COALESCE(task_type, 'video') != 'image'")
+        elif task_type == "image":
+            where.append("COALESCE(task_type, 'video') = 'image'")
         sql = "SELECT * FROM tasks" + (" WHERE " + " AND ".join(where) if where else "")
         sql += " ORDER BY created_at DESC LIMIT ?"
         with _LOCK:
@@ -829,10 +864,11 @@ class TaskStore:
         return [dict(r) for r in rows]
 
     def storage_pending(self, since: float, limit: int = 5) -> list:
-        """开启自动转存之后完成、还没转存也没失败过的任务（跳过严格仅直链任务）。"""
+        """开启自动转存之后完成、还没转存也没失败过的任务（跳过严格仅直链任务和生图任务）。"""
         with _LOCK:
             rows = self._conn.execute(
                 "SELECT * FROM tasks WHERE status='completed' AND COALESCE(video_url, '') != '' "
+                "AND COALESCE(task_type, 'video') != 'image' "
                 "AND COALESCE(delivery_policy, '') != 'link_only' "
                 "AND COALESCE(storage_key, '') = '' AND COALESCE(storage_error, '') = '' "
                 "AND COALESCE(finished_at, updated_at, created_at) >= ? ORDER BY created_at LIMIT ?",
@@ -849,13 +885,13 @@ class TaskStore:
         return dict(row) if row else None
 
     def video_stats(self) -> dict:
-        """视频管理统计：全部已完成记录数、仍保留视频文件的记录数。"""
+        """视频管理统计：全部已完成视频记录数、仍保留视频文件的记录数。"""
         with _LOCK:
             row = self._conn.execute(
                 "SELECT COUNT(*) AS total, "
                 "SUM(CASE WHEN video_url IS NOT NULL AND video_url != '' "
                 "THEN 1 ELSE 0 END) AS available "
-                "FROM tasks WHERE status='completed'"
+                "FROM tasks WHERE status='completed' AND COALESCE(task_type, 'video') != 'image'"
             ).fetchone()
         return {"total": row["total"] or 0, "available": row["available"] or 0}
 
@@ -868,7 +904,7 @@ class TaskStore:
                 "SUM(status='failed') AS failed, "
                 "SUM(status='processing') AS active, "
                 "SUM(status='queued') AS queued "
-                "FROM tasks WHERE api_key_hash=? "
+                "FROM tasks WHERE api_key_hash=? AND COALESCE(task_type, 'video') != 'image' "
                 "AND date(created_at,'unixepoch','localtime')=?",
                 (api_key_hash, day),
             ).fetchone()
@@ -890,13 +926,14 @@ class TaskStore:
             for d in days:
                 row = self._conn.execute(
                     "SELECT sum(status='completed'), sum(status='failed') FROM tasks "
-                    "WHERE date(created_at,'unixepoch','localtime')=?", (d,),
+                    "WHERE COALESCE(task_type, 'video') != 'image' "
+                    "AND date(created_at,'unixepoch','localtime')=?", (d,),
                 ).fetchone()
                 per_day.append({"day": d[5:], "completed": row[0] or 0, "failed": row[1] or 0})
             t = per_day[-1]
             per_account = self._conn.execute(
                 "SELECT account, sum(status='completed') FROM tasks "
-                "WHERE account IS NOT NULL GROUP BY account"
+                "WHERE COALESCE(task_type, 'video') != 'image' AND account IS NOT NULL GROUP BY account"
             ).fetchall()
         completed, failed = t["completed"], t["failed"]
         total = completed + failed
