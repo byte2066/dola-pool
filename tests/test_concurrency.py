@@ -5,7 +5,7 @@
    的等待（全局并发槽 / 账号锁）发生在那之后 —— 于是被卡住的任务对客户端显示成
    「生成中」而不是「排队中」，2.0.8 的排队进度提示只在卡「每 Key 并发限制」时才触发。
    正确行为：由 `on_account_try` 在真正拿到账号（= 拿到槽位）那一刻才置 `processing`。
-2) `DOLA_MAX_CONCURRENCY=0`（默认，不限）时 `workers` 会变成 0：`ahead // workers`
+2) `DOLA_MAX_CONCURRENCY=0`（显式不限）时 `workers` 会变成 0：`ahead // workers`
    会 ZeroDivisionError；而 `max(1, ...)` 又会把「不限」谎报成 1。
 3) `started_at` 只记首次尝试 —— 否则换号重试会把出片耗时均值（ETA）拉长。
 """
@@ -118,6 +118,65 @@ def _gated(bp, gate, calls, fail_with=TimeoutError):
         raise fail_with("test-gate")
 
     bp._generate_effective = fake
+
+
+def test_default_five_doubao_videos_queue_and_refill(tmp_path, monkeypatch):
+    import runpy
+    from pathlib import Path
+    from test_doubao import _pool
+    from dola_pool.generation.doubao_receipts import FAST_ID
+
+    # 只读代码默认值，不受开发机的 .env.local 或服务配置影响。
+    clean = tmp_path / "config.py"
+    clean.write_bytes(Path(config.__file__).read_bytes())
+    monkeypatch.delenv("DOLA_ENV_FILE", raising=False)
+    monkeypatch.delenv("DOLA_MAX_CONCURRENCY", raising=False)
+    limit = runpy.run_path(str(clean))["MAX_CONCURRENCY"]
+    assert limit == 5
+    monkeypatch.setenv("DOLA_MAX_CONCURRENCY", "2")
+    assert runpy.run_path(str(clean))["MAX_CONCURRENCY"] == 2
+
+    async def scenario():
+        monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "tasks.db"))
+        monkeypatch.setattr(config, "POOL_DB_PATH", str(tmp_path / "pool.db"))
+        import server
+        _, bp = _pool(tmp_path, monkeypatch, dola=(), doubao=[f"db{i}" for i in range(7)])
+        storage = store_mod.TaskStore(config.DB_PATH)
+        bp.set_max_concurrency(storage.get_global_concurrency(limit))
+        monkeypatch.setattr(server, "pool", bp)
+        monkeypatch.setattr(server, "store", storage)
+        releases = [asyncio.Event() for _ in range(7)]
+        started = asyncio.Queue()
+        async def generate(account, prompt, *args, **kwargs):
+            started.put_nowait(account)
+            await releases[int(prompt.splitlines()[0])].wait()
+            raise TimeoutError("离线模拟结束")
+        bp._generate_effective = generate
+        ids = [f"video_slot{i}" for i in range(7)]
+        tasks = []
+        try:
+            for i, tid in enumerate(ids):
+                storage.create(tid, FAST_ID, str(i), "9:16", 13, reference_images="[]")
+                tasks.append(asyncio.create_task(server._run_task(tid, FAST_ID, str(i), "9:16", 13, [], CLIENT)))
+            accounts = [await asyncio.wait_for(started.get(), 3) for _ in range(5)]
+            assert len(set(accounts)) == 5
+            queue = (await server.health())["queue"]
+            assert (queue["workers"], queue["running"], queue["queued"]) == (5, 5, 2)
+            for tid in ids[5:]:
+                row = storage.get(tid)
+                assert row["status"] == "queued" and not row["account"] and not row["started_at"]
+                assert "全局并发" in row["queue_note"]
+            releases[0].set()
+            await asyncio.wait_for(started.get(), 3)
+            assert storage.get(ids[5])["status"] == "processing" and storage.get(ids[6])["status"] == "queued"
+            assert (bp.semaphore.active, bp.semaphore.waiting) == (5, 1)
+        finally:
+            for release in releases:
+                release.set()
+            await asyncio.wait_for(asyncio.gather(*tasks), 5)
+        assert started.qsize() == 1 and bp.semaphore.active == bp.semaphore.waiting == 0
+
+    _run(scenario())
 
 
 # --------------------------------------------------------------------------- #

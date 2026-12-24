@@ -15,16 +15,16 @@ def redact_error(error, *, limit=1500):
 def account_proxy_url(account):
     """Resolve the account route once and enforce isolation for every HTTP client.
 
-    An account with no binding uses DOLA_PROXY or the server's own network. A binding that is
+    An unbound Doubao account connects directly. Only Dola inherits DOLA_PROXY. A binding that is
     disabled or unusable never falls back: the same login would show up from another address.
     """
     info = proxy_store.get_account_proxy(account) if account else None
-    if config.ISOLATE_SHARED_EGRESS and account and not info and proxy_store.binding_disabled(account):
+    if account and not info and proxy_store.binding_disabled(account):
         raise RuntimeError('账号绑定的代理已停用，禁止直连')
     url = proxy_store.account_proxy_url(account) if account else config.PROXY
     if info and info.get('mode') == 'extract' and not (proxy_store.get_session(account) or {}).get('node_id'):
         raise RuntimeError('账号代理没有可用节点，禁止直连回退')
-    if config.ISOLATE_SHARED_EGRESS and info and (not url or str(url).lower() in ('direct', 'none', 'off', 'no')):
+    if info and (not url or str(url).lower() in ('direct', 'none', 'off', 'no')):
         raise RuntimeError('账号代理不可用，禁止直连')
     return url or None
 

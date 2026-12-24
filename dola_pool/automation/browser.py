@@ -204,10 +204,10 @@ def cloak_proxy_settings(url: str | None):
 
 
 def proxy_kwargs_for(account: str | None = None,
-                     proxy_info: dict | None = None) -> dict | None:
+                     proxy_info: dict | None = None, *, site: str | None = None) -> dict | None:
     """解析某个账号（或 override）应使用的 Playwright proxy 参数。
 
-    账号已绑定代理 → 用绑定代理；否则回落 config.DOLA_PROXY。
+    账号未绑定时，豆包直连，Dola 使用默认代理。
     绑定代理走 proxy_store.proxy_url_for()，动态代理会自动带上该号自己的
     sticky session（= 独立出口 IP）。
     """
@@ -220,9 +220,11 @@ def proxy_kwargs_for(account: str | None = None,
             kwargs["password"] = proxy_info["password"]
         return kwargs
     if account:
-        url = proxy_store.proxy_url_for(account)
-        if url:
-            return _with_upload_bypass(_kwargs_from_url(url))
+        url = proxy_store.proxy_url_for(account, site=site) if site else proxy_store.proxy_url_for(account)
+        settings = _kwargs_from_url(url)
+        if url and not settings:
+            raise RuntimeError("账号代理地址无效，禁止直连")
+        return _with_upload_bypass(settings)
     return _with_upload_bypass(_kwargs_from_url(config.PROXY or ""))
 
 

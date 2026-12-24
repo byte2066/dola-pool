@@ -26,7 +26,7 @@ from dola_pool.automation.video_worker_ui import (
     resume_video,
 )
 from dola_pool.core import service_state
-from dola_pool.dialogue import dola_responder, failure_text, upstream_error
+from dola_pool.dialogue import dola_responder, doubao_plan, failure_text, upstream_error
 from dola_pool.dialogue.generation_errors import (
     AIAccountUnavailableError,
     CreditError,
@@ -478,6 +478,8 @@ class BrowserPool:
         return [r["name"] for r in rows]
 
     def used_today(self, account: str) -> int:
+        if self.site_of(account) == sites.DOUBAO:
+            return self._scheduling_rows()[account]["used_today"]
         row = self._conn.execute(
             "SELECT used FROM usage WHERE account=? AND day=?",
             (account, usage_day()),
@@ -586,8 +588,8 @@ class BrowserPool:
     def next_quota_reset_at(self) -> float:
         return next_quota_reset_at()
 
-    def reset_daily_quotas(self) -> int:
-        """每日额度重置：恢复所有被「额度不足/每日上限/失败」挡住的账号。
+    def reset_daily_quotas(self, *, scheduled: bool = False) -> int:
+        """定时刷新只解除到期的锁。管理员手动重置仍可主动清除全部额度锁。
 
         风控冷却（cooldown_until）和登录态（login_ok）不动：
         前者是上游处罚窗口，后者要靠验证功能恢复。
@@ -601,13 +603,22 @@ class BrowserPool:
             self._fail_until.clear()
             return 0
         placeholders = ",".join("?" for _ in names)
-        cur = self._conn.execute(
-            "UPDATE accounts_meta SET rate_limited_until=0, limit_reason='', "
-            "quota_blocked_until=0, quota_reason='', "
-            "credit_balance=NULL, credit_checked_at=0 "
-            f"WHERE name IN ({placeholders})",
-            names,
-        )
+        if scheduled:
+            # 定时器可能稍晚唤醒，保留跨日的周额度锁及新额度日刚写入的限制和余额。
+            self._clear_expired_rate_limits()
+            cur = self._conn.execute(
+                "UPDATE accounts_meta SET credit_balance=NULL, credit_checked_at=0 "
+                f"WHERE name IN ({placeholders}) AND COALESCE(credit_checked_at,0) < ?",
+                [*names, quota_day_anchor().timestamp()],
+            )
+        else:
+            cur = self._conn.execute(
+                "UPDATE accounts_meta SET rate_limited_until=0, limit_reason='', "
+                "quota_blocked_until=0, quota_reason='', "
+                "credit_balance=NULL, credit_checked_at=0 "
+                f"WHERE name IN ({placeholders})",
+                names,
+            )
         self._conn.commit()
         self._fail_until.clear()
         self._fail_streak.clear()
@@ -616,10 +627,11 @@ class BrowserPool:
     def _clear_expired_rate_limits(self):
         now = time.time()
         self._conn.execute(
-            "UPDATE accounts_meta SET rate_limited_until=0, limit_reason='', "
-            "quota_blocked_until=0, quota_reason='' "
-            "WHERE (rate_limited_until > 0 AND rate_limited_until <= ?) "
-            "OR (quota_blocked_until > 0 AND quota_blocked_until <= ?)", (now, now))
+            "UPDATE accounts_meta SET rate_limited_until=0, limit_reason='' "
+            "WHERE rate_limited_until > 0 AND rate_limited_until <= ?", (now,))
+        self._conn.execute(
+            "UPDATE accounts_meta SET quota_blocked_until=0, quota_reason='' "
+            "WHERE quota_blocked_until > 0 AND quota_blocked_until <= ?", (now,))
         # 必须无条件 commit：即使一条都没命中，Python sqlite3 也已经为这条 UPDATE
         # 隐式开了写事务。不提交就把 pool_usage.db 的写锁一直攥在手里 ——
         # 之后所有写操作（建/删代理、导入 cookie、改账号元数据）都会 15s 超时
@@ -643,32 +655,69 @@ class BrowserPool:
         self._conn.commit()
 
     def same_login(self, account: str) -> list[str]:
-        """和这个号同一个邮箱的其它号：登录的是同一个 Dola 用户，额度是共用的。
-
-        2026-11-09：acc21 和 acc24 是同一个 Google 账号加了两遍，acc24 出过 15 秒后 acc21 照样被派出去，
-        白等一轮「7 天上限」才换号。
-        """
+        """同一站点、同一上游用户的其他本地登录。"""
+        if self.site_of(account) == sites.DOUBAO:
+            return self._scheduling_rows().get(account, {}).get("same_login", [])
         row = self._meta(account)
         email = (row["email"] or "").strip().lower() if row else ""
         return [name for name in self.find_accounts_by_email(email)
-                if name != account and self.site_of(name) == self.site_of(account)] if email else []
+                if name != account and self.site_of(name) == sites.DOLA] if email else []
 
-    def _duplicate_owners(self) -> dict[str, str]:
-        """同站点、同邮箱只保留一个自动调度入口，不删除资料或改用户的调度开关。"""
-        known, groups = set(self.accounts), {}
-        rows = self._conn.execute(
-            "SELECT name, email, scheduling, login_ok, created_at FROM accounts_meta "
-            "WHERE trim(COALESCE(email, ''))<>''").fetchall()
-        for row in rows:
-            if row["name"] in known:
-                key = (self.site_of(row["name"]), row["email"].strip().casefold())
-                groups.setdefault(key, []).append(row)
-        owners = {}
-        for twins in groups.values():
-            ordered = sorted(twins, key=lambda row: (not row["scheduling"], row["login_ok"] == 0,
-                                                     float(row["created_at"] or 0), row["name"]))
-            owners.update({row["name"]: ordered[0]["name"] for row in ordered[1:]})
-        return owners
+    def _scheduling_rows(self) -> dict[str, dict]:
+        """构建调度视图。只汇总现有资料，不复制用量或改写账号开关、原始账本。"""
+        names = self.accounts
+        counts = dict(self._conn.execute("SELECT account, used FROM usage WHERE day=?", (usage_day(),)))
+        rows = {}
+        identities = {}
+        secondary_users = {}
+        for name in names:
+            row = dict(self._meta(name))
+            rows[name] = row
+            site = self.site_of(name)
+            row.update(site=site, used_today=counts.get(name, 0), same_login=[], duplicate_of="")
+            if site == sites.DOUBAO:
+                uid, sec = sites.doubao_login_keys(self.accounts_dir / name / "cookie_state.json")
+                identities[name] = uid, sec
+                if uid and sec:
+                    secondary_users.setdefault(sec, set()).add(uid)
+
+        groups = {}
+        for name, row in rows.items():
+            uid, sec = identities.get(name, ("", ""))
+            if not uid and sec:
+                # 部分登录只有次级标识。它关联多个已核实 UID 时，不把不同用户合并。
+                matches = secondary_users.get(sec, set())
+                if len(matches) > 1:
+                    continue
+                uid = next(iter(matches), sec)
+            email = (row["email"] or "").strip().casefold()
+            if uid or email:
+                groups.setdefault((row["site"], uid, "" if uid else email), []).append(row)
+
+        def priority(row):
+            order = (not row["scheduling"], row["login_ok"] == 0)
+            if row["site"] == sites.DOUBAO:
+                # 派单中切换置顶或启用状态时，旧入口释放前不能另派同一豆包用户。
+                active = self._activities.get(row["name"]) == "generating"
+                order = (not active, *order, row["login_ok"] is None, not row["preferred"], -int(row["weight"] or 1))
+            return (*order, float(row["created_at"] or 0), row["name"])
+
+        for (site, _, _), twins in groups.items():
+            if len(twins) < 2:
+                continue
+            owner = min(twins, key=priority)["name"]
+            for row in twins:
+                row["same_login"] = [other["name"] for other in twins if other is not row]
+                row["duplicate_of"] = owner if row["name"] != owner else ""
+            if site == sites.DOUBAO:
+                used = sum(row["used_today"] for row in twins)
+                daily = max(twins, key=lambda r: r["rate_limited_until"] or 0)
+                quota = max(twins, key=lambda r: r["quota_blocked_until"] or 0)
+                for row in twins:
+                    row.update(used_today=used,
+                               rate_limited_until=daily["rate_limited_until"], limit_reason=daily["limit_reason"],
+                               quota_blocked_until=quota["quota_blocked_until"], quota_reason=quota["quota_reason"])
+        return rows
 
     def _mark_work_blocked(self, account: str, until: float | None, reason: str = "") -> None:
         """工作模式额度用完：只锁这个号的 15 秒，每日聊天额度照常可用。同邮箱的号一起锁。"""
@@ -789,8 +838,9 @@ class BrowserPool:
         if until and until > lock_until:
             lock_until = until
         self._conn.execute(
-            "UPDATE accounts_meta SET last_used_at=?, rate_limited_until=?, limit_reason=? WHERE name=?",
-            (time.time(), lock_until, reason[:300], account),
+            "UPDATE accounts_meta SET last_used_at=?, rate_limited_until=?, limit_reason=? "
+            "WHERE name=? AND COALESCE(rate_limited_until,0) <= ?",
+            (time.time(), lock_until, reason[:300], account, lock_until),
         )
         self._conn.commit()
 
@@ -901,16 +951,10 @@ class BrowserPool:
         self._clear_expired_rate_limits()
         now = time.time()
         out = []
-        by_email: dict[str, list[str]] = {}
-        for row in self._conn.execute("SELECT name, email FROM accounts_meta WHERE trim(COALESCE(email, ''))<>''"):
-            by_email.setdefault(row["email"].strip().lower(), []).append(row["name"])
-        known = set(self.accounts)
-        duplicate_owners = self._duplicate_owners()
-        for a in self.accounts:
-            m = self._meta(a)
-            used = self.used_today(a)
+        for a, m in self._scheduling_rows().items():
+            used = m["used_today"]
             lock = self._locks.get(a)
-            site = self.site_of(a)
+            site = m["site"]
             limit = config.DOUBAO_DAILY_LIMIT if site == sites.DOUBAO else DAILY_LIMIT
             out.append({
                 "site": site,
@@ -919,7 +963,7 @@ class BrowserPool:
                 "no_watermark": (m["no_watermark"] if m and "no_watermark" in m.keys() else None),
                 "name": a,
                 "scheduling": bool(m["scheduling"]) if m else True,
-                "duplicate_of": duplicate_owners.get(a, ""),
+                "duplicate_of": m["duplicate_of"],
                 "note": m["note"] if m else "",
                 "email": m["email"] if m else "",
                 "created_at": m["created_at"] if m else 0,
@@ -936,9 +980,7 @@ class BrowserPool:
                 "quota_reason": m["quota_reason"] if m else "",
                 "work_blocked_until": m["work_blocked_until"] if m and m["work_blocked_until"] else 0,
                 "work_block_reason": m["work_block_reason"] if m else "",
-                # 同一个邮箱加了两遍：同一个 Dola 用户，额度共用
-                "same_login": [n for n in by_email.get((m["email"] or "").strip().lower(), [])
-                               if n != a and n in known] if m and m["email"] else [],
+                "same_login": m["same_login"],
                 "credit_balance": m["credit_balance"] if m else None,
                 "credit_checked_at": m["credit_checked_at"] if m else 0,
                 "failed_at": m["failed_at"] if m else 0,
@@ -1657,8 +1699,8 @@ class BrowserPool:
 
         返回 (能用, 说明)。说明为空表示一切正常。静态代理换不了，只能本轮跳过。
         """
-        if config.ISOLATE_SHARED_EGRESS and self._proxy_disabled(name):
-            return False, "账号绑定的代理已停用，严格隔离模式禁止提交"
+        if self._proxy_disabled(name):
+            return False, "账号绑定的代理已停用，禁止提交"
         if not config.EGRESS_PRECHECK or not self._has_bound_proxy(name):
             return True, ""      # 只检测绑定了代理的号；未绑定的走全局默认代理，换不了也不归它管
         try:
@@ -2097,8 +2139,8 @@ class BrowserPool:
                                   reference_image_paths, on_retry=None, work_mode=False, video_count=1,
                                   execution_mode="auto", delivery_policy=None, require_unwatermarked=None,
                                   source_strategy=None, allow_source_fallback=None,
-                                  task_id: str | None = None,
-                                  doubao_strategy: str = "default"):
+                                  browser_runtime: str = "patchright", task_id: str | None = None,
+                                  doubao_strategy: str = "default", doubao_version: int | None = None):
         """cookie 账号走纯 API；失败直接抛出真实原因（不再回退浏览器）。
 
         浏览器 profile 对 cookie 号不可靠（导入的浏览器会话常显示已登出），
@@ -2126,8 +2168,16 @@ class BrowserPool:
         mode = self.execution_mode_for(account, execution_mode)
         work_mode = mode != "chat" and (work_mode or mode == "work" or uses_work_mode(model, duration))
         if doubao_strategy != "default" and (site != sites.DOUBAO or work_mode or mode != "chat"
-                                             or video_count != 1):
+                                             or video_count != 1 or browser_runtime != "patchright"):
             raise PreSubmissionParametersError("对照测试只能用豆包普通账号生成单条视频")
+        if browser_runtime not in ("patchright", "cloak"):
+            raise PreSubmissionParametersError(f"不支持的浏览器诊断运行时: {browser_runtime}；尚未提交生成")
+        if browser_runtime == "cloak" and (
+                site != sites.DOLA or mode != "chat" or work_mode or pure_state is not None
+                or is_cloak_cookie_account(account)):
+            raise PreSubmissionParametersError(
+                "CloakBrowser 诊断只适用于 Dola 登录号的普通 chat 模式；"
+                "API/工作/已导入 Cloak Cookie 的账号不走此路径，本次尚未提交生成")
         if mode == "chat" and site == sites.DOUBAO and self._doubao_work_only(account):
             raise PreSubmissionParametersError(f"{account} 是豆包工作号，没有普通模式（chat）；请用 work 或 auto")
         if site == sites.DOUBAO or sites.is_doubao_model(model):
@@ -2140,6 +2190,9 @@ class BrowserPool:
                 extra = {}
                 if doubao_strategy != "default":
                     extra["doubao_strategy"] = doubao_strategy
+                if task_id and doubao_strategy == doubao_plan.DPLUS:
+                    extra["before_submit"] = lambda: on_poll(time.time(), doubao_submitting=True)
+                    extra["doubao_version"] = doubao_version
                 if delivery_policy is not None:
                     extra["delivery_policy"] = delivery_policy
                 if require_unwatermarked is not None:
@@ -2219,7 +2272,7 @@ class BrowserPool:
                 account, prompt, ratio, duration, model=model,
                 on_conversation_id=on_conversation_id, on_poll=on_poll,
                 on_balance=on_balance, reference_image_paths=reference_image_paths,
-                on_retry=on_retry)
+                on_retry=on_retry, browser_runtime=browser_runtime)
         return await self._web_playable(result)
 
     async def _web_playable(self, result: dict) -> dict:
@@ -2268,8 +2321,7 @@ class BrowserPool:
         except Exception:  # noqa: BLE001
             proxied = True
         execution_mode = self.execution_mode_for(account, execution_mode)
-        if ((config.ISOLATE_SHARED_EGRESS or uses_work_mode(model, duration, execution_mode))
-                and self._proxy_disabled(account)):
+        if self._proxy_disabled(account):
             out.append("该号绑定的代理已停用，不会提交；请启用、更换或解绑代理")
         elif not proxied and row.get("site") != sites.DOUBAO:
             out.append("该号没绑代理，会用服务器本机 IP 直连；服务器不在日本/韩国时 dola 会拒绝"
@@ -2291,7 +2343,7 @@ class BrowserPool:
                             require_unwatermarked: bool | None = None,
                             source_strategy: str | None = None,
                             allow_source_fallback: bool | None = None,
-                            doubao_strategy: str = "default") -> dict:
+                            browser_runtime: str = "patchright", doubao_strategy: str = "default") -> dict:
         """账号级测试出片：强制用指定账号生成一条，返回成功/失败与成品 URL。
 
         不经过号池选号调度（跳过 _schedulable / 每日上限等），只验证该号本身能否出片。
@@ -2299,8 +2351,9 @@ class BrowserPool:
         """
         if account not in self.accounts:
             raise FileNotFoundError(f"profile 不存在: {account}")
+        if browser_runtime not in ("patchright", "cloak"):
+            raise ValueError(f"不支持的浏览器诊断运行时: {browser_runtime}")
         if doubao_strategy != "default":
-            from dola_pool.dialogue import doubao_plan
             doubao_plan.validate(doubao_strategy, model, duration, ratio, len(reference_image_paths or []))
             if execution_mode != "chat":
                 raise ValueError("对照测试必须指定 chat")
@@ -2308,7 +2361,6 @@ class BrowserPool:
             # 面板「测试生成」默认是 dola 模型：豆包号换成免费号也能用的 Mini（时长夹到 15 秒内）
             model = "doubao-seedance-2.0-mini"
             duration = max(sites.DOUBAO_MIN_DURATION, min(15, int(duration or 5)))
-        lock = self._locks.setdefault(account, asyncio.Lock())
         execution_mode = self.execution_mode_for(account, execution_mode)
         using_work = uses_work_mode(model, duration, execution_mode)
         weekly = using_work and not sites.is_doubao_model(model)
@@ -2336,8 +2388,9 @@ class BrowserPool:
                     extra_delivery["source_strategy"] = source_strategy
                 if allow_source_fallback is not None:
                     extra_delivery["allow_source_fallback"] = allow_source_fallback
+                runtime_kwargs = {"browser_runtime": browser_runtime} if browser_runtime == "cloak" else {}
                 if doubao_strategy != "default":
-                    extra_delivery["doubao_strategy"] = doubao_strategy
+                    runtime_kwargs["doubao_strategy"] = doubao_strategy
                 result = await self._generate_effective(
                     account, prompt, ratio, duration, model,
                     on_conversation_id=on_conversation_id, on_poll=on_poll, on_balance=on_balance,
@@ -2346,6 +2399,7 @@ class BrowserPool:
                     video_count=video_count,
                     execution_mode=execution_mode,
                     **extra_delivery,
+                    **runtime_kwargs,
                 )
                 local = result.get("local_path")
                 linked = result.get("delivery") == "link" and result.get("video_url")
@@ -2447,15 +2501,25 @@ class BrowserPool:
                              size: str | None = None, n: int | None = None,
                              reference_image_paths: list[str] | None = None,
                              max_attempts: int = 3, deadline: float | None = None,
-                             on_account_try=None) -> dict:
+                             on_account_try=None, on_reply=None) -> dict:
         """生图（只接豆包）：按均匀轮询挑豆包的纯 API 号，失败换号（最多 max_attempts 个号）。
 
         生图额度和视频点数是否共用还没实测清楚，所以**不记视频点数、不按点数分组挑号**：
         只跳过风控 / 待激活 / 异常 / 调度关闭 / 出口限流中 / 正在出片（同号互斥）的号。
-        上游拒绝出图（审核）换号也一样，直接失败。
+        终态纯文字回复按普通失败换号。内容拒绝或生成结果未确认时停止，避免重复提交。
         """
-        from dola_pool.generation.image_gen import ImageRefusedError
+        from dola_pool.generation.image_gen import (
+            ImageRefusedError, ImageReplyError, ImageTextOnlyError, ImageThrottledError, ImageUnconfirmedError,
+        )
         from dola_pool.generation.image_gen import generate_image as gen_image
+
+        def report_reply(account: str, text: str) -> None:
+            if on_reply and text:
+                try:
+                    on_reply(account, text)
+                except Exception:
+                    logger.warning("记录生图回复失败 %s", account, exc_info=True)
+
         spec = sites.image_spec(model)
         if spec is None:
             raise RuntimeError(f"不是生图模型: {model}")
@@ -2464,6 +2528,8 @@ class BrowserPool:
         async with self.semaphore:
             tried: list[str] = []
             last_err: Exception | None = None
+            text_only_attempts = 0
+            throttled_attempts = 0
             while len(tried) < max(1, max_attempts) and (deadline is None or time.time() < deadline):
                 rows = [a for a in self._sorted_accounts()
                         if a.get("site") == site and a["name"] not in tried
@@ -2503,8 +2569,18 @@ class BrowserPool:
                             cookie_state_path=self._pure_state(account), ratio=ratio, size=size, n=n,
                             reference_image_paths=reference_image_paths,
                             proxy=self._proxy_url_for(account), output_dir=config.DOWNLOAD_DIR)
-                    except ImageRefusedError:
-                        raise
+                    except ImageReplyError as exc:
+                        report_reply(account, exc.reply)
+                        if isinstance(exc, (ImageRefusedError, ImageUnconfirmedError)):
+                            raise
+                        if isinstance(exc, ImageTextOnlyError):
+                            text_only_attempts += 1
+                        if isinstance(exc, ImageThrottledError):
+                            self.note_account_throttle(account, str(exc))
+                            self.note_egress_throttle(account, str(exc))
+                            throttled_attempts += 1
+                        last_err = exc
+                        continue
                     except Exception as exc:  # noqa: BLE001
                         message = str(exc)
                         if classify_upstream_failure(message) == "transient":
@@ -2512,6 +2588,7 @@ class BrowserPool:
                         print(f"[pool] {account} 生图失败，换号: {message[:200]}", flush=True)
                         last_err = exc
                         continue
+                    report_reply(account, result.get("reply") or "")
                     self._conn.execute("UPDATE accounts_meta SET last_used_at=? WHERE name=?",
                                        (time.time(), account))
                     self.clear_egress_throttle(account)
@@ -2519,6 +2596,11 @@ class BrowserPool:
             label = sites.SITE_LABELS[site]
             if not tried:
                 raise RuntimeError(f"号池里没有能生图的{label}号（需要 Cookie 导入、已激活、未被风控/限流）")
+            # 一次未确认的提交也不能让调用方按确定失败结算。
+            if text_only_attempts == len(tried):
+                raise ImageTextOnlyError("仅收到文字回复，未返回图片") from last_err
+            if throttled_attempts + text_only_attempts == len(tried):
+                raise ImageThrottledError("上游限流，未生成图片，请稍后重试") from last_err
             raise RuntimeError(f"生图失败（依次尝试：{'、'.join(tried)}）：{str(last_err or '')[:600]}")
 
     def _meta_weight(self, name: str) -> int:
@@ -2529,9 +2611,8 @@ class BrowserPool:
         """从 accounts + proxy_store + accounts_meta 重建/刷新共享选号引擎。"""
         now = time.time()
         cfg_list = []
-        duplicates = self._duplicate_owners()
-        for name in self.accounts:
-            meta = self._meta(name)
+        rows = self._scheduling_rows()
+        for name, meta in rows.items():
             try:
                 proxy = self._proxy_url_for(name)
                 route_available = True
@@ -2543,7 +2624,7 @@ class BrowserPool:
                 profile_dir=str(Path(self.accounts_dir) / name),
                 proxy=proxy,
                 egress_key=self._egress_for(name),
-                enabled=bool(meta["scheduling"] if meta else True) and name not in duplicates and route_available,
+                enabled=bool(meta["scheduling"] if meta else True) and not meta["duplicate_of"] and route_available,
                 weight=self._meta_weight(name),
             ))
         engine = _PoolEngine(
@@ -2557,12 +2638,12 @@ class BrowserPool:
         )
         # 出口被判异常时给动态代理换 IP（静态代理走原冷却逻辑）
         engine.on_egress_unhealthy = self._on_egress_unhealthy
-        for name in self.accounts:
+        for name, m in rows.items():
             st = engine.states.get(name)
-            m = self._meta(name)
             if not st:
                 continue
-            st.successes_today = self.used_today(name)
+            # 引擎的 jobs_today 会累加所有入口，合并用量只能计入主入口一次。
+            st.successes_today = 0 if m["site"] == sites.DOUBAO and m["duplicate_of"] else m["used_today"]
             if m and m["preferred"]:
                 engine.set_preferred(name)
             if m:
@@ -2577,6 +2658,8 @@ class BrowserPool:
                     st.cooldown_until = max(st.cooldown_until, m["quota_blocked_until"])
                 if m["login_ok"] == 0 and m["login_checked_at"]:
                     st.status = "expired"
+                elif m["site"] == sites.DOUBAO and st.cooldown_until > now:
+                    st.status = "cooldown"
                 elif m["login_ok"] == 1:
                     st.status = "healthy"
                 elif m["login_ok"] is None:
@@ -2616,17 +2699,17 @@ class BrowserPool:
     def rebalance_proxy_bindings(self) -> dict:
         from dola_pool.scheduling.pool import ProxyBindError
         proxy_ids = [p["id"] for p in proxy_store.list_proxies()
-                     if p.get("enabled") is not False]
+                     if p.get("enabled") and p.get("site_scope", "dola") == sites.DOLA]
         if not proxy_ids:
             raise ProxyBindError("proxy_pool_empty")
         busy = {n for n in self.accounts if self._locks.get(n) and self._locks[n].locked()}
-        idle = [n for n in self.accounts if n not in busy]
+        idle = [n for n in self.accounts if n not in busy and self.site_of(n) == sites.DOLA]
         moved = 0
         for i, name in enumerate(idle):
             pid = proxy_ids[i % len(proxy_ids)]
             if (proxy_store.get_account_proxy(name) or {}).get("id") == pid:
                 continue
-            proxy_store.set_account_proxy(name, pid)
+            proxy_store.set_account_proxy(name, pid, site=sites.DOLA)
             moved += 1
         distribution = {pid: 0 for pid in proxy_ids}
         for name in self.accounts:
@@ -2642,7 +2725,8 @@ class BrowserPool:
         if not proxies:
             raise ProxyBindError("proxy_pool_empty")
         ids = [self._ensure_proxy_row(u) for u in proxies]
-        needed = len(self.accounts)
+        eligible = [n for n in self.accounts if self.site_of(n) == sites.DOLA]
+        needed = len(eligible)
         if len(ids) < needed:
             if not force:
                 raise ProxyBindError(
@@ -2651,13 +2735,13 @@ class BrowserPool:
                 )
             ids = (ids * ((needed // len(ids)) + 1))[:needed]
         bound = []
-        skipped = []
-        for i, name in enumerate(self.accounts):
+        skipped = [{"id": n} for n in self.accounts if n not in eligible]
+        for i, name in enumerate(eligible):
             if self._locks.get(name) and self._locks[name].locked():
                 skipped.append({"id": name})
                 continue
             pid = ids[i]
-            proxy_store.set_account_proxy(name, pid)
+            proxy_store.set_account_proxy(name, pid, site=sites.DOLA)
             bound.append({"id": name, "proxy": proxies[i % len(proxies)]})
         return {"ok": True, "bound": bound, "skipped": skipped}
 
@@ -2672,14 +2756,14 @@ class BrowserPool:
         user = unquote(parts.username or "")
         pwd = unquote(parts.password or "")
         for p in proxy_store.list_proxies():
-            if p["host"] == host and p["port"] == port:
+            if p.get("site_scope", "dola") == sites.DOLA and p["host"] == host and p["port"] == port:
                 return p["id"]
         name = f"auto-{host}-{port}"
         try:
             return proxy_store.create_proxy(name, parts.scheme, host, port, user, pwd)["id"]
         except ValueError:
             for p in proxy_store.list_proxies():
-                if p["host"] == host and p["port"] == port:
+                if p.get("site_scope", "dola") == sites.DOLA and p["host"] == host and p["port"] == port:
                     return p["id"]
             raise
 
@@ -2746,6 +2830,7 @@ class BrowserPool:
                              source_strategy: str | None = None,
                              allow_source_fallback: bool | None = None,
                              fast_routes: dict | Callable[[], dict] | None = None,
+                             doubao_chat_plan: str = "",
                              task_id: str | None = None) -> dict:
         """挑一个可调度且空闲的号出片；失败自动换号重试（最多 max_attempts 次）。
 
@@ -2763,6 +2848,11 @@ class BrowserPool:
         - max_attempts <= 0 表示不限次数：在 deadline（任务总时限）之前一轮轮换号重试，
           到点仍未出片才判失败。
         """
+        if doubao_chat_plan:
+            if (doubao_chat_plan not in doubao_plan.PLAN_VERSIONS or execution_mode not in ("auto", "chat")
+                    or video_count != 1 or not task_id or not on_account_try or not on_poll or not on_conversation_id):
+                raise PreSubmissionParametersError("无法安全执行已保存的豆包对话策略，未提交")
+            doubao_plan.validate(doubao_plan.DPLUS, model, duration, ratio, len(reference_image_paths or []))
         if delivery_policy == "link_only":
             if not sites.is_doubao_model(model):
                 raise PreSubmissionParametersError("仅直链模式目前仅支持豆包官方直链来源")
@@ -2929,7 +3019,7 @@ class BrowserPool:
                         if a["remaining"] < need:
                             short_seen += 1
                             continue
-                    if (config.ISOLATE_SHARED_EGRESS or account_work) and self._proxy_disabled(a["name"]):
+                    if self._proxy_disabled(a["name"]):
                         disabled_proxies.append(a["name"])
                         continue
                     # 两段拼接只在纯 API 路径实现（浏览器号会按 30 秒原样提交，拿不到片）
@@ -2963,6 +3053,10 @@ class BrowserPool:
                         continue
                     async with self._use_account(account, "generating"):
                         latest = next(x for x in self.list_accounts() if x['name'] == account)
+                        if want_site == sites.DOUBAO and any(
+                                self._activities.get(other) == "generating" for other in latest["same_login"]):
+                            waiting_possible = True
+                            continue
                         if not (self._work_ready(latest) if work_job else self._schedulable(latest)):
                             continue  # 等待期间状态变化
                         if not dispatched:
@@ -3019,11 +3113,21 @@ class BrowserPool:
                                 throttle_wait = True
                                 throttle_min = min(throttle_min, remaining_pause)
                                 continue
+                        # auto 按派发时的实际账号类型决定，工作号沿用工作模式。
+                        actual_mode = execution_mode
+                        if doubao_chat_plan:
+                            actual_mode = self.execution_mode_for(account, execution_mode)
+                            account_work = actual_mode == "work"
+                        dplus = bool(doubao_chat_plan and actual_mode == "chat")
                         picked = True
                         wait_deadline = 0.0
                         group_deadline = 0.0
                         attempt += 1
-                        if on_account_try:
+                        if dplus:
+                            group = await asyncio.to_thread(
+                                doubao_plan.input_group, prompt, duration, ratio, reference_image_paths)
+                            on_account_try(account, attempt, input_group=group)
+                        elif on_account_try:
                             on_account_try(account, attempt)
                         attempt_started = time.time()
                         attempt_error = None
@@ -3053,6 +3157,9 @@ class BrowserPool:
                             try:
                                 async with preparation:
                                     extra_delivery = {}
+                                    if dplus:
+                                        extra_delivery["doubao_strategy"] = doubao_plan.DPLUS
+                                        extra_delivery["doubao_version"] = doubao_plan.PLAN_VERSIONS[doubao_chat_plan]
                                     if task_id:
                                         extra_delivery["task_id"] = task_id
                                     if delivery_policy is not None:
@@ -3070,7 +3177,8 @@ class BrowserPool:
                                         on_balance=on_balance,
                                         reference_image_paths=reference_image_paths,
                                         on_retry=restarted, work_mode=account_work, video_count=video_count,
-                                        execution_mode=execution_mode, **extra_delivery))
+                                        execution_mode=actual_mode,
+                                        **extra_delivery))
                             except TimeoutError:
                                 if preparation.expired():
                                     raise TimeoutError(
@@ -3097,6 +3205,8 @@ class BrowserPool:
                             print(f"[pool] {account} 不是豆包会员，接不了 {model} → 记为免费号、换号: {e}",
                                   flush=True)
                             self.set_tier(account, "free")
+                            if dplus:
+                                raise
                             last_err = e
                             say(f"{account} 是豆包免费号，用不了 {model} → 换会员号")
                             tried.add(account)
@@ -3218,7 +3328,7 @@ class BrowserPool:
                             if getattr(e, "reply_throttled", False):
                                 self.note_egress_throttle(account, str(e))
                                 self.note_account_throttle(account, str(e))
-                            if not e.allow_account_retry:
+                            if dplus or not e.allow_account_retry:
                                 raise
                             if (portrait_refusal(e) and portrait_retries < config.PORTRAIT_RETRIES
                                     and time_left()):
@@ -3320,6 +3430,9 @@ class BrowserPool:
                                 detail = ("任务中断，已保留可恢复的会话" if isinstance(error, asyncio.CancelledError)
                                           else redact_error(error) if error else "")
                                 on_attempt_end(account, attempt, attempt_started, detail)
+                        if dplus:
+                            # 仍执行上面的限流/额度记录，绝不进入换号或下一轮重提。
+                            raise last_err
                         self._mark_attempt_failed(account)
                         say(f"{account} 没出成（{str(last_err or '')[:150]}）→ 换下一个号")
                         tried.add(account)

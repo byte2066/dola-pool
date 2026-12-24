@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 TYPES = ("work", "personal")
+PORTRAIT_AUTH_PENDING = ".portrait-auth-pending"
 
 
 def cookie_type(cookies: list[dict]) -> str:

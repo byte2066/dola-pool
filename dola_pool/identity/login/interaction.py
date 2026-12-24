@@ -18,20 +18,28 @@ class LoginControl:
         self.update = update
         self.challenge_id = ""
         self.kind = ""
+        self.code_length = 6
         self.deadline = 0.0
         self.actions = asyncio.Queue(maxsize=1)
         self.refresh_event = asyncio.Event()
+        self.qr_refreshes = 0
 
     def stage(self, message: str, phase="authorizing"):
         self.update(phase=phase, stage=message)
 
     def set_qr(self, data_url: str):
-        self.update(phase="waiting_user", qr_image=data_url, qr_updated_at=time.time())
+        if not self.refresh_event.is_set():
+            self.update(phase="waiting_user", qr_image=data_url, qr_updated_at=time.time())
+
+    def invalidate_qr(self):
+        self.qr_refreshes += 1
+        self.update(qr_image=None, qr_updated_at=None, qr_refreshes=self.qr_refreshes)
 
     def clear_qr(self):
         self.update(qr_image=None, qr_updated_at=None)
 
     def request_refresh(self):
+        self.clear_qr()
         self.refresh_event.set()
 
     def consume_refresh(self) -> bool:
@@ -59,21 +67,25 @@ class LoginControl:
         elif age_confirmed:
             raise ValueError("当前登录无需年龄确认")
         code = code.strip()
-        if self.kind == "code" and not re.fullmatch(r"[0-9]{6}", code):
-            raise ValueError("请输入六位验证码")
+        if self.kind == "code":
+            if not re.fullmatch(r"[0-9]{4,6}", code) or (self.code_length and len(code) != self.code_length):
+                raise ValueError("请输入六位验证码" if self.code_length == 6 else "请核对短信验证码的位数和数字")
         self.actions.put_nowait(code if self.kind == "code" else self.kind)
         self.challenge_id = ""
         self.update(challenge=None)
 
-    async def ask(self, kind: str, stage: str, remaining: float):
+    async def ask(self, kind: str, stage: str, remaining: float, *, code_length: int | None = 6):
         if kind not in ("code", "continue", "age"):
             raise ValueError("不支持的登录确认方式")
         self.clear()
         self.kind = kind
+        self.code_length = code_length
         self.deadline = time.monotonic() + remaining
         self.challenge_id = uuid.uuid4().hex
-        self.update(phase="waiting_user", stage=stage, challenge={
-            "id": self.challenge_id, "kind": kind, "expires_at": time.time() + remaining})
+        challenge = {"id": self.challenge_id, "kind": kind, "expires_at": time.time() + remaining}
+        if kind == "code" and code_length != 6:
+            challenge["code_length"] = code_length
+        self.update(phase="waiting_user", stage=stage, challenge=challenge)
         try:
             return await asyncio.wait_for(self.actions.get(), timeout=remaining)
         except TimeoutError:

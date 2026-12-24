@@ -51,10 +51,14 @@ const reply = (index,data,status=200) => requests[index].resolve({ok:status===20
   assert.equal(node('#requestStatus').hidden,true);
 
   execute('loginPlatforms='+process.argv[3]);
+  node('#f_site').focus=()=>{};
   const loading=execute('openAddAccount()');
   assert.equal(node('#dlg').style.display,'flex');
   assert(node('#dlgBox').innerHTML.includes('正在加载代理列表'));
   assert(node('#dlgBox').innerHTML.includes('disabled'));
+  assert.equal(execute("addSite+':'+addMode"),'doubao:phone');
+  assert.match(node('#dlgBox').innerHTML,/id="f_phoneTerms" checked/);
+  execute("setAddSite('dola')");
   node('#f_email').value='still-typing@example.test';
   reply(4,{default_proxy:'http://example.invalid:7890',proxies:[{id:'p1',name:'Proxy one',enabled:true}]});await loading;
   assert(node('#dlg [data-add-proxy]').innerHTML.includes('Proxy one'));
@@ -79,15 +83,27 @@ const reply = (index,data,status=200) => requests[index].resolve({ok:status===20
   assert.equal(node('#requestStatus').hidden,true);
 
   const dialog=()=>node('#dlgBox').innerHTML;
-  node('#f_site').focus=()=>{};
   const opening=execute('openAddAccount()');
+  execute("setAddSite('dola')");
   assert.match(dialog(),/Google 登录[\s\S]*Apple 登录[\s\S]*Cookie 导入/);
   assert(!dialog().includes('扫码登录'));
   node('#f_name').value='my_account';
   execute("setAddSite('doubao')");
-  reply(8,{proxies:[]});await opening;
+  reply(8,{default_proxy:'http://overseas.invalid',proxies:[
+    {name:'domestic-sample',id:'cn',enabled:true,site_scope:'doubao'},
+    {name:'overseas-sample',id:'jp',enabled:true,site_scope:'dola'}]});await opening;
+  assert(node('#dlg [data-add-proxy]').innerHTML.includes('domestic-sample'));
+  assert(!node('#dlg [data-add-proxy]').innerHTML.includes('overseas-sample'));
   assert(node('#dlg [data-add-proxy]').innerHTML.includes('服务主机直连'));
-  assert.match(dialog(),/扫码登录[\s\S]*Cookie 导入/);
+  assert.match(dialog(),/手机号登录[\s\S]*扫码登录[\s\S]*Cookie 导入/);
+  assert(dialog().includes('获取短信验证码'));
+  node('#f_phone').value='1234';
+  node('#f_phoneTerms').checked=true;
+  await execute('submitAddAccount()');
+  node('#f_phone').value='13800000000';
+  node('#f_phoneTerms').checked=false;
+  await execute('submitAddAccount()');
+  assert.equal(requests.length,9);
   assert(!/Google|Apple|f_pass|f_cookies/.test(dialog()));
   assert.equal(node('#f_name').value,'my_account');
   execute("setAddMode('cookie')");
@@ -124,7 +140,7 @@ const reply = (index,data,status=200) => requests[index].resolve({ok:status===20
   execute('loadProxies=()=>{}');
   const saving=execute("submitProxy('')");
   assert.deepStrictEqual(JSON.parse(requests[11].options.body),{
-    name:'1024Proxy',protocol:'http',remark:'',mode:'extract',extract_url:link,extract_interval:60,
+    site_scope:'dola',name:'1024Proxy',protocol:'http',remark:'',mode:'extract',extract_url:link,extract_interval:60,
   });
   reply(11,{});await saving;
   node('#white_type').value='json';
@@ -181,11 +197,14 @@ const reply = (index,data,status=200) => requests[index].resolve({ok:status===20
   execute("openLoginProgress('qr_acc','扫码登录')");
   const qrPng='data:image/png;base64,iVBORw0KGgo=';
   reply(16,{jobs:{qr_acc:{status:'running',method:'qr',phase:'waiting_user',cancellable:true,
-    stage:'请用豆包或飞书 App 扫描下方二维码并确认登录',qr_image:qrPng}}});
+    stage:'请用豆包或飞书 App 扫描下方二维码并确认登录',qr_image:qrPng,qr_get:{http:200},qr_check:{http:404,code:111}}}});
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(node('#loginQrBox').hidden,false);
   assert.equal(node('#loginQrImg').src,qrPng);
+  assert(node('#loginQrDetail').textContent.includes('轮询 HTTP 404 · 业务码 111'));
   const refreshing=execute('refreshLoginQr()');
+  assert(node('#loginQrBox').hidden);
+  assert.equal(node('#loginQrImg').src,'');
   assert.equal(requests[17].path,'/api/admin/jobs/qr_acc/login-refresh');
   reply(17,{ok:true});
   await refreshing;
@@ -209,6 +228,38 @@ const reply = (index,data,status=200) => requests[index].resolve({ok:status===20
   reply(20,{ok:true});
   await confirmation;
   assert.equal(node('#loginAgeBox').hidden,true);
+  const mobile=execute('openAddAccount()');
+  reply(21,{proxies:[]});await mobile;
+  node('#f_name').value='sms_test';
+  node('#f_phone').value='+86 138-0000-0000';
+  node('#f_phoneTerms').checked=true;
+  const requestSms=execute('submitAddAccount()');
+  assert.deepStrictEqual(JSON.parse(requests[22].options.body),
+    {name:'sms_test',site:'doubao',login_method:'phone',phone:'13800000000',terms_accepted:true,proxy_id:null});
+  reply(22,{job:'running'});await requestSms;
+  reply(23,{jobs:{sms_test:{status:'running',method:'phone',site:'doubao',phase:'waiting_user',
+    challenge:{kind:'code',id:'sms',code_length:4}}}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(node('#loginCodeBox').hidden,false);
+  assert.equal(node('#loginCode').type,'text');
+  assert.equal(node('#loginCode').maxLength,4);
+  assert.equal(node('#loginCodeLabel').textContent,'4 位短信验证码');
+  node('#loginCode').value='123456';
+  await execute('submitLoginAnswer()');
+  assert.equal(requests.length,24);
+  node('#loginCode').value='0123';
+  const smsAnswer=execute('submitLoginAnswer()');
+  await execute('submitLoginAnswer()');
+  assert.equal(requests.length,25);
+  assert.equal(requests[24].path,'/api/admin/jobs/sms_test/login-answer');
+  assert.deepStrictEqual(JSON.parse(requests[24].options.body),{challenge_id:'sms',code:'0123'});
+  assert.equal(node('#loginCode').value,'');
+  reply(24,{ok:true});await smsAnswer;
+  execute("openLoginProgress('apple_test','Apple 登录')");
+  reply(25,{jobs:{apple_test:{status:'running',method:'apple',site:'dola',phase:'waiting_user',
+    challenge:{kind:'code',id:'apple'}}}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(node('#loginCode').type,'password');
   // 固定视口和触发器位置，验证长列表不再因为内容变高向上翻。
   ctx.window={visualViewport:{width:390,height:682,offsetLeft:0,offsetTop:0}};
   ctx.innerHeight=682;

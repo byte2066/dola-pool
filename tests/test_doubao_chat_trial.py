@@ -77,7 +77,7 @@ def test_payload_and_receipt_experiment(tmp_path, monkeypatch, strategy, agent):
             assert param["input_box_content"]["user_input_content"] == text
     assert dp.submits == 1 and len(dp.replies) == 1 and dp.reply_images == [[]]
     assert dp.reply_payloads[0].get("chat_ability") == (DIALOGUE if dialogue else None)
-    assert dp.replies == (["确认生成，使用 Seedance 2.0 Fast，画幅 9:16，时长 11 秒，720p。"]
+    assert dp.replies == (["确认生成视频，使用 Seedance 2.0 Fast 模型，比例：9:16，时长：11 秒，720p。"]
                           if strategy == "dialogue_specs" else ["确认生成"])
     first_intent = next(r for r in dp.reports if r["trial"].get("intent_at"))
     assert not first_intent["confirmed"] and "reply_ack_at" not in first_intent["trial"]
@@ -229,7 +229,8 @@ def test_admin_round_trip_one_request_one_job_and_one_confirmation(admin, tmp_pa
     assert attempt["input_group"] and attempt["doubao_strategy"] == "dialogue_specs"
     assert attempt["doubao_receipt"]["trial"]["reply_ack_at"]
     assert not admin.store.fast_route_stats()
-    assert summarize(tmp_path/"tasks.db")["groups"]["v1/D+"]["first_pass"] == 1
+    assert attempt["strategy_version"] == attempt["doubao_receipt"]["trial"]["version"] == 3
+    assert summarize(tmp_path/"tasks.db")["groups"]["v3/D+"]["first_pass"] == 1
 
 
 def test_admin_refuses_invalid_and_blocked_without_force(admin, monkeypatch):
@@ -391,3 +392,132 @@ def test_direct_creation_with_multiple_results_ambiguous(tmp_path, monkeypatch):
     with pytest.raises(UpstreamReplyError, match="多个视频"):
         execute(dp, tmp_path, monkeypatch)
     assert not dp.downloaded and dp.submits == 1 and not dp.replies
+
+
+# 来自 D+ 首次实测的参数与原图说明（节选）。记录在声音字段截断，末句为模拟。
+CREATOR_PREFIX = """我将按两张原创插画制作《晨湖飞行》，请先确认以下生成参数：
+**视频生成参数确认**
+- **模型：** Seedance 2.0 Fast
+- **时长：** 5 秒
+- **比例：** 9:16 竖屏
+- **输出：** 720p
+- **素材：** 图1锁定橙红色热气球、米白色横条与藤编吊篮；图2锁定清晨雪峰、松林、湖泊和右侧朝阳
+- **声音：** """
+CREATOR_OFFER = CREATOR_PREFIX + "静音。确认后我会按以上参数开始生成视频。"
+
+
+def creator_checklist(text=CREATOR_OFFER, **changes):
+    return proposal(text, **{"agent": "Agent-Creation", "images": IMAGES[:2],
+                             "chat_ability": DIALOGUE, "ai_creation_res_code": "710082041", **changes})
+
+
+def run_creator_trial(dp, tmp_path, monkeypatch):
+    dp.reports = []
+
+    def observe(now, doubao_receipt=None, **_):
+        if doubao_receipt:
+            dp.reports.append(json.loads(json.dumps(doubao_receipt)))
+
+    return run(dp, tmp_path, monkeypatch, duration=5, count=2, doubao_strategy="dialogue_specs",
+               on_conversation_id=lambda *_: None, on_poll=observe)
+
+
+def test_dplus_creator_checklist_confirms_exactly_once(tmp_path, monkeypatch):
+    offer = creator_checklist()
+    video = bound_video()
+    item = video["content_block"][0]["content"]["rich_media_layout_block"]["media"][0]["creation"]
+    item["gen_detail"]["ref_images"] = [{"uri": name} for name in IMAGES[:2]]
+    dp = Trial([offer, offer, offer, chain(parent())], [chain(video)])
+    result = run_creator_trial(dp, tmp_path, monkeypatch)
+    assert dp.submits == 1 and dp.replies == ["确认生成视频，使用 Seedance 2.0 Fast 模型，比例：9:16，时长：5 秒，720p。"]
+    assert dp.reply_images == [[]] and dp.reply_payloads[0]["chat_ability"] == DIALOGUE
+    receipt = result["doubao_receipt"]
+    assert receipt["confirmed"] and receipt["binding"] == "verified"
+    assert receipt["trial"]["intent_at"] <= receipt["trial"]["reply_ack_at"]
+    assert receipt["trial"]["version"] == 3
+
+
+def test_dplus_creator_partial_requires_finished_safe_message(tmp_path, monkeypatch):
+    first = creator_checklist(CREATOR_PREFIX, is_finish="0")
+    ready = creator_checklist(CREATOR_PREFIX + "静音。是否按以上参数开始生成视频？")
+    dp = Trial([first, ready, ready], [])
+    dp.ack = False
+    with pytest.raises(TimeoutError, match="未取得有效回执"):
+        run_creator_trial(dp, tmp_path, monkeypatch)
+    assert dp.submits == 1 and len(dp.replies) == 1 and not dp.reports[-1]["confirmed"]
+    assert dp.reports[-1]["trial"]["intent_at"]
+    changed = creator_checklist("确认即同意相关条款。", is_finish="0")
+    dp = Trial([changed, ready, ready], [])
+    with pytest.raises(UpstreamReplyError):
+        run_creator_trial(dp, tmp_path, monkeypatch)
+    assert dp.submits == 1 and not dp.replies
+
+
+@pytest.mark.parametrize("changes", [
+    {"text": CREATOR_PREFIX}, {"agent": "豆包"}, {"agent": "Agent-GeneralTask"},
+    {"ai_creation_res_code": "710082042"}, {"ai_creation_res_code": "710022004"},
+    {"text": CREATOR_OFFER.replace("5 秒", "6 秒")}, {"text": CREATOR_OFFER.replace("720p", "1080p")},
+    {"text": CREATOR_OFFER.replace("9:16", "16:9")}, {"text": CREATOR_OFFER.replace("Fast", "Mini")},
+    {"text": CREATOR_OFFER.replace("图2锁定", "图1锁定")}, {"images": IMAGES[:2][::-1]},
+    {"blocks": [{"button_block": {"scene": "creation_portrait_video_auth_confirm"}}]},
+    {"blocks": [{"button_block": {"scene": "pay"}}]}, {"blocks": [{"consent_block": {"required": True}}]},
+    {"text": "请确认素材均已获充分授权。" + CREATOR_OFFER},
+    {"text": "确认即同意《使用规范》。" + CREATOR_OFFER},
+    {"text": "请承诺素材合法合规。" + CREATOR_OFFER},
+    {"text": "请确认你拥有素材使用权。" + CREATOR_OFFER},
+    {"text": "需要消耗1次机会。" + CREATOR_OFFER},
+    {"text": "需支付2元。" + CREATOR_OFFER}, {"text": "视频生成需要消耗积分。" + CREATOR_OFFER},
+    {"text": "目前无法生成视频。" + CREATOR_OFFER}, {"text": "先不要生成。" + CREATOR_OFFER},
+    {"text": "请重新上传图1。" + CREATOR_OFFER},
+])
+def test_dplus_preflight_is_not_permission(tmp_path, monkeypatch, changes):
+    offer = creator_checklist(**changes)
+    dp = Trial([offer, offer, chain(parent())], [chain(bound_video())])
+    with pytest.raises((UpstreamReplyError, g.DoubaoQuotaError, TimeoutError)):
+        run_creator_trial(dp, tmp_path, monkeypatch)
+    assert dp.submits == 1 and not dp.replies and not dp.downloaded
+    assert not any(r["trial"].get("intent_at") for r in dp.reports)
+
+
+def test_dplus_preflight_scoped_and_rechecked(tmp_path, monkeypatch):
+    plain = creator_checklist()
+    m = g._messages(plain)[-1]
+    assert not doubao_video.matches_video_offer(m, duration=5, ratio="9:16", attachments=2)
+    assert not any(plan.matches_offer(m, group, 5, "9:16", 2) for group in plan.GROUPS if group != "dialogue_specs")
+    auth = creator_checklist(blocks=[{"button_block": {"scene": "creation_portrait_video_auth_confirm"}}])
+    for start, end in [(plain, auth), (plain, creator_checklist(images=IMAGES[:2][::-1]))]:
+        dp = Trial([start, end], [])
+        with pytest.raises((TimeoutError, UpstreamReplyError)):
+            run_creator_trial(dp, tmp_path, monkeypatch)
+        assert dp.submits == 1 and not dp.replies
+    for previous in ("请同意素材合规承诺", "需支付2元", "本次已提交生成"):
+        first = creator_checklist()
+        first["messages"].insert(1, bot(6, previous, agent="Agent-Creation", ai_creation_res_code="710082041"))
+        dp = Trial([first, plain, chain(parent())], [chain(bound_video())])
+        with pytest.raises((TimeoutError, UpstreamReplyError)):
+            run_creator_trial(dp, tmp_path, monkeypatch)
+        assert not dp.replies
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("请确认素材合规承诺，回复确认即同意条款。", "permission_or_payment"),
+    ("本次自动续费。", "permission_or_payment"),
+    ("视频任务已启动。", "execution_signal"),
+    ("已进入视频生成队列。", "execution_signal"),
+    ("本次视频申请已被受理。", "execution_signal"),
+])
+@pytest.mark.parametrize("history_code", [None, "", "0", "710082041"])
+def test_dplus_preserves_preflight_warning_even_if_missing_on_reread(
+        text, expected, history_code, tmp_path, monkeypatch):
+    if history_code is None:
+        current = initial = creator_checklist(text + CREATOR_OFFER)
+    else:
+        current = creator_checklist()
+        initial = creator_checklist()
+        initial["messages"].insert(1, bot(6, text, agent="Agent-Creation", ai_creation_res_code=history_code))
+    dp = Trial([initial, current, chain(parent())], [chain(bound_video())])
+    with pytest.raises(TimeoutError if expected == "execution_signal" else UpstreamReplyError):
+        run_creator_trial(dp, tmp_path, monkeypatch)
+    assert dp.submits == 1 and not dp.replies
+    assert dp.reports[-1]["trial"]["confirmation_block"] == expected
+    assert not any(r["trial"].get("intent_at") for r in dp.reports)

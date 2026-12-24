@@ -134,7 +134,10 @@ def test_legacy_cookie_selection_and_explicit_method_conflict():
         service.prepare(LoginRequest(name="old", login_method="google", cookies=cookies))
 
 
-def test_qr_refresh_control_and_cleanup():
+def test_qr_refresh_control_and_cleanup(monkeypatch, tmp_path):
+    from dola_pool.network import proxy_store
+    monkeypatch.setattr(proxy_store, "DB_PATH", tmp_path / "pool.db")
+
     async def scenario():
         registry = LoginRegistry()
         platform = Platform("doubao", "豆包", "https://www.doubao.com/chat/", "zh-CN")

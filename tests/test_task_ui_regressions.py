@@ -50,6 +50,33 @@ const dialogText=(parts,...values)=>parts.reduce((s,p,i)=>s+p+(values[i]||''),''
     subprocess.run([node, "-e", script], check=True, capture_output=True, timeout=15)
 
 
+@pytest.mark.parametrize("confirmed, expected_status", [(True, 422), (False, 502)])
+def test_image_replies_reach_admin_tasks_even_after_switch(tmp_path, monkeypatch, confirmed, expected_status):
+    import server
+    from dola_pool.generation.image_gen import ImageTextOnlyError
+    from dola_pool.tasks.store import TaskStore
+
+    replies = ["豆包已接收" + "详细说明" * 120, "只提供提示词 <测试>"]
+
+    class Pool:
+        async def generate_image(self, *args, **kwargs):
+            for i, account in enumerate(("first", "last")):
+                kwargs["on_account_try"](account, ["first", "last"][:i+1])
+                kwargs["on_reply"](account, replies[i])
+            failure = ImageTextOnlyError if confirmed else RuntimeError
+            raise failure("仅收到文字回复，未返回图片")
+
+    monkeypatch.setattr(server, "store", TaskStore(str(tmp_path / "tasks.db")))
+    monkeypatch.setattr(server, "pool", Pool())
+    monkeypatch.setattr(server, "_admin_auth", lambda *_: None)
+    with pytest.raises(server.HTTPException) as error:
+        run(server._generate_images({}, {"model": "doubao-seedream-5.0-flash", "prompt": "猫"}))
+    assert error.value.status_code == expected_status
+    row, = run(server.admin_tasks())["tasks"]
+    assert row["status"] == "failed" and row["upstream_note"] == replies[-1]
+    assert [(n["account"], n["note"]) for n in json.loads(row["upstream_notes"])] == list(zip(["first", "last"], replies))
+
+
 def test_internal_upload_timeout_keeps_reason_and_note(tmp_path, monkeypatch):
     import server
     from dola_pool.tasks import store

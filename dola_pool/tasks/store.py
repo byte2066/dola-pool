@@ -96,6 +96,7 @@ class TaskStore:
                 ("attempt", "INTEGER DEFAULT 0"),
                 ("attempted_accounts", "TEXT"),
                 ("attempt_history", "TEXT"),
+                ("doubao_chat_plan", "TEXT DEFAULT ''"),
                 ("work_pair_state", "TEXT DEFAULT ''"),
                 # 超时任务自动取回：watching（后台盯着）/ recovered（已取回）/ gave_up（放弃）
                 ("recover_state", "TEXT DEFAULT ''"),
@@ -297,6 +298,7 @@ class TaskStore:
         source_strategy="",
         allow_source_fallback=0,
         task_type="video",
+        doubao_chat_plan="",
     ):
         now = time.time()
         normalized_type = "image" if task_type == "image" else "video"
@@ -345,8 +347,8 @@ class TaskStore:
                 "conversation_id,deadline_at,last_poll_at,failure_code,reference_images,"
                 "api_key_hash,api_key_name,started_at,finished_at,client_concurrency_limit,"
                 "reference_source,prompt_supplement,execution_mode,requested_mode,video_count,reference_count,"
-                "delivery_policy,require_unwatermarked,source_strategy,allow_source_fallback,task_type"
-                ") VALUES (?,?,?,?,?,'queued',?,?,?,NULL,NULL,0,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "delivery_policy,require_unwatermarked,source_strategy,allow_source_fallback,task_type,doubao_chat_plan"
+                ") VALUES (?,?,?,?,?,'queued',?,?,?,NULL,NULL,0,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     task_id,
                     clamped["model"],
@@ -373,6 +375,7 @@ class TaskStore:
                     clamped["source_strategy"],
                     1 if allow_source_fallback else 0,
                     clamped["task_type"],
+                    doubao_chat_plan,
                 ),
             )
             self._conn.commit()
@@ -440,6 +443,20 @@ class TaskStore:
             self._conn.execute(f"UPDATE tasks SET {cols} WHERE id=?", vals)
             self._conn.commit()
 
+    def update_chat_attempt(self, task_id, owner, conversation, previous_history, **fields):
+        """同步生成线程可能晚于取消/恢复返回。只允许当前会话的当前尝试推进一次。"""
+        fields = self._clamp_fields(fields)
+        fields["updated_at"] = time.time()
+        cols = ", ".join(f"{key}=?" for key in fields)
+        with _LOCK, self._conn:
+            changed = self._conn.execute(
+                f"UPDATE tasks SET {cols} WHERE id=? AND status='processing' AND execution_mode='chat' "
+                "AND account=? AND conversation_id IS ? AND attempt_history IS ?",
+                (*fields.values(), task_id, owner, conversation, previous_history),
+            )
+            if changed.rowcount != 1:
+                raise RuntimeError("任务或原会话已变化，已停止发送")
+
     def fast_route_stats(self):
         from dola_pool.generation import doubao_receipts
         with _LOCK:
@@ -449,6 +466,18 @@ class TaskStore:
                 "AND COALESCE(recover_state,'')!='watching' ORDER BY created_at DESC LIMIT 200",
                 (doubao_receipts.FAST_ID,)).fetchall()
         return doubao_receipts.route_stats(rows)
+
+    def dplus_stats(self):
+        from dola_pool.generation import doubao_receipts
+        with _LOCK:
+            rows = self._conn.execute(
+                "SELECT model,account,conversation_id,execution_mode,doubao_chat_plan,attempt_history,status,"
+                "validation_status,validation_error,failure_code,upstream_error,error,doubao_download_vid "
+                "FROM tasks WHERE model=? AND execution_mode='chat' AND doubao_chat_plan LIKE 'dialogue_specs_v%' "
+                "AND status IN ('failed','completed') AND id NOT GLOB 'test_plan_*' "
+                "AND COALESCE(recover_state,'')!='watching' ORDER BY created_at DESC LIMIT 200",
+                (doubao_receipts.FAST_ID,)).fetchall()
+        return doubao_receipts.dplus_stats(dict(row) for row in rows)
 
     def record_doubao_receipt(self, task_id, account, conversation_id, receipt):
         """续查只更新匹配会话。不得覆盖新尝试、重复计数或改变任务状态。"""

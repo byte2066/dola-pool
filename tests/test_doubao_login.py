@@ -10,15 +10,17 @@ from fastapi import HTTPException
 
 
 @pytest.fixture
-def srv(monkeypatch):
+def srv(monkeypatch, tmp_path):
     import server
+
+    monkeypatch.setattr(server.proxy_store, "DB_PATH", tmp_path / "pool.db")
 
     monkeypatch.setattr(server, "_admin_auth", lambda key: None)
     monkeypatch.setattr(server, "JOBS", {})
     monkeypatch.setattr(server, "ADD_ACCOUNT_SEM", asyncio.Semaphore(1))
     monkeypatch.setattr(server, "ADD_SEM_HOLDER", {"what": ""})
     monkeypatch.setattr(server, "pool", Mock(accounts=[]))
-    monkeypatch.setattr(server, "validate_proxy_ids", lambda ids: ids)
+    monkeypatch.setattr(server, "validate_proxy_ids", lambda ids, **kwargs: ids)
     monkeypatch.setattr(server, "get_account_proxy", lambda name: None)
     monkeypatch.setattr(server, "set_account_proxy", Mock())
     monkeypatch.setattr(server.cred_store, "store", Mock(side_effect=AssertionError))
@@ -82,7 +84,7 @@ def test_qr_add_uses_cookie_verification(srv, monkeypatch, verified):
     monkeypatch.setattr(srv, "import_cookie_account", AsyncMock(return_value={"verified": verified}))
 
     async def login(name, stage):
-        bind.assert_called_once_with(name, "proxy1")
+        bind.assert_called_once_with(name, "proxy1", site="doubao")
         stage("等待扫码")
         assert srv.JOBS[name]["stage"] == "等待扫码"
         return cookies
@@ -240,7 +242,7 @@ def test_first_response_retries_once_on_same_page(second_ok):
     assert 0 < second.kwargs["timeout"] <= first.kwargs["timeout"] <= 15000
 
 
-def test_panel_qr_image_streamed_refreshed_and_cleared(srv, monkeypatch):
+def test_panel_qr_image_streamed_refreshed_and_cleared(srv, monkeypatch, tmp_path):
     import base64
     from fastapi import Response
 
@@ -253,14 +255,21 @@ def test_panel_qr_image_streamed_refreshed_and_cleared(srv, monkeypatch):
     finish = asyncio.Event()
     refreshed = asyncio.Event()
 
-    async def fake_flow(name, stage, *, on_qr=None, refresh_requested=None):
+    async def fake_flow(name, stage, *, on_qr=None, refresh_requested=None,
+                        diagnostics=None, invalidate_qr=None):
         assert on_qr is not None and refresh_requested is not None
+        diagnostics(qr_get={"http": 200, "code": "0", "token": "private-get"})
         on_qr(url1)
+        for _ in range(40):
+            diagnostics(qr_check={"http": 200, "code": "0"})
         stage("请用豆包或飞书 App 扫描下方二维码并确认登录")
         ready.set()
         while not refresh_requested():
             await asyncio.sleep(0.01)
+        invalidate_qr()
+        diagnostics(qr_get=None, qr_check=None, qr_scan=None)
         on_qr(url2)
+        diagnostics(qr_scan="2")
         refreshed.set()
         await finish.wait()
         return cookies
@@ -276,7 +285,14 @@ def test_panel_qr_image_streamed_refreshed_and_cleared(srv, monkeypatch):
         payload = await srv.admin_jobs(response=resp)
         assert resp.headers["Cache-Control"] == "no-store, private"
         assert payload["jobs"]["panelqr"]["qr_image"] == url1
+        await srv.admin_login_mobile_404("panelqr")
+        report = _qr_events(tmp_path)[-1]
+        assert report["event"] == "mobile_404" and report["display_count"] == 1
+        assert report["qr_check"] == {"http": 200, "code": "0"} and report["polls"] == 40
+        assert report["qr_age_ms"] >= 0 and report["qr_scan"] is None
+        assert srv.JOBS["panelqr"]["qr_mobile_404"]["issued_at"] == srv.JOBS["panelqr"]["qr_updated_at"]
         await srv.admin_login_refresh("panelqr")
+        assert srv.JOBS["panelqr"]["qr_image"] is None
         await asyncio.wait_for(refreshed.wait(), timeout=2)
         assert srv.JOBS["panelqr"]["qr_image"] == url2
         finish.set()
@@ -286,6 +302,108 @@ def test_panel_qr_image_streamed_refreshed_and_cleared(srv, monkeypatch):
     assert srv.JOBS["panelqr"]["status"] == "success"
     assert srv.JOBS["panelqr"]["qr_image"] is None
     assert "private-qr" not in json.dumps(srv.JOBS)
+    rows = _qr_events(tmp_path)
+    assert len(rows) < 22 and len({r["attempt"] for r in rows}) == 1
+    assert rows[-1]["phase"] == "success" and rows[-1]["verified"] is True
+    assert rows[-1]["display_count"] == 2 and rows[-1]["refreshes"] == 1
+    assert rows[-1]["qr_scan"] == "2" and rows[-1]["last_poll_age_ms"] is None
+    assert all(s not in repr(rows) for s in ["panelqr", "private-", url1, url2, "App"])
+
+
+def _qr_events(tmp_path):
+    return [json.loads(line) for path in sorted((tmp_path / "qr_diagnostics").glob("*.log"))
+            for line in path.read_text().splitlines()]
+
+
+def test_failed_qr_requests_log_only_current_generation(monkeypatch, tmp_path):
+    from dola_pool.identity.doubao_login import _attach_qr_network_hooks
+    from dola_pool.identity.login.qr_diagnostics import QrDiagnostics
+    from dola_pool.network import proxy_store
+
+    monkeypatch.setattr(proxy_store, "DB_PATH", tmp_path / "pool.db")
+    trace = QrDiagnostics()
+    events, state = {}, {}
+    job = {"started_at": 1, "phase": "waiting_user"}
+    _attach_qr_network_hooks(SimpleNamespace(on=events.__setitem__), state,
+                             lambda **fields: trace.observe(job, fields))
+
+    def request(endpoint):
+        req = SimpleNamespace(url="https://private-url/passport/web/" + endpoint + "?token=secret")
+        events["request"](req)
+        return req
+
+    old = request("get_qrcode")
+    new = request("get_qrcode")
+    events["requestfailed"](old)
+    assert state["fetching"]
+    events["requestfailed"](new)
+    assert not state["fetching"]
+    events["requestfailed"](request("check_qrconnect"))
+    rows = _qr_events(tmp_path)
+    assert [r["event"] for r in rows] == ["state", "get_request_failed", "check_request_failed"]
+    assert "private-url" not in repr(rows) and "secret" not in repr(rows)
+
+
+def test_qr_history_survives_cancel_retry_timeout_and_error(srv, monkeypatch, tmp_path):
+    from dola_pool.identity.login.interaction import LoginTimeout
+
+    ready = asyncio.Event()
+
+    async def flow(name, stage, *, on_qr, diagnostics):
+        stage("private-stage")
+        on_qr("private-image")
+        diagnostics(qr_check={"http": 404, "code": "private-code"}, qr_scan="private-status")
+        diagnostics(qr_request_failed="check")
+        ready.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(srv, "doubao_login_flow", flow)
+    req = srv.AccountAdd(name="private-account", site="doubao", login_method="qr")
+
+    async def scenario():
+        await srv.admin_account_add(req)
+        await asyncio.wait_for(ready.wait(), timeout=2)
+        await srv.admin_login_mobile_404(req.name)
+        await srv._login_service().cancel(req.name)
+        assert req.name not in srv.JOBS
+        for error in (LoginTimeout("private-timeout"), RuntimeError("private-error")):
+            monkeypatch.setattr(srv, "doubao_login_flow", AsyncMock(side_effect=error))
+            await srv.admin_account_add(req)
+            await srv.LOGIN_TASKS[req.name]
+        await srv.admin_account_add(req)
+        await srv._login_service().cancel(req.name)
+
+    asyncio.run(scenario())
+    rows = _qr_events(tmp_path)
+    assert "private-" not in repr(rows)
+    assert len({r["attempt"] for r in rows}) == 4
+    assert [r["phase"] for r in rows if r["phase"] in ("cancelled", "failed", "timeout")] == [
+        "cancelled", "timeout", "failed", "cancelled"]
+    assert [r["event"] for r in rows if r["event"] != "state"] == ["check_request_failed", "mobile_404"]
+    assert next(r for r in rows if r["event"] == "mobile_404")["qr_check"] == {"http": 404}
+    assert next((tmp_path / "qr_diagnostics").glob("*.log")).stat().st_mode & 0o077 == 0
+
+
+def test_qr_write_failure_warns_but_does_not_block_login(srv, monkeypatch, tmp_path, caplog):
+    (tmp_path / "qr_diagnostics").write_text("private-content")
+
+    async def flow(name, stage, *, on_qr):
+        on_qr("private-image")
+        with pytest.raises(HTTPException) as error:
+            await srv.admin_login_mobile_404(name)
+        assert error.value.status_code == 503
+        return []
+
+    monkeypatch.setattr(srv, "doubao_login_flow", flow)
+    monkeypatch.setattr(srv, "import_cookie_account", AsyncMock(return_value={"verified": True}))
+
+    async def scenario():
+        await srv.admin_account_add(srv.AccountAdd(name="offline", site="doubao", login_method="qr"))
+        await srv.LOGIN_TASKS["offline"]
+
+    asyncio.run(scenario())
+    assert srv.JOBS["offline"]["status"] == "success"
+    assert "扫码诊断未写入" in caplog.text and "private-" not in caplog.text
 
 
 def test_wait_for_login_captures_deduplicates_and_refreshes_qr(monkeypatch):

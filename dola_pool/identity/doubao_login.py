@@ -1,18 +1,21 @@
-"""在服务主机的独立浏览器上下文中完成豆包官网扫码登录，并将二维码同步到管理面板。"""
+"""豆包官网独立登录窗口及扫码登录。"""
 import asyncio
 import base64
 import hashlib
 import inspect
 import os
 import re
+from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 
-from dola_pool.automation.browser import proxy_kwargs_for
+from dola_pool.automation import browser
 
 from .login.interaction import LoginCancelled, LoginTimeout
 from .login.platforms import DOUBAO
 from .login.runtime import login_window
 
+proxy_kwargs_for = partial(browser.proxy_kwargs_for, site=DOUBAO.key)
 DOUBAO_CHAT = DOUBAO.chat_url
 LOGIN_SECONDS = 300
 OPEN_DIALOG_SECONDS = 90
@@ -133,7 +136,7 @@ async def _open_login(page, stage, *, via_proxy: bool):
         raise DoubaoLoginError(f"豆包登录页返回 HTTP {response.status}。{suggestion}")
 
 
-async def _try_login_dialog(page, *, click_login: bool):
+async def _try_login_dialog(page, *, click_login: bool, prefer_qr: bool = True):
     """只操作官网的下载提示、登录入口和扫码切换，不点击协议或授权按钮。"""
     from patchright.async_api import TimeoutError as BrowserTimeout
 
@@ -168,6 +171,8 @@ async def _try_login_dialog(page, *, click_login: bool):
             raise
         return False
 
+    if not prefer_qr:
+        return await _safe_visible(login) and not await _safe_visible(promo)
     # 窄窗口默认只显示手机号登录，扫码入口在弹窗右上角。
     switch = login.locator('[data-testid="qrcode_switcher"]:visible').first
     qr = login.locator('[data-testid="qrcode_image"]:visible').first
@@ -296,51 +301,97 @@ async def _collect_settled_cookies(context, page, initial_cookies: list[dict], n
     return best
 
 
-def _attach_qr_network_hooks(page, qr_state: dict):
-    """直接监听官方 /passport/web/get_qrcode 与 check_qrconnect 响应，获取无损原图二维码与精准扫码状态。"""
+def _invalidate_qr(state, invalidate_qr):
+    state.update(epoch=state.get("epoch", 0) + 1, data_url="", status="", awaiting=True,
+                 displayed=False, fetching=False)
+    if invalidate_qr:
+        invalidate_qr()
+
+
+def _attach_qr_network_hooks(page, qr_state: dict, diagnostics=None, invalidate_qr=None):
+    """只传递状态和数字错误码。按请求开始时的代次丢弃刷新前的迟到响应。"""
     if page is None or not hasattr(page, "on"):
         return
-    pending: set[asyncio.Task] = set()
+    pending = set()
+    epochs = {}
 
-    async def handle_response(response):
-        url = getattr(response, "url", "") or ""
-        if _GET_QRCODE_PATH not in url and _CHECK_QRCODE_PATH not in url:
-            return
-        if getattr(response, "status", 0) != 200:
-            return
+    def on_request(request):
+        if _GET_QRCODE_PATH in request.url or _CHECK_QRCODE_PATH in request.url:
+            if _GET_QRCODE_PATH in request.url:
+                if qr_state.get("data_url") or qr_state.get("displayed"):
+                    _invalidate_qr(qr_state, invalidate_qr)
+                else:
+                    qr_state["epoch"] = qr_state.get("epoch", 0) + 1
+                qr_state.update(network=True, fetching=True, awaiting=False, status="")
+                if diagnostics:
+                    diagnostics(qr_check=None, qr_get=None, qr_scan=None)
+            epochs[id(request)] = qr_state.get("epoch", 0)
+
+    async def handle_response(response, epoch, is_get):
+        http = response.status
         try:
             payload = await response.json()
         except Exception:
+            payload = None
+        if epoch != qr_state.get("epoch", 0) or qr_state.get("awaiting"):
             return
-        data = payload.get("data") if isinstance(payload, dict) else None
-        if not isinstance(data, dict):
+        payload = payload if isinstance(payload, dict) else {}
+        data = payload.get("data")
+        data = data if isinstance(data, dict) else {}
+        code = str(data.get("error_code", payload.get("error_code", payload.get("code", ""))))
+        result = {"http": http}
+        if re.fullmatch(r"-?[0-9]{1,10}", code):
+            result["code"] = code
+        if diagnostics:
+            diagnostics(**{"qr_get" if is_get else "qr_check": result})
+        if is_get:
+            qr_state["fetching"] = False
+        if http != 200:
             return
-        if _GET_QRCODE_PATH in url:
+        if is_get:
             qr_url = _normalize_qr_data_url(str(data.get("qrcode") or ""))
             if qr_url:
                 qr_state["data_url"] = qr_url
-                qr_state["status"] = "waiting"
-        elif _CHECK_QRCODE_PATH in url:
+                if not qr_state.get("status"):
+                    qr_state["status"] = "waiting"
+        else:
             status = str(data.get("status") or "")
-            if status:
+            if status in {"1", "2", "3", "4", "5"}:
                 qr_state["status"] = status
+                if diagnostics:
+                    diagnostics(qr_scan=status)
 
     def on_response(response):
         url = getattr(response, "url", "") or ""
-        if _GET_QRCODE_PATH in url or _CHECK_QRCODE_PATH in url:
-            task = asyncio.create_task(handle_response(response))
-            pending.add(task)
-            task.add_done_callback(pending.discard)
+        if _GET_QRCODE_PATH not in url and _CHECK_QRCODE_PATH not in url:
+            return
+        epoch = epochs.pop(id(getattr(response, "request", None)), qr_state.get("epoch", 0))
+        task = asyncio.create_task(handle_response(response, epoch, _GET_QRCODE_PATH in url))
+        pending.add(task)
+        task.add_done_callback(pending.discard)
 
+    def request_failed(request):
+        epoch = epochs.pop(id(request), None)
+        if epoch != qr_state.get("epoch", 0) or qr_state.get("awaiting"):
+            return
+        is_get = _GET_QRCODE_PATH in request.url
+        if is_get:
+            qr_state["fetching"] = False
+        if diagnostics:
+            diagnostics(qr_request_failed="get" if is_get else "check")
+
+    page.on("requestfailed", request_failed)
+    page.on("request", on_request)
     page.on("response", on_response)
 
 
-async def _wait_for_login(context, page=None, stage=None, *, on_qr=None, refresh_requested=None, qr_state=None):
+async def _wait_for_login(context, page=None, stage=None, *, on_qr=None, refresh_requested=None, qr_state=None,
+                          invalidate_qr=None):
     clock = asyncio.get_running_loop().time
     started = clock()
     opened = page is None
     last_message = ""
-    last_qr_digest = b""
+    published = set()
     last_qr_check = 0.0
     can_inspect = page is not None and hasattr(page, "locator")
     qr_state = qr_state if qr_state is not None else {}
@@ -352,45 +403,44 @@ async def _wait_for_login(context, page=None, stage=None, *, on_qr=None, refresh
             last_message = message
 
     def push_qr_url(data_url: str):
-        nonlocal last_qr_digest
         if not on_qr or not data_url:
             return
         digest = hashlib.sha256(data_url.encode("ascii", errors="ignore")).digest()
-        if digest != last_qr_digest:
-            last_qr_digest = digest
+        if digest not in published:
+            published.add(digest)
+            qr_state["displayed"] = True
             on_qr(data_url)
             notify("请用豆包或飞书 App 扫描下方二维码并确认登录")
+
+    def allow_dom():
+        # 监听到请求并不意味着能够读取响应体。无有效原图时保留页面回退。
+        return (not qr_state.get("fetching") and not qr_state.get("data_url")
+                and not (qr_state.get("network") and qr_state.get("awaiting"))
+                and qr_state.get("status") not in ("4", "5"))
 
     while context.pages:
         # 只使用本次新建的隔离上下文中属于豆包的登录态。
         cookies = await context.cookies(DOUBAO_CHAT)
         if DOUBAO.signed_in(cookies):
             return await _collect_settled_cookies(context, page, cookies, notify=notify)
-        # 优先推送官方 get_qrcode 接口返回的无损原图二维码，无需等待 DOM 截图。
-        if on_qr and qr_state.get("data_url"):
-            push_qr_url(qr_state["data_url"])
+        manual = refresh_requested and can_inspect and refresh_requested()
         net_status = qr_state.get("status")
-        if net_status == "2":
-            notify("已扫码，请在豆包或飞书 App 上确认登录")
-        elif net_status == "4":
-            notify("已在手机端取消授权，请点击刷新二维码重试")
-        elif net_status == "5" and can_inspect:
-            qr_state["status"] = ""
-            qr_state["data_url"] = ""
-            last_qr_digest = b""
+        if manual or (net_status == "5" and can_inspect):
+            _invalidate_qr(qr_state, invalidate_qr)
             last_qr_check = 0.0
-            notify("二维码已过期，正在自动刷新")
-            await _refresh_qr(page, force=True)
-        if refresh_requested and can_inspect and refresh_requested():
-            qr_state["data_url"] = ""
-            qr_state["status"] = ""
-            last_qr_digest = b""
-            last_qr_check = 0.0
-            notify("正在刷新豆包登录二维码")
+            notify("正在刷新豆包登录二维码" if manual else "二维码已过期，正在自动刷新")
             outcome = await _refresh_qr(page, force=True)
             if outcome == "reloaded":
                 opened = False
                 started = clock()
+        elif net_status == "4":
+            if not qr_state.get("awaiting"):
+                _invalidate_qr(qr_state, invalidate_qr)
+            notify("已在手机端取消授权，请点击刷新二维码重试")
+        elif qr_state.get("data_url"):
+            push_qr_url(qr_state["data_url"])
+        if net_status == "2" and not manual:
+            notify("已扫码，请在豆包或飞书 App 上确认登录")
         if not opened:
             elapsed = clock() - started
             if elapsed < 12:
@@ -403,34 +453,53 @@ async def _wait_for_login(context, page=None, stage=None, *, on_qr=None, refresh
             if opened and not on_qr:
                 notify("豆包登录框已打开，请在官网窗口扫码确认。若只显示手机号登录，请切换到扫码登录")
         if opened and can_inspect:
-            if await _refresh_qr(page, force=False):
-                qr_state["data_url"] = ""
-                qr_state["status"] = ""
-                last_qr_digest = b""
+            # 先检测过期再刷新，避免点击触发的新响应被当作旧码清除。
+            if qr_state.get("network") and not qr_state.get("awaiting") and not manual:
+                dialog = await _find_login_dialog(page)
+                if dialog and await _safe_visible(dialog.get_by_text(_EXPIRED_RE).first):
+                    qr_state["status"] = "5"
+            if not qr_state.get("network") and await _refresh_qr(page, force=False):
+                _invalidate_qr(qr_state, invalidate_qr)
                 last_qr_check = 0.0
                 notify("二维码已过期，正在自动刷新")
-            elif on_qr and not qr_state.get("data_url"):
+            elif on_qr and allow_dom():
                 now = clock()
-                if not last_qr_digest or now - last_qr_check >= QR_POLL_SECONDS:
+                if not last_qr_check or now - last_qr_check >= QR_POLL_SECONDS:
                     last_qr_check = now
+                    epoch = qr_state.get("epoch")
                     png = await _capture_qr_image(page)
-                    if png:
+                    if png and epoch == qr_state.get("epoch") and allow_dom():
                         push_qr_url("data:image/png;base64," + base64.b64encode(png).decode("ascii"))
-                    elif not last_qr_digest:
+                    elif not qr_state.get("displayed"):
                         notify("正在加载豆包登录二维码")
-            if net_status != "2" and await _is_qr_scanned(page):
+            if not manual and net_status not in ("2", "4", "5") and await _is_qr_scanned(page):
                 notify("已扫码，请在豆包或飞书 App 上确认登录")
-        await asyncio.sleep(0.4 if (not opened or (on_qr and not last_qr_digest)) and clock() - started < 12 else 1)
+        await asyncio.sleep(0.4 if (not opened or (on_qr and not qr_state.get("displayed"))) and clock() - started < 12 else 1)
     raise WindowClosed("豆包登录窗口已关闭，未添加账号")
 
 
-async def doubao_login_flow(name: str, stage, *, on_qr=None, refresh_requested=None) -> list[dict]:
+async def doubao_login_flow(name: str, stage, *, on_qr=None, refresh_requested=None,
+                            diagnostics=None, invalidate_qr=None) -> list[dict]:
+    qr_state: dict = {}
+
+    def attach(page):
+        _attach_qr_network_hooks(page, qr_state, diagnostics, invalidate_qr)
+
+    async with doubao_page(name, stage, method="扫码", on_page=attach) as (context, page):
+        return await _wait_for_login(context, page, stage, on_qr=on_qr,
+                                     refresh_requested=refresh_requested, qr_state=qr_state,
+                                     invalidate_qr=invalidate_qr)
+
+
+@asynccontextmanager
+async def doubao_page(name: str, stage, *, method: str, on_page=None):
+    """复用独立窗口和代理，仅扫码登录监听二维码。浏览器错误不透传给面板。"""
     if (Path("accounts") / name).exists():
         raise DoubaoLoginError("账号资料目录已存在，请使用新的账号名")
     failure = "无法获取豆包登录代理，请检查账号代理配置和可用节点"
     try:
         proxy = await asyncio.to_thread(proxy_kwargs_for, name)
-        failure = "无法启动豆包扫码浏览器，请检查服务主机的 Chromium 安装及运行库"
+        failure = f"无法启动豆包{method}登录浏览器，请检查服务主机的 Chromium 安装及运行库"
         window_kwargs = {}
         try:
             if "headless" in inspect.signature(login_window).parameters:
@@ -439,26 +508,24 @@ async def doubao_login_flow(name: str, stage, *, on_qr=None, refresh_requested=N
             pass
         async with login_window(DOUBAO, proxy, **window_kwargs) as context:
             page = await context.new_page()
-            qr_state: dict = {}
-            _attach_qr_network_hooks(page, qr_state)
+            if on_page:
+                on_page(page)
             if hasattr(page, "route"):
                 async def _abort_media(route):
                     if route.request.resource_type == "media":
                         await route.abort()
                     else:
-                        await route.continue_()
+                        # 保留上下文已有的路由规则（包括离线测试的本地响应）。
+                        await route.fallback()
                 await page.route("**/*", _abort_media)
             failure = "无法加载豆包登录页，请检查服务主机的网络和代理"
             await _open_login(page, stage, via_proxy=bool(proxy))
-            failure = "豆包登录窗口通信中断，请重新打开扫码窗口"
+            failure = f"豆包{method}登录页面发生变化或通信中断，请重新添加"
             try:
-                return await asyncio.wait_for(
-                    _wait_for_login(context, page, stage, on_qr=on_qr,
-                                    refresh_requested=refresh_requested, qr_state=qr_state),
-                    timeout=LOGIN_SECONDS,
-                )
+                async with asyncio.timeout(LOGIN_SECONDS):
+                    yield context, page
             except TimeoutError:
-                raise LoginTimeout("豆包扫码等待超时，请重新添加") from None
+                raise LoginTimeout(f"豆包{method}等待超时，请重新添加") from None
     except (DoubaoLoginError, LoginTimeout):
         raise
     except Exception as exc:
@@ -468,7 +535,7 @@ async def doubao_login_flow(name: str, stage, *, on_qr=None, refresh_requested=N
             raise WindowClosed("豆包登录窗口已关闭，未添加账号") from None
         if any(code in detail for code in ("ERR_PROXY_CONNECTION_FAILED", "ERR_TUNNEL_CONNECTION_FAILED",
                                             "ERR_SOCKS_CONNECTION_FAILED", "ERR_NO_SUPPORTED_PROXIES")):
-            failure = "代理连接失败，请在代理管理中探测所选代理，未指定代理时请检查 DOLA_PROXY"
+            failure = "代理连接失败，请在代理管理中探测所选国内代理"
         elif "ERR_INVALID_AUTH_CREDENTIALS" in detail:
             failure = "代理认证失败，请检查代理凭据或出口 IP 白名单"
         raise DoubaoLoginError(failure) from None

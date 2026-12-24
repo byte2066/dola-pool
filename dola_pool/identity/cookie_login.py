@@ -378,16 +378,19 @@ async def import_cookie_account(name: str, cookie_data,
     pw_cookies = to_playwright_cookies(cookies)
     storage_bundle = normalize_storage_bundle(cookie_data)
 
+    from dola_pool.generation import sites
+    site = sites.site_of_cookies(cookies)
     if proxy_id:
         from dola_pool.network.account_proxy_selection import bind_selected_proxy
-        await asyncio.to_thread(bind_selected_proxy, name, proxy_id)
+        await asyncio.to_thread(bind_selected_proxy, name, proxy_id, site=site)
 
     profile_dir.mkdir(parents=True, exist_ok=False)
+    if site == sites.DOUBAO and config.DOUBAO_AUTO_PORTRAIT_AUTH:
+        # 跳过验证的导入仍须离线。标记跟随账号目录，等待首次在线验证或探测。
+        (profile_dir / doubao_account.PORTRAIT_AUTH_PENDING).touch(mode=0o600)
     _write_cookie_state(profile_dir, cookies, storage_bundle)
     state_file = profile_dir / "cookie_state.json"
 
-    from dola_pool.generation import sites
-    site = sites.site_of_cookies(cookies)
     ok, reason = browser_backend_available()
     use_browser = ok if browser is None else bool(browser)
     if config.COOKIE_RUNTIME == "cloak" and site != sites.DOUBAO and not use_browser:
@@ -542,7 +545,7 @@ async def import_cookie_accounts_from_text(pool, raw_text: str,
     from dola_pool.identity.cookie_import import parse_cookie_header_text, sessionid_from_state
     from dola_pool.network.account_proxy_selection import validate_proxy_ids
 
-    proxy_ids = validate_proxy_ids(proxy_ids)
+    proxy_ids = validate_proxy_ids(proxy_ids, site=site)
     assigned = 0
     states = parse_cookie_header_text(raw_text, site)
     existing = set(pool.accounts)

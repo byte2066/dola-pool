@@ -48,12 +48,13 @@ def test_age_answer_is_explicit_single_use_and_expires():
 def test_google_age_job_and_endpoint(monkeypatch, tmp_path, action):
     import server
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(server.proxy_store, "DB_PATH", tmp_path / "pool.db")
     for name in ["JOBS", "LOGIN_CONTROLS", "LOGIN_TASKS"]:
         monkeypatch.setattr(server, name, {})
     monkeypatch.setattr(server, "ADD_ACCOUNT_SEM", asyncio.Semaphore(1))
     monkeypatch.setattr(server, "ADD_SEM_HOLDER", {"what": ""})
     monkeypatch.setattr(server, "pool", Mock(accounts=[], find_accounts_by_email=lambda _: []))
-    monkeypatch.setattr(server, "validate_proxy_ids", lambda ids: None)
+    monkeypatch.setattr(server, "validate_proxy_ids", lambda ids, **kwargs: None)
     monkeypatch.setattr(server.cred_store, "store", Mock())
     monkeypatch.setattr(server.cred_store, "delete", Mock())
     def auth(key):

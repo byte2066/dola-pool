@@ -6,9 +6,12 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import threading
 from pathlib import Path
+from urllib.parse import unquote
 
 DOLA = "dola"
 DOUBAO = "doubao"
@@ -57,37 +60,81 @@ def site_of_cookies(cookies) -> str:
     return DOLA
 
 
-_CACHE: dict[str, tuple[float, str]] = {}
+_CACHE: dict[str, tuple[tuple[int, int, int], str, tuple[str, str] | None]] = {}
 _CACHE_LOCK = threading.Lock()
 
 
-def site_of_state_file(path) -> str:
-    """accounts/<号>/cookie_state.json → 站点（按文件修改时间缓存）。读不到一律当 dola（老行为）。"""
+def _doubao_identity(cookies) -> tuple[str, str] | None:
+    """只用当前登录对应的用户标识。不同登录的 sessionid 和 uid_tt 都可能不同。"""
+    fields = {}
+    for cookie in cookies:
+        if not isinstance(cookie, dict):
+            continue
+        domain = str(cookie.get("domain") or "").lower().lstrip(".")
+        if domain != "doubao.com" and not domain.endswith(".doubao.com"):
+            continue
+        key = cookie.get("name")
+        if key in ("sessionid", "multi_sids", "flow_cur_user_sec_id") and cookie.get("value"):
+            fields.setdefault(key, set()).add(unquote(str(cookie["value"])))
+    sessions = fields.get("sessionid", set())
+    if len(sessions) != 1:
+        return None
+    # multi_sids 形如 <用户 ID>:<会话 ID>。不能直接取首项或信任与当前会话不符的旧映射。
+    users = set()
+    for raw in fields.get("multi_sids", ()):
+        for item in raw.split(","):
+            uid, _, sid = item.strip().partition(":")
+            if sid in sessions and re.fullmatch(r"[1-9][0-9]{7,21}", uid):
+                users.add(uid)
+    if fields.get("multi_sids") and len(users) != 1:
+        return None
+    uid = hashlib.sha256(("uid:" + users.pop()).encode()).hexdigest() if users else ""
+    secondary = fields.get("flow_cur_user_sec_id", set())
+    sec = secondary.pop() if len(secondary) == 1 else ""
+    if not re.fullmatch(r"[a-zA-Z0-9_+/-]{32,}={0,2}", sec):
+        return (uid, "") if uid else None
+    return uid, hashlib.sha256(("sec:" + sec).encode()).hexdigest()
+
+
+def _state_info(path) -> tuple[str, tuple[str, str] | None]:
+    """缓存站点和仅供进程内比较的身份摘要。替换登录文件后自动失效。"""
     if not path:
-        return DOLA
+        return DOLA, None
     p = Path(path)
     try:
-        mtime = p.stat().st_mtime
+        stat = p.stat()
     except OSError:
-        return DOLA
+        return DOLA, None
+    signature = stat.st_ino, stat.st_mtime_ns, stat.st_size
     key = str(p)
     with _CACHE_LOCK:
         hit = _CACHE.get(key)
-        if hit and hit[0] == mtime:
-            return hit[1]
+        if hit and hit[0] == signature:
+            return hit[1], hit[2]
     try:
         state = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return DOLA
+        return DOLA, None
+    if not isinstance(state, dict):
+        return DOLA, None
     cookies = state.get("cookies_list")
     if not isinstance(cookies, list):
         raw = state.get("cookies")
-        cookies = ([{"domain": (v or {}).get("domain")} for v in raw.values()]
+        cookies = ([dict(v, name=k) for k, v in raw.items() if isinstance(v, dict)]
                    if isinstance(raw, dict) else [])
     site = site_of_cookies(cookies)
+    identity = _doubao_identity(cookies) if site == DOUBAO else None
     with _CACHE_LOCK:
-        _CACHE[key] = (mtime, site)
-    return site
+        _CACHE[key] = (signature, site, identity)
+    return site, identity
+
+
+def site_of_state_file(path) -> str:
+    return _state_info(path)[0]
+
+
+def doubao_login_keys(path) -> tuple[str, str]:
+    return _state_info(path)[1] or ("", "")
 
 
 # ---------------------------------------------------------------- 生图模型（2.4.0，只接豆包）

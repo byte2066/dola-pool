@@ -16,8 +16,8 @@ export DOLA_PUBLIC_BASE=https://YOUR_DOMAIN
 export DOLA_API_KEYS='sk-dola-REPLACE_ME'
 
 # --- 队列 / 超时 ---
-export DOLA_MAX_CONCURRENCY=0            # 0 = 不限并发（与代码默认一致）；想防风控可设 3~6
-# 待处理任务上限：这是放开并发后真正的派发闸门（超出直接 429），不是 MAX_CONCURRENCY
+export DOLA_MAX_CONCURRENCY=5            # 满额后排队，显式设为 0 时不限并发
+# 待处理总数包含排队中和执行中的任务，达到上限后新请求返回 429
 export DOLA_MAX_PENDING_TASKS=5000
 export DOLA_VIDEO_TIMEOUT=300
 export DOLA_MIN_SUBMIT_INTERVAL_SECONDS=20   # 同号提交间隔，缓解上游 710022002 限流

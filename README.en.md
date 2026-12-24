@@ -222,7 +222,7 @@ The channel's **Test** button does not support task plugins. Seeing `Task Plugin
   2. if dola is still asking, hands over to the optional AI responder (panel: Settings → AI responder);
   3. ends the task only if neither works. Nothing has been generated at that point, so nothing is charged.
 - **Reference uploads**: on the browser path, uploads go straight to ByteDance's image servers; all other traffic uses the account's own proxy.
-- **Global concurrency**: panel Settings → Global concurrency, `0` = unlimited. Each account handles one task at a time.
+- **Global concurrency**: Up to 5 jobs run at once by default. Additional jobs wait in order for a slot. Changes in Settings → Global concurrency apply immediately and persist across restarts. Each account handles one job at a time.
 
 ## Configuration
 
@@ -239,7 +239,7 @@ Set these in `dola.env` (one-command install), `.env`, or the environment. The f
 | `DOLA_TASK_DEADLINE` | `600` | Seconds a task may try after getting an account |
 | `DOLA_WORK_RETRY_SECONDS` | `1800` | Retry window in seconds for Work-mode jobs (15 s and 30 s on 2.0); each failed attempt costs 2 to 4 minutes, so it is longer than the task deadline |
 | `DOLA_MAX_QUEUE_WAIT_SECONDS` | `1800` | Maximum seconds to wait in the queue |
-| `DOLA_MAX_CONCURRENCY` | `0` | Initial global concurrency, `0` = unlimited; the value saved in the panel wins |
+| `DOLA_MAX_CONCURRENCY` | `5` | A saved panel setting takes precedence. An explicit `0` still means unlimited. |
 | `DOLA_MAX_PENDING_TASKS` | `100` | Pending task limit; beyond it requests get 429 |
 | `DOLA_30S_MODE` | `reject` | 30-second requests: `reject`, or `pair` to request 30 s and fill in the second half if needed |
 | `DOLA_VIDEO_DELIVERY` | `download` | `download` stores videos on the server; `link` hands out a short link that redirects to the upstream original, so video traffic skips the server |

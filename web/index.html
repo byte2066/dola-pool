@@ -373,7 +373,7 @@ select:disabled{cursor:not-allowed;opacity:.6}
 .combo-list{position:fixed;z-index:120;overflow-y:auto;padding:4px;background:var(--surface);border:1px solid var(--border);
   border-radius:8px;box-shadow:var(--float);overscroll-behavior:contain}
 .combo-list[hidden]{display:none}
-#loginContinue[hidden],#loginCancel[hidden]{display:none}
+#loginContinue[hidden],#loginCancel[hidden],#loginQrTools button[hidden]{display:none}
 .combo-opt{padding:7px 10px;border-radius:5px;font-size:13.5px;color:var(--text);cursor:pointer;white-space:nowrap;
   overflow:hidden;text-overflow:ellipsis}
 .combo-opt.active{background:var(--hover)}
@@ -976,6 +976,9 @@ input[type=checkbox]:active{transform:scale(.88)}
       <div class="toolbar">
         <h1 class="page-title">代理列表</h1>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <select id="proxyScope" aria-label="代理平台" onchange="loadProxies()">
+            <option value="">全部平台</option><option value="doubao">国内 · 豆包</option><option value="dola">海外 · Dola</option>
+          </select>
           <input type="search" id="search_proxies" style="padding:6px 10px;border:1px solid var(--line);border-radius:8px;font-size:13px;background:var(--bg);color:var(--text);width:220px" placeholder="搜索名称 / 地址 / 用户名 / 备注" oninput="setSearch('proxies',this.value)">
           <button class="btn" onclick="selAllToggle('proxies')">全选 / 取消</button>
           <button class="btn" id="btnProbeIps_proxies" onclick="batchProbeIps('proxies')" title="探测勾选代理；未勾选时探测当前筛选结果">一键探测出口 IP</button>
@@ -987,7 +990,7 @@ input[type=checkbox]:active{transform:scale(.88)}
         可添加多个 HTTP/SOCKS 代理：<b>静态IP</b>填一条固定出口；<b>动态IP</b>不用填 IP、端口，
         用「提取链接」或直接「粘贴节点（host:port:user:pass，可批量）」组成节点池，一个节点分给一个号。
         在“账号管理 → 操作 → 代理”里给每个账号选择；也可以勾选账号后点“更改代理”批量绑定。
-        未给账号指定代理时，使用环境变量默认代理
+        豆包使用国内静态代理，未绑定时直连。Dola 使用海外代理，未绑定时使用环境变量默认代理
         <span id="defaultProxyShow" style="font-family:monospace"></span>。
       </div>
       <div id="proxiesTable"></div>
@@ -1005,6 +1008,7 @@ input[type=checkbox]:active{transform:scale(.88)}
           <button class="btn btn-danger" id="delSel_tasks" disabled onclick="delSelected('tasks')">删除选中</button>
         </div>
       </div>
+      <div id="dplusStats" class="tiny" style="margin:6px 0;color:var(--sub)" translate="no"></div>
       <div id="tasksTable"></div>
     </div>
   </section>
@@ -1083,7 +1087,7 @@ let autoRefresh=true, curTab='dash', timer=null;
 function q(s){return document.querySelector(s);}
 let dialogEpoch=0;
 function show(id){document.getElementById(id).style.display='flex';}
-function hide(id){if(id==='dlg'){dialogEpoch++;stopLoginProgress();closeSelPick();if(typeof closeModelList==='function')closeModelList();if(typeof closePriorityList==='function')closePriorityList();['#f_ppass','#f_pass','#f_totp','#f_cookies','#loginCode','#kdl_id','#kdl_secret'].forEach(s=>{const pw=q(s);if(pw)pw.value='';});const pw=q('#f_ppass');if(pw)pw.type='password';}document.getElementById(id).style.display='none';}
+function hide(id){if(id==='dlg'){dialogEpoch++;stopLoginProgress();closeSelPick();if(typeof closeModelList==='function')closeModelList();if(typeof closePriorityList==='function')closePriorityList();['#f_ppass','#f_pass','#f_totp','#f_cookies','#f_phone','#loginCode','#kdl_id','#kdl_secret'].forEach(s=>{const pw=q(s);if(pw)pw.value='';});const pw=q('#f_ppass');if(pw)pw.type='password';}document.getElementById(id).style.display='none';}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 /** 用户 / 上游数据（账号名、代理名、备注、dola 原话…）：转义并标 translate="no"，面板多语言不会把它当文案改写 */
 function noTr(s){return '<span translate="no">'+esc(s)+'</span>';}
@@ -1115,7 +1119,7 @@ function requestStatus(delta){
 function api(path,opts={}){
   const method=(opts.method||'GET').toUpperCase();
   const key=JSON.stringify([adminKey,path,opts.headers||{}]);
-  if(method==='GET'&&pendingReads.has(key))return pendingReads.get(key);
+  if(method==='GET'&&!opts.fresh&&pendingReads.has(key))return pendingReads.get(key);
   const write=method!=='GET';
   const work=(async()=>{
     if(write)requestStatus(1);
@@ -1128,7 +1132,7 @@ function api(path,opts={}){
       return data;
     }finally{if(write)requestStatus(-1);}
   })();
-  if(method!=='GET')return work;
+  if(method!=='GET'||opts.fresh)return work;
   const shared=work.finally(()=>{if(pendingReads.get(key)===shared)pendingReads.delete(key);});
   pendingReads.set(key,shared);
   return shared;
@@ -2864,7 +2868,7 @@ function accountJobNote(account,job){
 function loginEnvironmentNote(account){
   const env=account.login_environment||{};
   if(!env.login_recorded)return '<div class="tiny" title="历史登录环境没有采集记录">登录环境：未记录</div>';
-  const method=env.method==='google'?'Google':env.method==='qr'?'扫码':env.method==='apple'?'Apple':env.method||'未知';
+  const method=env.method==='google'?'Google':env.method==='phone'?'手机号登录':env.method==='qr'?'扫码':env.method==='apple'?'Apple':env.method||'未知';
   const loginProxy=env.login_proxy_source==='unknown'?'未记录':`${env.login_proxy_name||'未知'}${env.login_proxy_protocol?' · '+env.login_proxy_protocol:''}`;
   const currentProxy=`${env.current_proxy_name||'未知'}${env.current_proxy_protocol?' · '+env.current_proxy_protocol:''}`;
   const changed=env.proxy_changed_since_login===true
@@ -3027,11 +3031,12 @@ function srcBadge(x){
   if(x.source==='cookie')return '<span class="badge b-orange" title="Cookie 载入">Cookie 载入</span>';
   return '<span class="tiny">—</span>';
 }
-/** 同一个邮箱加了两遍：是同一个 Dola 用户，额度共用，留一个就够 */
+/** 同一个邮箱加了两遍（Dola）或同一豆包用户重复登录时，提示额度共用。 */
 function sameLoginNote(x){
   const twins=x.same_login||[];
   if(!twins.length)return '';
-  return '<div class="tiny" style="color:var(--orange)" title="同一个邮箱登录了两遍，是同一个 Dola 账号：每日额度和 15 秒额度都是共用的，建议删掉其中一个">'
+  const title=x.site==='doubao'?'同一豆包用户的多份登录共用视频额度，自动派单只使用一个入口。':'同一邮箱登录的 Dola 账号共用每日额度和 15 秒额度。';
+  return '<div class="tiny" style="color:var(--orange)" title="'+title+'">'
     +'同一账号：<span translate="no">'+esc(twins.join('、'))+'</span>'
     +(x.duplicate_of?'<br>重复项不参与自动调度，使用 <span translate="no">'+esc(x.duplicate_of)+'</span>':'')+'</div>';
 }
@@ -3138,7 +3143,7 @@ function renderAccounts(){
       `<button class="btn" style="margin-right:6px" ${(pendingVerifications.has(x.name)||x.busy)?'disabled':''} onclick="verify('${x.name}',this)">${pendingVerifications.has(x.name)||x.operation==='verifying'?'验证中…':'验证'}</button>`+
       `<button class="btn" style="margin-right:6px" onclick="openTestGen('${x.name}')">测试生成</button>`+
       `<button class="btn" style="margin-right:6px" onclick="exportAccountCookies('${x.name}')">导出 Cookie</button>`+
-      `<button class="btn" style="margin-right:6px" onclick="openSetAccountProxy('${x.name}','${x.proxy_id||''}')">${x.proxy_name?noTr(x.proxy_name):'代理(默认)'}</button>`+
+      `<button class="btn" style="margin-right:6px" onclick="openSetAccountProxy('${x.name}','${x.proxy_id||''}')">${x.proxy_name?noTr(x.proxy_name):x.site==='doubao'?'代理(直连)':'代理(默认)'}</button>`+
       ((x.group==='风控'||x.group==='待激活')
         ?`<button class="btn" style="margin-right:6px" title="发一句「你好」：Cloak 在独立浏览器探测，超时未确认不判风控" onclick="probeHello('${x.name}')">你好探测</button>`:'')+
       ((x.group==='风控'||x.group==='异常')
@@ -3324,6 +3329,8 @@ function openTestGen(name){
       ${testGenDurationOptions(defaultModel,defaultDuration,workOnly?'work':'auto')}
     </select>
     <div id="tg_hint" class="tiny" style="margin-top:6px">${testGenHint(isDoubao?'doubao-seedance-2.0-mini':'seedance-2.0-fast',workOnly?'work':'auto')}</div>
+    ${isDoubao?'':`<label class="tiny" style="display:block;margin-top:8px"><input type="checkbox" id="tg_cloak" onchange="syncTestGenCloak()"> 仅这一次：用 CloakBrowser 隔离配置做首次诊断</label>
+    <div id="tg_cloak_hint" class="tiny" style="margin-top:4px;color:var(--sub)">默认关闭，沿用普通 Patchright 路径。仅支持非豆包号的普通（chat）模式；固定账号不会换号重试。</div>`}
     ${noCount?`<div id="tg_trial" hidden>
       <label>Fast 多图对照（仅本次）</label>
       <select id="tg_strategy" style="width:100%" onchange="syncTestGenTrial()">
@@ -3393,11 +3400,12 @@ function syncTestGenDurations(){
   if(mode){
     const opt=mode.querySelector('option[value="work"]');
     opt.disabled=model==='seedance-2.5';
-    if(opt.disabled)mode.value='auto';
+    if(opt.disabled&&mode.value==='work')mode.value='auto';
   }
   sel.innerHTML=testGenDurationOptions(model,sel.value,mode?mode.value:modeValue);
   q('#tg_hint').innerHTML=testGenHint(model,mode?mode.value:modeValue);
   syncTestGenCount();
+  if(typeof syncTestGenCloak==='function')syncTestGenCloak();
   syncTestGenTrial();
 }
 function syncTestGenTrial(){
@@ -3426,6 +3434,22 @@ function syncTestGenCount(){
   sel.disabled=!(q('#tg_mode').value==='work'&&q('#tg_model').value==='seedance-2.0-fast'&&Number(q('#tg_duration').value)===15);
   if(sel.disabled)sel.value='1';
 }
+function syncTestGenCloak(){
+  const ck=q('#tg_cloak');if(!ck)return;
+  const mode=q('#tg_mode'),sel=q('#tg_duration');
+  const modeValue=mode?mode.value:'auto';
+  if(modeValue==='work'||Number(sel?sel.value:0)===30||sel?.disabled){
+    ck.checked=false;ck.disabled=true;
+  }else ck.disabled=false;
+  const hint=q('#tg_cloak_hint');
+  if(hint)hint.textContent=ck.checked
+    ?'将临时复制登录态到隔离目录，使用 CloakBrowser 启动本次普通模式测试；不改账号绑定，不会自动换号重试。失败时尽量保存本地页面截图（可能含页面内容，请勿公开）。'
+    :'默认关闭，沿用普通 Patchright 路径。仅支持非豆包号的普通（chat）模式；固定账号不会换号重试。';
+  if(ck.checked&&mode&&modeValue!=='chat'){
+    mode.value='chat';
+    syncTestGenDurations();
+  }
+}
 async function submitTestGen(name,force){
   const btn=q('#tg_btn'),epoch=typeof dialogEpoch==='number'?dialogEpoch:null;
   if(!btn||btn.disabled)return;
@@ -3437,6 +3461,7 @@ async function submitTestGen(name,force){
   const mode=q('#tg_mode'),count=q('#tg_count'),dlv=q('#tg_delivery'),unwm=q('#tg_unwm');
   const body={prompt,model:q('#tg_model').value,duration:Number(q('#tg_duration').value),ratio:q('#tg_ratio').value,force:!!force,execution_mode:workOnly?'work':(mode?mode.value:'auto'),video_count:Number(count?count.value:1)};
   if(dlv&&dlv.value){body.delivery_policy=dlv.value;if(dlv.value==='link_only'&&unwm)body.require_unwatermarked=!!unwm.checked;}
+  if(q('#tg_cloak')?.checked)body.browser_runtime='cloak';
   btn.disabled=true;
   try{
     const group=q('#tg_strategy')?.value;
@@ -3452,7 +3477,7 @@ async function submitTestGen(name,force){
     }
     const r=await api('/api/admin/accounts/'+encodeURIComponent(name)+'/test-generate',{method:'POST',body});
     if(!current())return;
-    q('#tg_status').textContent='已提交 '+r.task_id.slice(-12)+'…，等待创作回执（可能需等待）';
+    q('#tg_status').textContent='已提交 '+r.task_id.slice(-12)+'…，等待创作回执（'+(r.browser_runtime==='cloak'?'本次：CloakBrowser 隔离诊断，':'')+'可能需等待）';
     q('#tg_status').style.color='var(--accent)';
     pollTestGen(r.task_id,name);
   }catch(e){
@@ -3682,14 +3707,23 @@ async function batchRecover(){
   probePollTimer=setInterval(()=>pollProbeBatch(r.job_id),1500);
 }
 
+function proxyChoicesFor(site,currentId){
+  const options=proxyCache.filter(p=>p.enabled&&(p.site_scope||'dola')===site);
+  options.unshift({id:'',name:site==='doubao'?'解除绑定 · 主机直连':'默认代理（DOLA_PROXY）'});
+  if(currentId&&!options.some(p=>p.id===currentId))options.unshift({id:currentId,name:'原代理不可用，请明确选择新网络'});
+  return options;
+}
 async function openBatchProxy(){
   const list=[...selAccounts];
   if(!list.length)return alert('请先勾选账号');
   try{const r=await api('/api/admin/proxies');proxyCache=r.proxies||[];}catch(e){return alert(dialogText`${e.message}`);}
-  const opts='<option value="">默认代理（DOLA_PROXY）</option>'+proxyCache.map(p=>
-    `<option translate="no" value="${esc(p.id)}">${esc(p.name)}（${esc(p.protocol)}://${esc(p.host)}:${p.port}）</option>`).join('');
+  const sites=new Set(allAccounts.filter(a=>selAccounts.has(a.name)).map(a=>a.site||'dola'));
+  if(sites.size!==1)return alert('请分别选择同一平台的账号');
+  const [site]=sites;
+  const opts=proxyChoicesFor(site).map(p=>
+    `<option translate="no" value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
   showDlg(`<h2>批量更改代理（${list.length} 个账号）</h2>
-    <p class="tiny">把勾选的账号统一绑定到指定代理；选“默认代理”则解除绑定、回落到环境变量默认代理。验证/出片/下载都按账号代理走。</p>
+    <p class="tiny">修改所选账号的验证与生成网络。解除绑定后豆包直连，Dola 采用默认网络。</p>
     <select id="f_bproxy" style="width:100%;padding:8px 12px;border:1px solid var(--line);border-radius:8px;font-size:13px">${opts}</select>
     <div class="tiny" style="margin-top:8px;max-height:150px;overflow:auto">${list.map(noTr).join('、')}</div>
     <div class="row"><button class="btn" onclick="hide('dlg')">取消</button>
@@ -3732,10 +3766,11 @@ async function deleteSelectedAccounts(){
 
 async function openSetAccountProxy(name,currentId){
   try{const r=await api('/api/admin/proxies');proxyCache=r.proxies||[];}catch(e){return alert(dialogText`${e.message}`);}
-  const opts='<option value="">默认代理（DOLA_PROXY）</option>'+proxyCache.map(p=>
+  const site=allAccounts.find(a=>a.name===name)?.site||'dola';
+  const opts=proxyChoicesFor(site,currentId).map(p=>
     `<option translate="no" value="${esc(p.id)}" ${p.id===currentId?'selected':''}>${esc(p.name)}</option>`).join('');
   showDlg(`<h2>设置账号代理：${noTr(name)}</h2>
-    <p class="tiny">选择该账号验证/出片时使用的代理；留空则使用环境变量默认代理。</p>
+    <p class="tiny">修改绑定会改变后续验证和生成网络。豆包解除绑定后直连。</p>
     <select id="f_proxy" style="width:100%;padding:8px 12px;border:1px solid var(--line);border-radius:8px;font-size:13px">${opts}</select>
     <div class="row"><button class="btn" onclick="hide('dlg')">取消</button>
       <button class="btn btn-p" onclick="submitSetAccountProxy('${name}')">保存</button></div>`);
@@ -3791,14 +3826,17 @@ function addProxyPicker(multiple,required=false){
 function addProxyPickerContent(multiple,required=false){
   if(addProxyLoading)return '<div class="hint" role="status">正在加载代理列表…</div>';
   if(addProxyError)return '<div class="hint">代理列表加载失败，请重试</div><button class="btn" onclick="retryAddProxyChoices()">重新加载代理</button>';
-  const fallback=addDefaultProxy?'使用默认代理（DOLA_PROXY）':'由服务主机直连';
+  const site=multiple?(batchAddMode==='text'?'dola':q('#f_cookieSite')?.value||'dola'):addSite;
+  const choices=addProxyChoices.filter(p=>(p.site_scope||'dola')===site);
+  const hasDefault=site==='dola'&&addDefaultProxy;
+  const fallback=hasDefault?'使用默认代理（DOLA_PROXY）':'由服务主机直连';
   if(multiple)return `<label style="margin-top:12px">添加时绑定代理（可多选）</label>
-    <div style="max-height:150px;overflow:auto;margin:6px 0">${addProxyChoices.map(p=>
+    <div style="max-height:150px;overflow:auto;margin:6px 0">${choices.map(p=>
       `<label style="display:flex;align-items:center;gap:8px;margin:6px 0"><input type="checkbox" class="add-proxy-choice" style="width:auto;margin:0" value="${esc(p.id)}" ${batchAddProxyIds.includes(p.id)?'checked':''} onchange="batchAddProxyIds=Array.from(document.querySelectorAll('.add-proxy-choice:checked')).map(x=>x.value)">${noTr(p.name)}</label>`).join('')||'<span class="tiny">暂无已启用代理，请先到代理管理添加</span>'}</div>
     <div class="hint">按代理列表顺序轮流分配给新账号，不选则${fallback}。登录或在线验证前完成绑定。</div>`;
   return `<label style="margin-top:12px">添加时绑定代理</label>
     <select id="f_addProxy" style="width:100%;padding:8px 12px;margin:6px 0" onchange="singleAddProxy=this.value">
-      <option value="">${required?'请选择账号代理':addDefaultProxy?'默认代理（DOLA_PROXY）':'服务主机直连'}</option>${addProxyChoices.map(p=>
+      <option value="">${required?'请选择账号代理':hasDefault?'默认代理（DOLA_PROXY）':'服务主机直连'}</option>${choices.map(p=>
         `<option translate="no" value="${esc(p.id)}" ${singleAddProxy===p.id?'selected':''}>${esc(p.name)}</option>`).join('')}
     </select><div class="hint">${required?'登录前绑定选定代理，未选择时不会发起登录。':'登录或在线验证前完成绑定，未选择时'+fallback+'。'}</div>`;
 }
@@ -3816,18 +3854,20 @@ async function openBatchAdd(){
   batchAddMode='text';batchAddProxyIds=[];renderBatchAddForm();
   await finishAddProxyChoices(dialogEpoch);
 }
-function setBatchAddMode(mode){batchAddMode=mode;renderBatchAddForm();if(addProxyLoading)finishAddProxyChoices(dialogEpoch);}
+function setBatchAddMode(mode){batchAddMode=mode;batchAddProxyIds=[];renderBatchAddForm();if(addProxyLoading)finishAddProxyChoices(dialogEpoch);}
 function renderBatchAddForm(){
   const sw=batchAddModeSwitch();
   if(batchAddMode==='cookie'){
     showDlg(`<h2>批量添加账号（Cookie JSON）</h2>${sw}
       <input id="f_cookieFiles" type="file" accept=".json,application/json" multiple style="margin-bottom:10px" onchange="previewCookieBatchFiles()">
-      <div class="hint" style="margin-bottom:8px">选择一个或多个 Cookie 导出 JSON（每个文件对应一个 dola 账号，如 ck76.json）。
+      <div class="hint" style="margin-bottom:8px">选择一个或多个 Cookie 导出 JSON（每个文件对应一个账号，如 ck76.json）。
       账号名默认取文件名；文件需为扩展导出格式（含 cookies 数组）。导入会排队逐个写入 profile。</div>
       <label style="display:flex;align-items:flex-start;gap:6px;color:var(--sub);margin:8px 0">
         <input type="checkbox" id="f_cookieSkip" style="margin-top:2px;width:auto" checked>
         <span>跳过在线验证（先导入，之后可在账号列表点“验证”复核）</span>
       </label>
+      <label>代理所属平台</label><select id="f_cookieSite" onchange="batchAddProxyIds=[];updateAddProxySection()">
+        <option value="dola">海外 · Dola</option><option value="doubao">国内 · 豆包</option></select>
       <div id="batchCookieInfo" class="tiny" style="margin:6px 0;white-space:pre-wrap"></div>
       ${addProxyPicker(true)}
       <div id="batchResult" class="tiny" style="margin-top:8px;white-space:pre-wrap;max-height:150px;overflow:auto"></div>
@@ -3841,11 +3881,11 @@ function renderBatchAddForm(){
 passport_csrf_token=bbb; sessionid=sid-two"></textarea>
       <div class="hint" style="margin-top:6px">每行一个 Cookie 头，或粘贴浏览器扩展导出的 Cookie JSON 数组（一个数组一个账号，可多段连续粘贴）；自动跳过注释/空行/邮箱行，按 sessionid 去重并自动命名 accN。<br>含 localStorage/sessionStorage/indexedDB 的完整会话请改用「Cookie JSON 文件」模式。</div>
       <label style="display:flex;align-items:center;gap:8px;margin-top:8px">站点
-        <select id="f_cookieSite" style="width:auto;padding:4px 8px;border:1px solid var(--line);border-radius:6px">
+        <select id="f_cookieSite" onchange="batchAddProxyIds=[];updateAddProxySection()" style="width:auto;padding:4px 8px;border:1px solid var(--line);border-radius:6px">
           <option value="dola" selected>dola.com</option>
           <option value="doubao">豆包 doubao.com</option>
         </select>
-        <span class="tiny">只对「Cookie 头」格式生效；Cookie JSON 自带域名，会自动识别</span>
+        <span class="tiny">按站点筛选代理，JSON 中的域名应与所选代理平台一致</span>
       </label>
       ${cookieHowto()}
       <label style="display:flex;align-items:flex-start;gap:6px;color:var(--sub);margin:8px 0">
@@ -4107,7 +4147,7 @@ function addModeSwitch(){
 }
 function setAddSite(site){
   if(site===addSite||!loginPlatforms[site])return;
-  addSite=site;
+  addSite=site;singleAddProxy='';
   addMode='';
   setAddMode(Object.keys(loginPlatforms[site].methods)[0]);
   const siteSelect=q('#f_site');
@@ -4134,6 +4174,18 @@ async function openAddAccount(){
 }
 
 const loginForms={
+  phone:{
+    button:'获取短信验证码',
+    fields:()=>`<label for="f_phone">手机号（中国大陆 +86）</label>
+      <input id="f_phone" type="tel" inputmode="tel" autocomplete="off" maxlength="20" placeholder="请输入本人 11 位手机号">
+      <p class="hint">豆包官网将向该号码发送验证码。请在登录进度中输入验证码，登录后保存账号登录态。手机号和验证码不写入凭据库。</p>
+      <label style="display:flex;gap:8px;align-items:baseline;line-height:1.7">
+        <input type="checkbox" id="f_phoneTerms" checked>
+        <span>我已阅读并同意豆包的<a href="https://www.doubao.com/legal/terms" target="_blank" rel="noopener noreferrer">用户协议</a>、<a href="https://www.doubao.com/legal/privacy" target="_blank" rel="noopener noreferrer">隐私政策</a>和<a href="https://www.doubao.com/legal/doubao_account_service_terms" target="_blank" rel="noopener noreferrer">账号服务须知</a></span>
+      </label>`,
+    values:()=>({phone:q('#f_phone').value.trim().replace(/[ -]/g,'').replace(/^\+86/,''),
+      terms_accepted:q('#f_phoneTerms').checked})
+  },
   google:{
     button:'开始登录',
     fields:()=>`<label>Google 邮箱</label><input id="f_email" placeholder="xxx@yy.asia">
@@ -4196,6 +4248,10 @@ async function submitAddAccount(){
   const body={site:addSite,login_method:addMode,name:q('#f_name').value.trim(),proxy_id:singleAddProxy||null,
     ...loginForms[method.form].values()};
   if(!body.name)return alert('请填写账号名');
+  if('phone' in body){
+    if(!/^1[3-9]\d{9}$/.test(body.phone))return alert('请输入中国大陆 11 位手机号');
+    if(!body.terms_accepted)return alert('请先阅读并同意豆包用户协议、隐私政策和账号服务须知');
+  }
   if('email' in body&&(!body.email||!body.password))return alert('请填写账号和密码');
   if(method.requires_proxy&&!body.proxy_id)return alert('请选择账号代理');
   if('cookies' in body){
@@ -4226,6 +4282,7 @@ async function retryLogin(name){
   await finishAddProxyChoices(dialogEpoch);
 }
 
+let loginPollVersion=0,loginCodeLength=6;
 let loginProgressTimer=null,loginProgressName='',loginChallengeId='';
 function stopLoginProgress(){clearTimeout(loginProgressTimer);loginProgressTimer=null;loginProgressName='';loginChallengeId='';}
 function openLoginProgress(name,label='添加账号'){
@@ -4233,15 +4290,21 @@ function openLoginProgress(name,label='添加账号'){
     <p id="loginStage" role="status">正在读取登录进度…</p>
     <div id="loginQrBox" hidden style="margin:12px 0;text-align:center">
       <img id="loginQrImg" alt="豆包登录二维码" style="width:220px;height:220px;max-width:100%;object-fit:contain;background:#fff;padding:8px;border:1px solid var(--line);border-radius:10px;display:inline-block">
-      <div style="margin-top:8px"><button id="loginQrRefresh" type="button" class="btn" onclick="refreshLoginQr()">刷新二维码</button></div>
+    </div>
+    <div id="loginQrTools" hidden>
+      <p class="hint" id="loginQrDetail" aria-live="polite"></p>
+      <button id="loginQrRefresh" type="button" class="btn" onclick="refreshLoginQr()">刷新二维码</button>
+      <button id="loginQrReport" type="button" class="btn" onclick="reportMobile404()">记录手机端 404</button>
     </div>
     <div id="loginAgeBox" hidden>
       <p style="line-height:1.65;margin:10px 0">仅限账号使用者本人操作。点击下方按钮将向 Dola 确认您已年满 18 周岁。</p>
       <p id="loginAgeTime" class="hint" style="margin-bottom:12px"></p>
       <button id="loginAgeConfirm" type="button" class="btn btn-p" onclick="submitLoginAnswer(true)">我已年满 18 周岁</button>
     </div>
-    <div id="loginCodeBox" hidden><label>六位验证码</label><input id="loginCode" type="password" inputmode="numeric" autocomplete="one-time-code" maxlength="6">
-      <button class="btn btn-p" onclick="submitLoginAnswer()">提交验证码</button></div>
+    <div id="loginCodeBox" hidden>
+      <label id="loginCodeLabel" for="loginCode">六位验证码</label>
+      <input id="loginCode" type="password" inputmode="numeric" autocomplete="one-time-code" maxlength="6" onkeydown="if(event.key==='Enter')submitLoginAnswer()">
+      <button class="btn btn-p" style="margin-top:12px" onclick="submitLoginAnswer()">提交验证码</button></div>
     <button id="loginContinue" class="btn btn-p" hidden onclick="submitLoginAnswer()">确认继续授权</button>
     <p id="loginFeedback" role="alert" class="hint"></p>
     <div class="row"><button id="loginClose" class="btn" onclick="hide('dlg')">关闭窗口，后台继续</button><button id="loginCancel" hidden class="btn btn-danger" onclick="cancelLogin()">取消登录</button></div>`);
@@ -4251,15 +4314,31 @@ async function pollLoginProgress(epoch){
   const name=loginProgressName;
   if(!name||epoch!==dialogEpoch)return;
   let nextPoll=2000;
+  const version=++loginPollVersion;
   try{
-    const job=(await api('/api/admin/jobs')).jobs[name];
-    if(epoch!==dialogEpoch||name!==loginProgressName)return;
+    const job=(await api('/api/admin/jobs',{fresh:true})).jobs[name];
+    if(epoch!==dialogEpoch||name!==loginProgressName||version!==loginPollVersion)return;
     const running=job?.status==='running';
     const done=job?.verified===false?'账号已加入号池，登录态尚未验证，请到账号列表点“验证”。':'登录成功，账号已加入号池';
     q('#loginStage').textContent=running?(job.stage||'等待登录'):job?.status==='success'?done:job?.error||'登录任务已结束';
     if(job?.login_proxy_name)q('#loginStage').textContent+=' · 登录网络 '+job.login_proxy_name;
     q('#loginClose').textContent=running?'关闭窗口，后台继续':'关闭';
     const qr=running&&typeof job.qr_image==='string'&&job.qr_image.startsWith('data:image/png;base64,')?job.qr_image:'';
+    const tools=q('#loginQrTools');
+    if(tools&&job?.method==='qr'){
+      tools.hidden=false;
+      const describe=r=>r?'HTTP '+r.http+(r.code?' · 业务码 '+r.code:''):'暂无响应';
+      const state={'1':'等待扫码','2':'服务器已收到扫码','3':'等待登录结果','4':'已取消','5':'已过期'};
+      const report=job.qr_mobile_404;
+      q('#loginQrDetail').textContent=[
+        job.qr_updated_at?'出码 '+fmt(job.qr_updated_at):'暂无可用二维码',
+        '刷新 '+(job.qr_refreshes||0)+' 次','取码 '+describe(job.qr_get),
+        '轮询 '+describe(job.qr_check),state[job.qr_scan]||'未收到扫码确认',
+        report?'人工记录手机 404 '+fmt(report.at)+'，当时'+(state[report.scan]||'未收到扫码确认'):''
+      ].filter(Boolean).join(' · ');
+      q('#loginQrReport').hidden=!qr;
+      q('#loginQrRefresh').hidden=!running||job.phase!=='waiting_user';
+    }
     const qrBox=q('#loginQrBox'),qrImg=q('#loginQrImg');
     if(qrBox){
       qrBox.hidden=!qr;
@@ -4276,6 +4355,14 @@ async function pollLoginProgress(epoch){
       q('#loginCode').value='';
       q('#loginFeedback').textContent='';
     }
+    if(challenge?.kind==='code'){
+      loginCodeLength=challenge.code_length===undefined?6:challenge.code_length;
+      q('#loginCode').type=job.site==='doubao'&&job.method==='phone'?'text':'password';
+      q('#loginCode').maxLength=loginCodeLength||6;
+      const label=q('#loginCodeLabel');
+      if(label)label.textContent=job.method==='phone'
+        ?(loginCodeLength?loginCodeLength+' 位短信验证码':'短信验证码'):'六位验证码';
+    }
     loginChallengeId=challenge?.id||'';
     q('#loginCodeBox').hidden=challenge?.kind!=='code';q('#loginContinue').hidden=challenge?.kind!=='continue';
     const ageBox=q('#loginAgeBox');
@@ -4290,22 +4377,39 @@ async function pollLoginProgress(epoch){
     }
     q('#loginCancel').hidden=!running||!job.cancellable||job.phase==='initializing';
     if(!running){q('#loginFeedback').textContent='';stopLoginProgress();refresh();return;}
-  }catch(e){if(epoch!==dialogEpoch)return;q('#loginFeedback').textContent=e.message;}
-  if(epoch===dialogEpoch&&loginProgressName)loginProgressTimer=setTimeout(()=>pollLoginProgress(epoch),nextPoll);
+  }catch(e){if(epoch!==dialogEpoch||version!==loginPollVersion)return;q('#loginFeedback').textContent=e.message;}
+  if(epoch===dialogEpoch&&loginProgressName&&version===loginPollVersion)loginProgressTimer=setTimeout(()=>pollLoginProgress(epoch),nextPoll);
+}
+async function reportMobile404(){
+  const name=loginProgressName,epoch=dialogEpoch;
+  try{
+    await api('/api/admin/jobs/'+encodeURIComponent(name)+'/login-mobile-404',{method:'POST'});
+    if(epoch!==dialogEpoch||name!==loginProgressName)return;
+    clearTimeout(loginProgressTimer);
+    pollLoginProgress(epoch);
+  }catch(e){if(epoch===dialogEpoch)q('#loginFeedback').textContent=e.message;}
 }
 async function refreshLoginQr(){
   const name=loginProgressName,epoch=dialogEpoch;if(!name)return;
   const button=q('#loginQrRefresh');if(button)button.disabled=true;
+  ++loginPollVersion;
+  clearTimeout(loginProgressTimer);
+  q('#loginQrBox').hidden=true;
+  q('#loginQrImg').src='';
+  q('#loginQrReport').hidden=true;
   q('#loginFeedback').textContent='正在请求刷新二维码…';
   try{
     await api('/api/admin/jobs/'+encodeURIComponent(name)+'/login-refresh',{method:'POST'});
     if(epoch===dialogEpoch&&name===loginProgressName){
       q('#loginFeedback').textContent='已请求刷新二维码，请稍候…';
-      clearTimeout(loginProgressTimer);
-      pollLoginProgress(epoch);
     }
   }catch(e){if(epoch===dialogEpoch)q('#loginFeedback').textContent=e.message;}
-  finally{if(epoch===dialogEpoch&&button)button.disabled=false;}
+  finally{
+    if(epoch===dialogEpoch&&button){
+      button.disabled=false;
+      if(name===loginProgressName){clearTimeout(loginProgressTimer);pollLoginProgress(epoch);}
+    }
+  }
 }
 let loginAnswerPending='';
 async function submitLoginAnswer(ageConfirmed=false){
@@ -4314,7 +4418,8 @@ async function submitLoginAnswer(ageConfirmed=false){
   if(ageConfirmed!==!!(ageBox&&!ageBox.hidden))return;
   const name=loginProgressName,epoch=dialogEpoch,id=loginChallengeId;
   const code=q('#loginCodeBox').hidden?'':q('#loginCode').value.trim();
-  if(!q('#loginCodeBox').hidden&&!/^\d{6}$/.test(code))return alert('请输入六位验证码');
+  if(!q('#loginCodeBox').hidden&&(!/^\d{4,6}$/.test(code)||(loginCodeLength&&code.length!==loginCodeLength)))
+    return alert(loginCodeLength?'请输入 '+loginCodeLength+' 位数字验证码':'请核对短信验证码');
   loginAnswerPending=id;
   if(ageConfirmed)q('#loginAgeConfirm').disabled=true;
   q('#loginCode').value='';q('#loginFeedback').textContent='正在提交…';
@@ -4387,15 +4492,17 @@ async function loadProxies(){
   const r=await api('/api/admin/proxies');
   proxyCache=r.proxies||[];
   const dp=q('#defaultProxyShow');if(dp)dp.textContent=r.default_proxy?'（'+r.default_proxy+'）':'（未设置）';
-  const shown=proxyCache.filter(p=>searchHit('proxies',p.name,p.host,p.port,p.username,p.protocol,p.remark,
+  const scope=q('#proxyScope')?.value;
+  const shown=proxyCache.filter(p=>(!scope||(p.site_scope||'dola')===scope)&&searchHit('proxies',p.name,p.host,p.port,p.username,p.protocol,p.remark,
     proxyProbeCache[p.id],p.mode==='extract'?'节点池':p.is_dynamic?'隧道 动态':'静态'));
   selPrune('proxies',shown.map(p=>p.id));
   shownProxyIds=shown.map(p=>p.id);
   q('#proxiesTable').innerHTML=table(
-    [selAllBox('proxies'),'名称','类型','协议','地址','端口','用户名','已绑账号','出口IP','备注','操作'],
+    [selAllBox('proxies'),'名称','平台','类型','协议','地址','端口','用户名','已绑账号','出口IP','备注','操作'],
     shown.map(p=>[
       selBox('proxies',p.id,false),
       noTr(p.name),
+      p.site_scope==='doubao'?'国内 · 豆包':'海外 · Dola',
       p.mode==='extract'?(p.extract_url?`<span class="badge b-blue">${p.kdl?'快代理':whitePresetParams(p.extract_url)?'1024Proxy':'提取链接'}</span>`
                                         :'<span class="badge b-blue">粘贴节点</span>')
         :p.is_dynamic?'<span class="badge b-blue">隧道</span>':'<span class="tiny">静态</span>',
@@ -4697,6 +4804,25 @@ function whiteProxyFields(values,interval){
   </div>`;
 }
 
+function proxyScopeField(p){
+  const domestic=(p?.site_scope||q('#proxyScope')?.value)==='doubao';
+  return `<label for="f_pscope">代理平台</label>
+    <select id="f_pscope" onchange="applyProxyScope()" ${p?.account_count?'disabled':''}>
+      <option value="dola">海外 · Dola</option><option value="doubao" ${domestic?'selected':''}>国内 · 豆包（静态）</option>
+    </select><div class="hint">请选择与实际出口相符的平台。豆包扫码、验证和生成沿用同一绑定。</div>`;
+}
+function applyProxyScope(){
+  const domestic=q('#f_pscope')?.value==='doubao';
+  for(const [id,value] of [['f_ppreset','custom'],['f_pmode','static'],['f_qpmode','static']]){
+    const field=q('#'+id);
+    if(!field)continue;
+    if(domestic&&field.value!==value){
+      field.value=value;
+      field.dispatchEvent(new Event('change',{bubbles:true}));
+    }
+    field.disabled=domestic;
+  }
+}
 function proxyDialog(p){
   const isEdit=!!p;
   const oldPw=p&&p.has_password?'（原密码已保存，留空保持不变）':'';
@@ -4707,6 +4833,7 @@ function proxyDialog(p){
   // 提取链接 / 粘贴节点 两种动态方式不需要网关地址，直接把 IP、端口那一行收起来
   const showGw=(mode!=='extract'||kind==='tunnel');
   showDlg(`<h2>${isEdit?'编辑代理':'添加代理'}</h2>${isEdit?'':proxyAddTabs('std')}
+    ${proxyScopeField(p)}
     <div class="proxy-grid">
     <div><label for="f_ppreset">配置预设</label><select id="f_ppreset" onchange="onProxyPresetChange()">
       <option value="custom">自定义</option>
@@ -4754,6 +4881,7 @@ function proxyDialog(p){
     <div class="row"><button class="btn" onclick="hide('dlg')">取消</button>
       <button class="btn btn-p" onclick="submitProxy('${p?p.id:''}')">${isEdit?'保存':'添加'}</button></div>`);
   onProxyPresetChange();
+  applyProxyScope();
 }
 function openAddProxy(){proxyDialog(null);}
 function proxyAddTabs(on){
@@ -4774,7 +4902,7 @@ const QP_HINT={
       +'适合「一个网关地址 + 账号密码」、靠用户名切换出口的服务商。已存在的自动跳过。'
 };
 function quickProxyDialog(){
-  showDlg(`<h2>添加代理</h2>${proxyAddTabs('quick')}
+  showDlg(`<h2>添加代理</h2>${proxyAddTabs('quick')}${proxyScopeField(null)}
     <label>出口类型</label>
     <select id="f_qpmode" onchange="onQuickProxyModeChange()" style="width:100%;padding:8px 12px;border:1px solid var(--line);border-radius:8px;font-size:13px">
       <option value="static">静态IP（每行一条代理，一个固定出口）</option>
@@ -4800,10 +4928,11 @@ function quickProxyDialog(){
         <input type="checkbox" id="f_qprisk" checked> 被风控时自动换出口 IP</label>
     </div>
     <label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-weight:400">
-      <input type="checkbox" id="f_qpprobe" checked> 添加后自动探测出口 IP（确认是不是日本 / 韩国）</label>
+      <input type="checkbox" id="f_qpprobe" checked> 添加后自动探测出口 IP</label>
     <div id="f_qpres" class="qp-res" style="margin-top:8px"></div>
     <div class="row"><button class="btn" id="f_qpcancel" onclick="hide('dlg')">取消</button>
       <button class="btn btn-p" id="f_qpgo" onclick="submitQuickProxies()">批量添加</button></div>`);
+  applyProxyScope();
 }
 function onQuickProxyModeChange(){
   const m=q('#f_qpmode').value;
@@ -4849,7 +4978,7 @@ async function submitQuickProxies(){
   try{const r=await api('/api/admin/proxies');proxyCache=r.proxies||[];}catch(e){return alert(dialogText`${e.message}`);}
   const keyOf=x=>`${String(x.host).toLowerCase()}:${x.port}:${x.username||''}`;
   // 节点池不按单条去重（同一个网关地址的不同账号就是不同节点）
-  const existing=new Set(mode==='pool'?[]:proxyCache.filter(x=>x.mode!=='extract').map(keyOf));
+  const existing=new Set(mode==='pool'?[]:proxyCache.filter(x=>(x.site_scope||'dola')===q('#f_pscope').value&&x.mode!=='extract').map(keyOf));
   const names=new Set(proxyCache.map(x=>x.name));
   const uniqueName=base=>{let name=base,n=2;while(names.has(name))name=`${base}-${n++}`;names.add(name);return name;};
   const items=[],log=[];
@@ -4890,7 +5019,7 @@ async function submitQuickProxies(){
     for(const p of items){
       const name=uniqueName(`${prefix}-${tunnel?'网关-':''}${p.host}:${p.port}`);
       const label=`${name}（${p.protocol}）`;
-      const body={name,protocol:p.protocol,host:p.host,port:p.port,username:p.username,password:p.password,
+      const body={name,site_scope:q('#f_pscope').value,protocol:p.protocol,host:p.host,port:p.port,username:p.username,password:p.password,
         remark:tunnel?'快捷添加·隧道网关':'快捷添加',mode:tunnel?'dynamic':'static'};
       if(tunnel){
         body.session_template=q('#f_qptpl').value.trim();
@@ -4919,7 +5048,7 @@ async function submitProxy(id){
   const kr=q('input[name=f_pkind]:checked');
   const kind=mode==='extract'?(kr?kr.value:'paste'):'';
   const nodes=q('#f_pnodes')?q('#f_pnodes').value.trim():'';
-  const body={name:q('#f_pname').value.trim(),protocol:q('#f_pprotocol').value,
+  const body={site_scope:q('#f_pscope')?.value||'dola',name:q('#f_pname').value.trim(),protocol:q('#f_pprotocol').value,
     remark:q('#f_premark').value.trim()};
   if(!body.name)return alert('请填写名称');
   if(q('#f_ppreset').value==='kdl'){
@@ -4996,7 +5125,7 @@ async function saveProxy(id,body,nodes=''){
 }
 async function delProxy(id){
   const p=proxyCache.find(x=>x.id===id);
-  if(!await confirm(dialogText`删除代理「${p?p.name:id}」？已绑定该代理的账号会改回默认代理。`))return;
+  if(!await confirm(dialogText`删除代理「${p?p.name:id}」？已绑定的代理需先换绑或解除绑定。`))return;
   try{await api('/api/admin/proxies/'+encodeURIComponent(id),{method:'DELETE'});}catch(e){return alert(dialogText`${e.message}`);}
   loadProxies();
 }
@@ -5038,7 +5167,7 @@ async function delSelected(kind){
   let tip='确定删除选中的 '+ids.length+' '+SEL_LABEL[kind]+'？';
   if(kind==='proxies'){
     const bound=proxyCache.filter(p=>SEL.proxies.has(p.id)).reduce((s,p)=>s+(p.account_count||0),0);
-    if(bound)tip+='\n其中共绑定了 '+bound+' 个账号，删除后这些账号改回默认代理。';
+    if(bound)tip+='\n其中共绑定了 '+bound+' 个账号，已绑定的代理会跳过。';
   }
   if(kind==='tasks')tip+='\n已完成任务的视频文件会一起删除，无法恢复。';
   if(kind==='keys')tip+='\n用这些密钥的调用方会立即失效。';
@@ -5135,8 +5264,10 @@ function upstreamNote(t){
   const site=(rawSite==='doubao'||rawSite==='豆包')?'豆包'
     :(rawSite==='dola'?'dola':(String(t.model||'').toLowerCase().startsWith('doubao-')?'豆包':'dola'));
   let html='';
-  const dup=t.status==='failed'&&t.error&&t.error.indexOf(String(cur.note).slice(0,12))>=0;
-  if(!dup)html+=foldText(t.id+':cur',(cur.account?noTr(cur.account)+' · ':'')+site+'：',cur.note,60);
+  const duplicateText=t.task_type==='image'?String(cur.note):String(cur.note).slice(0,12);
+  const dup=t.status==='failed'&&t.error&&t.error.includes(duplicateText);
+  const reviewed=t.doubao_receipt?.trial?.review?.text||'';
+  if(!dup&&!(cur.note&&reviewed.startsWith(cur.note)))html+=foldText(t.id+':cur',(cur.account?noTr(cur.account)+' · ':'')+site+'：',cur.note,60);
   if(prev.length){
     const k=t.id+':prev';
     html+='<details class="tiny note-line" data-k="'+esc(k)+'" ontoggle="noteToggle(this)"'+(OPEN_NOTES.has(k)?' open':'')+'>'
@@ -5147,7 +5278,11 @@ function upstreamNote(t){
 }
 function doubaoReceipt(t){
   const r=t.doubao_receipt;
-  if(!r||!Object.keys(r).length)return '';
+  const stats=dplusSummary(t.doubao_dplus_stats,true);
+  if(!r||!Object.keys(r).length)return stats;
+  const review=r.trial?.review;
+  const decision=review?'<div>核对　'+esc(review.reason)+'</div>'
+    +(t.id&&review.text?foldText(t.id+':review','脱敏回执　',review.text,60):''):'';
   const n=Number(r.expected)||0,m=Number(r.matched)||0;
   const labels={none:'无参考图',pending:'待回执 · '+n+' 张',
     unknown:t.status==='completed'?'已出片 · 未提供逐图绑定明细，请核对画面':r.has_video?'已出片 · 原图绑定待核验，请勿重提':'待核验 · 未披露完整绑定',
@@ -5159,13 +5294,28 @@ function doubaoReceipt(t){
   const title=a&&a.samples?'该账号近期 Fast 带图会话 '+a.samples+' 次，创作智能体接管 '+a.creator+
     ' 次，image_to_video '+a.image+' 次，video_generation '+a.general_video+' 次，出片 '+a.videos+
     ' 次，创作智能体原图核验通过 '+a.verified_creator+' 次':'仅显示本次上游回执，不用请求参数推断实际模型';
-  return '<div class="tiny note-line" translate="no" style="overflow-wrap:anywhere" title="'+esc(title)+'">'
+  return stats+'<div class="tiny note-line" translate="no" style="overflow-wrap:anywhere" title="'+esc(title)+'">'+decision
     +(r.trial?'<div>首轮　'+esc(r.trial.first_role||'待识别')+' · '
       +(r.trial.reply_ack_at?'确认有回执':r.trial.intent_at?'确认结果待核对':'未发确认')+'</div>':'')
     +'<div>智能体　'+esc(r.agent||'待回执')+(r.delegated?' · 后台委派':'')+'</div>'
     +'<div>工具　'+esc(r.tool||'未见视频调用')+'</div>'
     +'<div style="color:'+color+'">实际模型　'+esc(r.model||'未核实')+'</div>'
     +'<div style="color:'+color+'">原图　'+esc(labels[r.binding]||'未知')+'</div></div>';
+}
+function dplusSummary(stats,account=false){
+  if(!stats)return '';
+  const rows=Object.entries(stats).filter(([,s])=>s.samples).sort().reverse().map(([version,s])=>{
+    const rate=s.submitted?Math.round(100*s.delivered/s.submitted)+'%':'—';
+    const stages='样本 '+s.samples+' · 尝试提交 '+s.submitted+' · 有会话 '+s.conversations+' · 接管 '+s.handoffs
+      +' · 确认回执 '+s.acknowledged+'/'+s.confirmations+' · 工具或执行 '+s.execution+' · 出片 '+s.videos
+      +' · 交付 '+s.delivered+' · 受限 '+(s.failures?.rate_limited||0);
+    const label='D+ '+esc(version)+' · ';
+    return account?'<div class="tiny note-line" title="'+esc(stages)+'">该账号 '+label+'出片 '+Number(s.videos)
+      +' · 交付/尝试提交 '+Number(s.delivered)+'/'+Number(s.submitted)+'（'+rate+'）</div>'
+      :'<div>'+label+esc(stages)+' · 交付率 '+rate+'</div>';
+  });
+  if(account)return rows.join('')||'<div class="tiny note-line">该账号 D+ 暂无样本</div>';
+  return rows.length?'<div>近期正式 D+ 聊天任务（全局最近 200 条终态，排除取回中） · 交付率按尝试提交计算，直接生成无需确认</div>'+rows.join(''):'';
 }
 function attemptHistory(t){
   let rows=[];try{rows=JSON.parse(t.attempt_history||'[]');}catch(e){}
@@ -5175,7 +5325,7 @@ function attemptHistory(t){
     +'<summary>尝试记录（'+rows.length+'）</summary>'
     +rows.map(r=>'<div style="margin:8px 0">'+noTr(r.account||'')+' · '+esc(r.stage||'准备生成')
       +' · '+fmtDur(Math.max(0,(r.finished_at||Date.now()/1000)-(r.started_at||Date.now()/1000)))
-      +(r.doubao_strategy?'<div>Fast 对照 '+esc(({baseline:'A',plan:'B',inline:'C',dialogue:'D',dialogue_specs:'D+'})[r.doubao_strategy]||'?')+' · v'+esc(r.strategy_version)+'</div>':'')
+      +(r.doubao_strategy?'<div>Fast '+(String(t.id).startsWith('test_plan_')?'对照 ':'')+esc(({baseline:'A',plan:'B',inline:'C',dialogue:'D',dialogue_specs:'D+'})[r.doubao_strategy]||'?')+' · v'+esc(r.strategy_version)+'</div>':'')
       +doubaoReceipt({model:t.model,status:t.status,doubao_receipt:r.doubao_receipt})
       +(r.error?'<div style="color:var(--red)">'+noTr(r.error)+'</div>':'')
       +(r.stages||[]).map(s=>'<div>'+fmt(s.at)+' · '+esc(s.stage)+'</div>').join('')+'</div>').join('')+'</details>';
@@ -5317,6 +5467,8 @@ if(typeof document.addEventListener==='function'){
 }
 async function loadTasks(){
   const r=await api('/api/admin/tasks'+(SEARCH.tasks?'?'+searchQS('tasks').slice(1):''));
+  const ds=q('#dplusStats');
+  if(ds)ds.innerHTML=dplusSummary(r.doubao_dplus_stats);
   const tt=q('#tasksTitle');
   if(tt)tt.textContent=SEARCH.tasks?`任务列表（搜索结果 ${r.tasks.length} 条，最多显示 ${r.limit} 条）`:`任务列表（最近 ${r.limit||r.tasks.length} 条）`;
   if(r.now)SERVER_SKEW=r.now-Date.now()/1000;
@@ -5462,7 +5614,11 @@ function taskVideoCell(t){
   const tagLine=tags?'<div style="margin-top:4px">'+tags+'</div>':'';
   const recBtn=(t.can_recover_delivery||t.quota_claim_state==='pending_reconcile')?'<div style="margin-top:4px"><button class="btn" onclick="recoverDeliveryTask(\''+esc(t.id)+'\')">'+(t.quota_claim_state==='pending_reconcile'?'完成对账':'重新取回直链')+'</button></div>':'';
   const previewBtn=t.can_admin_preview?'<div class="video-wrap"><button type="button" class="btn" onclick="previewRetainedTask(\''+esc(t.id)+'\',this)">预览原片</button></div><div class="tiny" style="margin-top:4px">参数不符 · 已保留原片</div>':'';
-  const links=t.can_admin_preview?'':videos.map((v,i)=>'<div class="video-wrap"><a href="'+esc(v.video_url)+'" target="_blank">打开'+(videos.length>1?' '+(i+1):'')+'</a><button class="btn" onclick="playVideo(&quot;'+esc(v.video_url)+'&quot;,'+(noRelay?'true':'false')+')">预览</button></div>').join('');
+  const links=t.can_admin_preview?'':videos.map((v,i)=>'<div class="video-wrap"><a href="'+esc(v.video_url)+'" target="_blank" rel="noopener noreferrer">打开'+(videos.length>1?' '+(i+1):'')+'</a>'
+    +(noRelay
+      ?'<button class="btn" onclick="playLinkOnlyTask(\''+esc(t.id)+'\',this)">预览</button></div>'
+      :'<button class="btn" onclick="playVideo(&quot;'+esc(v.video_url)+'&quot;,false)">预览</button></div>')
+  ).join('');
   return (previewBtn||(links?links+upscaleCell(t):'—'))+tagLine+sourceDetailLine(t)+recBtn;
 }
 async function previewRetainedTask(id,btn){
@@ -5472,6 +5628,20 @@ async function previewRetainedTask(id,btn){
     const r=await api('/api/admin/tasks/'+encodeURIComponent(id)+'/preview-token',{method:'POST'});
     const url=String((r&&r.preview_url)||'');
     if(!url.startsWith('/preview/'))throw new Error('服务端未返回有效的短时预览地址');
+    playVideo(url,true);
+  }catch(e){
+    if(e.message!=='unauthorized')alert(dialogText`预览失败：${e.message}`);
+  }finally{
+    if(btn){btn.disabled=false;btn.textContent=origText;}
+  }
+}
+async function playLinkOnlyTask(id,btn){
+  const origText=btn?btn.textContent:'预览';
+  if(btn){btn.disabled=true;btn.textContent='准备中…';}
+  try{
+    const r=await api('/api/admin/tasks/'+encodeURIComponent(id)+'/playback-token',{method:'POST'});
+    const url=String((r&&r.playback_url)||'');
+    if(!/^\/preview\/[A-Za-z0-9_-]+\.mp4\?relay=1$/.test(url))throw new Error('服务端未返回有效的临时播放地址');
     playVideo(url,true);
   }catch(e){
     if(e.message!=='unauthorized')alert(dialogText`预览失败：${e.message}`);
@@ -5549,7 +5719,10 @@ async function loadVideos(){
     const link=v.storage_url||v.video_url;
     const noRelay=v.delivery_policy==='link_only';
     const ops='<div class="video-wrap">'
-      +(link?'<button class="btn" style="margin-right:6px" onclick="playVideo(&quot;'+esc(link)+'&quot;,'+(noRelay?'true':'false')+')">预览</button><button class="btn" style="margin-right:6px" onclick="copyLink(&quot;'+esc(link)+'&quot;)">复制链接</button>':'')
+      +(link?(noRelay
+        ?'<button class="btn" style="margin-right:6px" onclick="playLinkOnlyTask(\''+esc(v.id)+'\',this)">预览</button>'
+        :'<button class="btn" style="margin-right:6px" onclick="playVideo(&quot;'+esc(link)+'&quot;,false)">预览</button>')
+        +'<button class="btn" style="margin-right:6px" onclick="copyLink(&quot;'+esc(link)+'&quot;)">复制链接</button>':'')
       +'<button class="btn btn-danger" onclick="delVideo(\''+v.id+'\')">删除</button></div>'+upscaleCell({...v,status:'completed'})+storageCell(v);
     return [
       `<input type="checkbox" ${selVideos.has(v.id)?'checked':''} onchange="toggleVideoSel('${v.id}',this.checked)">`,

@@ -1,6 +1,7 @@
 """各登录策略只负责自身校验、授权和登录态保存。"""
 import inspect
 import json
+import re
 
 from dola_pool.generation import sites
 from dola_pool.identity.cookie_import import parse_cookie_header_text
@@ -32,6 +33,10 @@ def normalize_request(body: LoginRequest) -> LoginRequest:
     req = body.model_copy(update={"email": body.email.strip(), "cookies": body.cookies.strip()})
     if req.login_method is None:
         req.login_method = "cookie" if req.cookies else "google"
+    if req.login_method == "phone":
+        req.phone = re.sub(r"[ -]", "", req.phone.strip()).removeprefix("+86")
+    elif req.phone or req.terms_accepted:
+        raise ValueError("仅手机号登录可提交手机号和协议确认")
     if req.site is None:
         if req.login_method == "cookie" and req.cookies:
             req.site = sites.site_of_cookies(normalize_cookies(cookie_payload(req)))
@@ -62,6 +67,16 @@ def _scan(req):
     _no_credentials(req)
     if req.cookies or req.cookie_skip_verify:
         raise ValueError("扫码登录不能附带 Cookie 或跳过验证")
+
+
+def _phone(req):
+    _no_credentials(req)
+    if req.cookies or req.cookie_skip_verify:
+        raise ValueError("手机号登录不能附带 Cookie 或跳过验证")
+    if not re.fullmatch(r"1[3-9][0-9]{9}", req.phone):
+        raise ValueError("请输入中国大陆 11 位手机号")
+    if not req.terms_accepted:
+        raise ValueError("请由本人阅读并同意豆包用户协议、隐私政策和账号服务须知")
 
 
 def _cookie(req):
@@ -114,11 +129,25 @@ async def doubao_qr(req, control, actions):
         params = {}
     if "on_qr" in params:
         kwargs["on_qr"] = control.set_qr
+    if "invalidate_qr" in params:
+        kwargs["invalidate_qr"] = control.invalidate_qr
+    if "diagnostics" in params:
+        kwargs["diagnostics"] = control.update
     if "refresh_requested" in params:
         kwargs["refresh_requested"] = control.consume_refresh
     cookies = await actions.qr(req.name, progress, **kwargs)
-    # 登录完成后立即清理二维码并进入不可取消的入池阶段，避免在写入资料后留下半个账号。
     control.clear_qr()
+    return await _save_doubao(req, control, actions, cookies)
+
+
+async def doubao_phone(req, control, actions):
+    control.stage("正在打开豆包官网")
+    cookies = await actions.phone(req.name, req.phone, control)
+    return await _save_doubao(req, control, actions, cookies)
+
+
+async def _save_doubao(req, control, actions, cookies):
+    # 登录完成后进入不可取消的入池阶段，避免在写入资料后留下半个账号。
     control.update(cancellable=False)
     control.stage("正在验证豆包登录态", "verifying")
     result = await actions.import_cookies(req.name, cookies, require_login=True)
@@ -128,12 +157,14 @@ async def doubao_qr(req, control, actions):
 def default_registry() -> LoginRegistry:
     registry = LoginRegistry(normalize_request)
     shared_cookie = Provider("cookie", "Cookie 导入", "cookie", "cookie", _cookie, cookie, bind_before_login=False)
+    # 面板默认选择注册表中的第一个平台和该平台的第一种方式。
+    registry.register(DOUBAO,
+        Provider("phone", "手机号登录", "phone", "phone", _phone, doubao_phone, cancellable=True),
+        Provider("qr", "扫码登录", "qr", "qr", _scan, doubao_qr, cancellable=True),
+        shared_cookie)
     registry.register(DOLA,
         Provider("google", "Google 登录", "google", "login", _credentials, google, save_credentials=True),
         Provider("apple", "Apple 登录", "apple", "apple", _apple_credentials, apple,
                  requires_proxy=True, cancellable=True),
-        shared_cookie)
-    registry.register(DOUBAO,
-        Provider("qr", "扫码登录", "qr", "qr", _scan, doubao_qr, cancellable=True),
         shared_cookie)
     return registry

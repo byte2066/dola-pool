@@ -28,6 +28,9 @@ class TestGenRequest(BaseModel):
     allow_source_fallback: bool | None = None
     # 号处于风控/限流暂停/没绑代理等状态时，先返回提醒；确认后带 force=true 再发
     force: bool = False
+    # cloak 仅用于管理员显式发起的一次性隔离诊断（Dola 登录号、chat、无参考图）；
+    # 不是自动重试开关，也不会在失败后回退/重提。默认路径保持 Patchright。
+    browser_runtime: Literal["default", "cloak"] = "default"
     doubao_strategy: doubao_plan.Strategy = "default"
     trial_id: str | None = Field(None, pattern=r"^[a-f0-9]{32}$")
 
@@ -130,6 +133,7 @@ class AdminUserUpdate(BaseModel):
 
 
 class ProxyCreate(BaseModel):
+    site_scope: Literal["dola", "doubao"] = "dola"
     kdl: KdlPreset | None = None
     name: str
     protocol: str = "http"
@@ -155,6 +159,7 @@ class ProxyCreate(BaseModel):
 
 
 class ProxyUpdate(BaseModel):
+    site_scope: Literal["dola", "doubao"] | None = None
     kdl: KdlPreset | None = None
     name: str | None = None
     protocol: str | None = None
@@ -244,7 +249,7 @@ class AccountAdd(LoginRequest):
 
 class LoginAnswer(BaseModel):
     challenge_id: str = Field(..., min_length=1, max_length=64)
-    code: str = Field("", max_length=16)
+    code: str = Field("", max_length=16, repr=False)
     age_confirmed: bool = Field(False, strict=True)
 
 

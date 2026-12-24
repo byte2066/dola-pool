@@ -1,4 +1,4 @@
-"""豆包视频实际执行凭据。只持久化枚举和计数，不保存图片地址、视频或账号标识。"""
+"""豆包视频实际执行凭据。D+ v3 另存脱敏后的确认文本，不保存原始结构块。"""
 from __future__ import annotations
 
 import json
@@ -487,7 +487,7 @@ def history(value):
     return [row for row in _decode(value, list) if isinstance(row, dict)]
 
 
-def latest(row):
+def latest_attempt(row):
     """不得把上一个账号的回执显示给新尝试。"""
     attempts = history(row.get("attempt_history"))
     if not attempts:
@@ -495,7 +495,27 @@ def latest(row):
     last = attempts[-1]
     if any(row.get(k) and last.get(k) != row[k] for k in ("account", "conversation_id")):
         return {}
-    return _decode(last.get("doubao_receipt"), dict)
+    return last
+
+
+def latest(row):
+    return _decode(latest_attempt(row).get("doubao_receipt"), dict)
+
+
+def public_dplus(row):
+    if not row.get("doubao_chat_plan") or row.get("execution_mode") != "chat":
+        return {}
+    attempt = latest_attempt(row)
+    return attempt if attempt.get("doubao_strategy") == doubao_plan.DPLUS else {}
+
+
+def may_have_submitted(row):
+    """中断清空账号、记录不完整或版本变化时也不能重发。工作号保持原恢复逻辑。"""
+    if not row.get("doubao_chat_plan") or row.get("execution_mode") == "work":
+        return False
+    attempt = public_dplus(row)
+    return bool(row.get("conversation_id") or attempt.get("submit_intent_at")
+                or attempt.get("conversation_id") or (row.get("attempt") and not attempt))
 
 
 def failure_stage(row):
@@ -517,11 +537,53 @@ def failure_stage(row):
     if (str(row.get("failure_code")) in THROTTLE_CODES - {"429"}
             or any(tag in error for tag in ("【提交受限】", "【确认请求受限】", "豆包提交受限", "上游限流"))):
         return "rate_limited"
+    if attempt := public_dplus(row):
+        trial = receipt.get("trial") or {}
+        if receipt.get("has_video") or row.get("doubao_download_vid"):
+            return "delivery_incomplete"
+        if receipt.get("tool") or trial.get("execution_at"):
+            return "generation_unconfirmed"
+        if not attempt.get("submit_intent_at") and not row.get("conversation_id"):
+            return "pre_submission"
+        return "acceptance_unconfirmed"
+    if row.get("doubao_chat_plan") and not row.get("attempt") and not row.get("conversation_id"):
+        return "pre_submission"
     if (receipt.get("agent") == "普通助手" and not receipt.get("delegated")
             and not receipt.get("tool") and not receipt.get("has_video")
             and ("视频创作智能体未接管" in error or "确认回复被普通对话接走" in error)):
         return "acceptance_unconfirmed"
     return None
+
+
+def dplus_stats(rows):
+    """管理员观察值，每个终态任务只计末次匹配的正式尝试。各阶段按独立凭据计数。"""
+    overall, by_account = {}, {}
+    for row in rows:
+        attempt = public_dplus(row)
+        version = doubao_plan.PLAN_VERSIONS.get(row.get("doubao_chat_plan"))
+        if not version or version != attempt.get("strategy_version") or not attempt.get("account"):
+            continue
+        receipt = _decode(attempt.get("doubao_receipt"), dict)
+        trial = _decode(receipt.get("trial"), dict)
+        creator = receipt.get("agent") == "Agent-Creation" or any(
+            isinstance(turn, list) and len(turn) == 2 and turn[1] == "Agent-Creation"
+            for turn in _decode(trial.get("turns"), list))
+        observed = dict(
+            samples=True, submitted=attempt.get("submit_intent_at"), conversations=attempt.get("conversation_id"),
+            handoffs=creator or receipt.get("delegated") or trial.get("delegated_at"),
+            confirmations=trial.get("intent_at"), acknowledged=trial.get("intent_at") and trial.get("reply_ack_at"),
+            execution=receipt.get("tool") or trial.get("execution_at"), videos=receipt.get("has_video"),
+            delivered=row.get("status") == "completed" and row.get("validation_status") == "passed",
+        )
+        failure = failure_stage(row) if row.get("status") == "failed" else None
+        for group in (overall, by_account.setdefault(attempt["account"], {})):
+            totals = group.setdefault(f"v{version}", {"failures": {}})
+            for name, value in observed.items():
+                totals[name] = totals.get(name, 0) + int(bool(value))
+            if row.get("status") == "failed":
+                key = failure or "unknown"
+                totals["failures"][key] = totals["failures"].get(key, 0) + 1
+    return overall, by_account
 
 
 def route_stats(rows):

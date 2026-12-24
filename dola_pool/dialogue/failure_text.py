@@ -167,6 +167,9 @@ def summarize(text: str, *, limit: int = 1500) -> str:
     """
     raw = str(text or "")
     cleaned = clean(raw, limit=limit)
+    # 本地校验里的“敏感信息”并非平台内容审核结果。
+    if cleaned.startswith("【创作参数未确认】"):
+        return cleaned
     label = label_for(raw)
     if not label:
         return cleaned

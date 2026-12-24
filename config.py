@@ -32,10 +32,8 @@ PORT = int(os.getenv("DOLA_PORT", "8000"))
 # 服务对外 API Key（逗号分隔多个；留空 = 不鉴权，仅内网调试用）
 API_KEYS = [k.strip() for k in os.getenv("DOLA_API_KEYS", "").split(",") if k.strip()]
 
-# 同时跑的视频任务上限（0 = 不限制，默认）。这是全局唯一一道并发闸门。
-# 默认不限：任务提交后立即开跑，等待只可能来自「没有空闲账号」。
-# 设正数可防风控 / 防同号并发，但会限制吞吐。
-MAX_CONCURRENCY = int(os.getenv("DOLA_MAX_CONCURRENCY", "0"))
+# 全局并发满后排队，显式 0 表示不限。面板保存的值优先于环境配置。
+MAX_CONCURRENCY = int(os.getenv("DOLA_MAX_CONCURRENCY", "5"))
 
 # 全局待处理任务上限（queued + processing），0 = 不限制。
 MAX_PENDING_TASKS = int(os.getenv("DOLA_MAX_PENDING_TASKS", "100"))
@@ -48,6 +46,8 @@ PREPARE_TIMEOUT = max(1, int(os.getenv("DOLA_PREPARE_TIMEOUT", "180")))
 TASK_DEADLINE = int(os.getenv("DOLA_TASK_DEADLINE", "600"))
 # 单个任务最多尝试的账号次数；0 表示不限次数，只受 TASK_DEADLINE 约束。
 VIDEO_MAX_ATTEMPTS = int(os.getenv("DOLA_VIDEO_MAX_ATTEMPTS", "0"))
+# 仅影响新入队的豆包 Fast 多图普通对话。显式设为 0 可回切。
+DOUBAO_FAST_DPLUS = os.getenv("DOLA_DOUBAO_FAST_DPLUS", "1").strip().lower() not in {"0", "false", "off", "no"}
 # 已提交后、上游会话最终卡片确认失败（status=5，无视频）时，每个任务最多换号重提几次。
 # 只对结构化确认的最终失败生效；内容拒绝、缺信息、结果未知都不重提。0 = 关闭。
 GENERATION_FAILURE_RETRIES = max(0, int(os.getenv("DOLA_GENERATION_FAILURE_RETRIES", "2")))
@@ -131,6 +131,8 @@ DOUBAO_NATIVE_LINK_API_HOSTS = tuple(
 DOWNLOAD_DIR = os.getenv("DOLA_DOWNLOAD_DIR", "downloads")
 # 工作模式失败截图（只存本地，不挂到网页上）
 WORK_FAILURE_SHOT_DIR = os.getenv("DOLA_WORK_FAILURE_SHOT_DIR", "debug/work")
+# 普通浏览器流程的失败截图（只存本地，不挂到网页上；日志/任务记录只写文件名）
+UI_FAILURE_SHOT_DIR = os.getenv("DOLA_UI_FAILURE_SHOT_DIR", "debug/ui")
 
 # 浏览器显式代理（P0 结论：不能依赖系统代理，Clash 规则变化会把 dola 分流到直连被墙）。
 # 必须是指向 JP/KR 出口的代理；留空 = 跟随系统代理（仅调试用）。
@@ -559,6 +561,8 @@ DOUBAO_ALLOW_PAID = os.getenv("DOUBAO_ALLOW_PAID", "1") == "1"
 # 1 = 按网页点按钮的方式确认一次后继续生成；0 = 不确认，任务在生成前以「素材授权待确认」结束。
 # 开启即表示由号池使用方承担素材授权承诺（豆包按钮的含义）。
 DOUBAO_CONFIRM_MATERIAL_AUTH = os.getenv("DOUBAO_CONFIRM_MATERIAL_AUTH", "1") == "1"
+# 仅新加入的豆包账号在登录验证通过后初始化「素材合规承诺」，与单次生成的确认卡独立。
+DOUBAO_AUTO_PORTRAIT_AUTH = os.getenv("DOUBAO_AUTO_PORTRAIT_AUTH", "1") == "1"
 # 豆包号每天最多派几条（本地记账口径，每条记 1）。豆包不报剩余条数，真实额度以上游话术为准
 # （额度用完 / 免费用完且不走付费 → 当天不再派），这个数只是兜底上限。
 DOUBAO_DAILY_LIMIT = max(1, int(os.getenv("DOUBAO_DAILY_LIMIT", "999")))

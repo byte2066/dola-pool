@@ -45,7 +45,7 @@ def test_cookie_first_probe_uses_selected_proxy(tmp_path, monkeypatch, proxy_id)
     monkeypatch.setattr(config, "COOKIE_RUNTIME", "pure")
     monkeypatch.setattr(cookie_login, "browser_backend_available", lambda: (False, "test"))
     events = []
-    monkeypatch.setattr(selection, "bind_selected_proxy", lambda n, p: events.append(("bind", n, p)))
+    monkeypatch.setattr(selection, "bind_selected_proxy", lambda n, p, **kwargs: events.append(("bind", n, p)))
     expected_proxy = "http://chosen:8080" if proxy_id else "http://default:8080"
     monkeypatch.setattr(account_transport, "requests_proxy", lambda n: expected_proxy)
     def probe(state, proxy=""):
@@ -89,7 +89,7 @@ def test_cookie_verification_skips_a_disabled_proxy_but_allows_no_binding(tmp_pa
 
 def test_batch_round_robin_skips_existing_cookie(monkeypatch):
     from dola_pool.identity import cookie_login
-    monkeypatch.setattr(selection, "validate_proxy_ids", lambda ids: ids)
+    monkeypatch.setattr(selection, "validate_proxy_ids", lambda ids, **kwargs: ids)
     assignments = []
     async def fake_import(name, data, **kwargs):
         assignments.append((name, kwargs["proxy_id"]))
@@ -111,7 +111,7 @@ def test_google_binding_precedes_login(monkeypatch):
     monkeypatch.setattr(server, "ADD_ACCOUNT_SEM", asyncio.Semaphore(1))
     monkeypatch.setattr(server, "JOBS", {})
     monkeypatch.setattr(server, "ADD_SEM_HOLDER", {"what": ""})
-    monkeypatch.setattr(server, "bind_selected_proxy", lambda n, p: events.append(("bind", p)))
+    monkeypatch.setattr(server, "bind_selected_proxy", lambda n, p, **kwargs: events.append(("bind", p)))
     async def login(*args):
         assert events == [("bind", "p2")]
         events.append(("login",))

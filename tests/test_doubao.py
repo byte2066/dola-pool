@@ -455,6 +455,176 @@ def test_doubao_quota_error_marks_daily_limit(tmp_path, monkeypatch):
     assert rows["db1"]["rate_limited"]
 
 
+def _doubao_login(pool, name, uid, session, *, legacy=False, mismatch=False, sec=""):
+    cookies = {"sessionid": session, "uid_tt": "different-" + session}
+    if uid:
+        cookies["multi_sids"] = uid + "%3A" + ("stale" if mismatch else session)
+    if sec:
+        cookies["flow_cur_user_sec_id"] = sec
+    values = {key: {"value": value, "domain": ".doubao.com"} for key, value in cookies.items()}
+    state = {"cookies": values} if legacy else {"cookies_list": [dict(v, name=k) for k, v in values.items()]}
+    (pool.accounts_dir / name / "cookie_state.json").write_text(json.dumps(state))
+
+
+def test_doubao_multiple_sessions_share_usage_and_existing_limits_without_rebilling(tmp_path, monkeypatch):
+    _, pool = _pool(tmp_path, monkeypatch, dola=(), doubao=("db1", "db2", "db3"))
+    _doubao_login(pool, "db1", "123456789101112", "a" * 32)
+    _doubao_login(pool, "db2", "123456789101112", "b" * 32, legacy=True)
+    _doubao_login(pool, "db3", "123456789101113", "c" * 32)
+    pool._claim("db1", 1)
+    pool._claim("db2", 1)
+    pool._mark_daily_limit("db2", "今日视频生成免费额度已用完")
+    pool._mark_quota_blocked("db1", "余额不足")
+    pool.set_scheduling("db2", False)
+    pool = type(pool)(accounts_dir=str(pool.accounts_dir), db_path=config.POOL_DB_PATH)
+    rows = {a["name"]: a for a in pool.list_accounts()}
+    assert rows["db2"]["duplicate_of"] == "db1" and rows["db1"]["same_login"] == ["db2"]
+    assert pool.same_login("db2") == ["db1"]
+    assert all(rows[n]["rate_limited"] and rows[n]["quota_blocked"] for n in ("db1", "db2"))
+    assert rows["db1"]["used_today"] == rows["db2"]["used_today"] == 2
+    assert pool._conn.execute("SELECT SUM(used) FROM usage").fetchone()[0] == 2
+    assert not rows["db3"]["same_login"] and pool._schedulable(rows["db3"])
+    assert "123456789101112" not in json.dumps(rows) and "a" * 32 not in json.dumps(rows)
+    engine = pool._sync_engine()
+    assert engine.states["db1"].successes_today == 2 and engine.states["db1"].cooldown_until > 0
+    assert engine.snapshot_meta()["jobs_today"] == 2
+    assert engine.snapshot_meta()["cooldown_count"] == 2
+    pool.set_scheduling("db1", False)
+    pool.set_scheduling("db2", True)
+    rows = {a["name"]: a for a in pool.list_accounts()}
+    assert rows["db1"]["duplicate_of"] == "db2" and not pool._schedulable(rows["db2"])
+    pool.reset_daily_quotas()
+    monkeypatch.setattr(config, "DOUBAO_DAILY_LIMIT", 2)
+    assert not any(pool._schedulable(a) for a in pool.list_accounts() if a["name"] != "db3")
+    _doubao_login(pool, "db2", "123456789101112", "d" * 32, mismatch=True)
+    assert not pool.same_login("db1") and not pool.same_login("db2")
+
+
+def test_doubao_quota_on_first_session_prevents_retry_on_other_session(tmp_path, monkeypatch):
+    from dola_pool.generation.doubao_gen import DoubaoQuotaError
+    _, pool = _pool(tmp_path, monkeypatch, dola=(), doubao=("db1", "db2", "db3"))
+    for name in ("db1", "db2"):
+        _doubao_login(pool, name, "123456789101112", name[-1] * 32)
+    attempts = []
+
+    async def generate(account, *args, **kwargs):
+        attempts.append(account)
+        if account != "db3":
+            raise DoubaoQuotaError("今日视频生成免费额度已用完")
+        return {"account": account, "local_path": "x.mp4"}
+
+    pool._generate_effective = generate
+    _run(pool.generate_video("p", "9:16", 15, "doubao-seedance-2.0-fast", max_attempts=3))
+    assert attempts == ["db1", "db3"]
+    assert all(a["rate_limited"] for a in pool.list_accounts() if a["name"] != "db3")
+
+
+def test_doubao_session_owner_cannot_switch_during_generation(tmp_path, monkeypatch):
+    _, pool = _pool(tmp_path, monkeypatch, dola=())
+    for name in ("db1", "db2"):
+        _doubao_login(pool, name, "123456789101112", name[-1] * 32)
+
+    async def handoff():
+        async with pool._use_account("db1", "generating"):
+            pool.set_scheduling("db1", False)
+            pool.set_preferred("db2")
+            assert not any(pool._schedulable(row) for row in pool.list_accounts())
+        assert [row["name"] for row in pool.list_accounts() if pool._schedulable(row)] == ["db2"]
+
+    _run(handoff())
+
+
+def test_doubao_identity_fallback_requires_unique_active_value_from_doubao():
+    cookies = [{"name": "sessionid", "domain": ".doubao.com", "value": "s"},
+               {"name": "flow_cur_user_sec_id", "domain": "www.doubao.com", "value": "x" * 48}]
+    assert sites._doubao_identity(cookies)
+    assert not sites._doubao_identity([cookies[0], dict(cookies[1], domain="notdoubao.com")])
+    assert not sites._doubao_identity(cookies + [dict(cookies[1], value="y" * 48)])
+
+
+def test_mixed_doubao_sessions_share_only_unambiguous_identity(tmp_path, monkeypatch):
+    _, pool = _pool(tmp_path, monkeypatch, dola=(), doubao=("db1", "db2", "db3"))
+    _doubao_login(pool, "db1", "123456789101112", "a" * 32, sec="x" * 48)
+    _doubao_login(pool, "db2", "", "b" * 32, sec="x" * 48)
+    pool._claim("db1", 2)
+    pool._mark_daily_limit("db1", "今日视频生成免费额度已用完")
+    rows = {a["name"]: a for a in pool.list_accounts()}
+    assert rows["db2"]["duplicate_of"] == "db1"
+    assert rows["db2"]["rate_limited"] and rows["db2"]["used_today"] == 2
+    pool.set_scheduling("db1", False)
+    rows = {a["name"]: a for a in pool.list_accounts()}
+    assert rows["db1"]["duplicate_of"] == "db2" and not pool._schedulable(rows["db2"])
+    # 两个已核实的用户 ID 不同，不能被第三份缺少 ID 的登录资料串在一起。
+    _doubao_login(pool, "db3", "123456789101113", "c" * 32, sec="x" * 48)
+    rows = {a["name"]: a for a in pool.list_accounts()}
+    assert not any(a["same_login"] for a in rows.values())
+    assert rows["db3"]["used_today"] == 0 and pool._schedulable(rows["db3"])
+
+
+@pytest.mark.parametrize("priority", ["equal", "weight", "preferred"])
+def test_doubao_video_prefers_lower_usage_within_same_priority(tmp_path, monkeypatch, priority):
+    _, pool = _pool(tmp_path, monkeypatch)
+    pool._claim("db1", 2)
+    if priority == "weight":
+        pool.set_weight("db1", 3)
+    if priority == "preferred":
+        pool.set_preferred("db1")
+
+    async def generate(account, *a, **kw):
+        return {"account": account, "local_path": "x.mp4"}
+
+    pool._generate_effective = generate
+    result = _run(pool.generate_video("p", "9:16", 15, "doubao-seedance-2.0-fast", max_attempts=1))
+    assert result["account"] == ("db2" if priority == "equal" else "db1")
+
+
+@pytest.mark.parametrize("change", ["rate", "quota", "usage"])
+def test_doubao_video_rechecks_after_probe_before_first_attempt(tmp_path, monkeypatch, change):
+    _, pool = _pool(tmp_path, monkeypatch)
+    monkeypatch.setattr(config, "DOUBAO_DAILY_LIMIT", 2)
+    attempts = []
+
+    async def probe(account):
+        if account == "db1":
+            if change == "rate":
+                pool._mark_daily_limit(account, "今日视频生成免费额度已用完")
+            elif change == "quota":
+                pool._mark_quota_blocked(account, "余额不足")
+            else:
+                pool._claim(account, 2)
+        return {"ok": True, "probed": True}
+
+    async def generate(account, *a, **kw):
+        assert account == "db2"
+        return {"account": account, "local_path": "x.mp4"}
+
+    pool.probe_hello_async = probe
+    pool._generate_effective = generate
+    _run(pool.generate_video("p", "9:16", 15, "doubao-seedance-2.0-fast", max_attempts=1,
+                             on_account_try=lambda *args: attempts.append(args)))
+    assert attempts == [("db2", 1)]
+
+
+def test_doubao_quota_locks_expire_independently_and_survive_scheduled_reset(tmp_path, monkeypatch):
+    _, pool = _pool(tmp_path, monkeypatch)
+    later = pool._next_limit_reset() + 86400
+    pool._mark_daily_limit("db1", "周额度", until=later)
+    pool._conn.execute("UPDATE accounts_meta SET quota_blocked_until=1, quota_reason='expired' WHERE name='db1'")
+    pool._conn.execute("UPDATE accounts_meta SET rate_limited_until=1, limit_reason='expired', "
+                       "quota_blocked_until=?, quota_reason='余额不足' WHERE name='db2'", (later,))
+    pool._conn.commit()
+    rows = {a["name"]: a for a in pool.list_accounts()}
+    assert rows["db1"]["rate_limited"] and not rows["db1"]["quota_reason"]
+    assert rows["db2"]["quota_blocked"] and not rows["db2"]["limit_reason"]
+    pool._mark_daily_limit("db1", "日额度")
+    pool.reset_daily_quotas(scheduled=True)
+    assert pool._meta("db1")["rate_limited_until"] == later
+    assert pool._meta("db1")["limit_reason"] == "周额度"
+    assert pool._meta("db2")["quota_blocked_until"] == later
+    pool.reset_daily_quotas()
+    assert not pool._meta("db1")["rate_limited_until"] and not pool._meta("db2")["quota_blocked_until"]
+
+
 def test_flow_turns_off_watermark_before_submit(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "DOUBAO_AUTO_NO_WATERMARK", True)
     dp = _FakeDP([(0, CONFIRM, []), (1, FREE_ACCEPTED, [])], vid_after=1)

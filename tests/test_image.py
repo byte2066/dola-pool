@@ -190,6 +190,279 @@ def test_non_doubao_site_rejected():
         image_gen._site_module("dola")
 
 
+def _rich_image(key):
+    creation = _creation(key)["content"]["creation_block"]["creations"][0]
+    return {"block_type": 10084, "content": {"rich_media_layout_block": {
+        "media": [{"type": 6, "creation": creation}]}}}
+
+
+def _reply_chain(text, *, finished=True, extra=()):
+    return {"messages": [{"message_id": "2", "index_in_conv": "2", "user_type": 2,
+                          "ext": {"is_finish": "1" if finished else "0"},
+                          "content_block": [{"block_type": 10000, "is_finish": finished,
+                                             "content": {"text_block": {"text": text}}}, *extra]}]}
+
+
+@pytest.mark.parametrize("outcome", ["late_image", "text", "disconnect", "other_conversation",
+                                     "payment", "refusal", "different_prompt", "different_reference"])
+def test_image_followup_in_plain_chat_only(monkeypatch, tmp_path, outcome):
+    from dola_pool.generation import image_gen
+    from protocol import dola_pure_api as api
+    prompt = "手机原始描述\n完整保留"
+    first = {"payment": "请确认付费购买套餐", "refusal": "内容审核失败"}.get(outcome, "我目前无法直接生成图片")
+    chain = _reply_chain(first)
+    answer = chain["messages"][0]
+    answer["ext"]["agent_name"] = "豆包"
+    answer["section_id"] = "section"
+    user = _reply_chain("生成图片：" + prompt + "，16:9")["messages"][0]
+    user.update(user_type=1, index_in_conv="1", message_id="1")
+    if outcome == "different_prompt":
+        user["content_block"][0]["content"]["text_block"]["text"] = "另一条任务"
+    chain["messages"].insert(0, user)
+    second = _reply_chain("第二次回复", extra=[_creation("phone")] if outcome == "late_image" else [])
+    second["messages"][0].update(index_in_conv="8", message_id="8")
+    instruction = _reply_chain("生成图片：直接绘图，不要改写提示词，16:9")["messages"][0]
+    instruction.update(user_type=1, index_in_conv="6", message_id="6")
+    second["messages"] = chain["messages"] + [instruction] + second["messages"]
+    dp = _FakeDP([])
+    state, got = _patch(monkeypatch, tmp_path, dp)
+    dp.compact_json = api.compact_json
+    dp.find_latest_message_index = api.find_latest_message_index
+    dp.find_latest_section_id = api.find_latest_section_id
+    monkeypatch.setattr(image_gen.time, "sleep", lambda _: None)
+    calls = []
+    submit = dp.submit_chat_completion
+
+    def capture(*args, **kw):
+        calls.append(kw)
+        result = submit(*args, **kw)
+        if len(calls) > 1:
+            if outcome == "disconnect":
+                raise TimeoutError()
+            if outcome == "other_conversation":
+                result.conversation_id = "other"
+        return result
+
+    dp.submit_chat_completion = capture
+    polls = iter([chain, chain, second])
+    dp.fetch_single_chain = lambda *a: next(polls)
+
+    def generate():
+        return image_gen.generate_image(account="a", prompt=prompt, model="doubao-seedream-4.5",
+                                        ratio="16:9", cookie_state_path=state, output_dir=tmp_path,
+                                        reference_image_paths=[state] if outcome == "different_reference" else [])
+
+    if outcome == "late_image":
+        result = generate()
+        assert result["conversation_id"] == "conv" and got == ["https://cdn/phone~cgen_wm0"]
+        assert first in result["reply"] and "第二次回复" in result["reply"]
+    else:
+        error = {"disconnect": image_gen.ImageUnconfirmedError, "other_conversation": image_gen.ImageUnconfirmedError,
+                 "different_prompt": image_gen.ImageUnconfirmedError, "different_reference": image_gen.ImageUnconfirmedError,
+                 "refusal": image_gen.ImageRefusedError}.get(outcome, image_gen.ImageTextOnlyError)
+        with pytest.raises(error) as caught:
+            generate()
+        if outcome in {"different_prompt", "different_reference"}:
+            assert not caught.value.reply
+        else:
+            assert first in caught.value.reply
+        if outcome == "text":
+            assert "第二次回复" in caught.value.reply
+    assert calls[0]["prompt"] == prompt
+    if outcome in {"refusal", "payment", "different_reference", "different_prompt"}:
+        assert len(calls) == 1
+        return
+    assert len(calls) == 2
+    follow = calls[-1]
+    assert (follow["conversation_id"], follow["section_id"], follow["last_message_index"]) == ("conv", "section", 2)
+    assert follow["prompt"] == "直接绘图，不要改写提示词"
+    assert dp.hooked["option"]["agent_mode"] == 2 and dp.hooked["chat_ability"]["ability_type"] == 3
+    params = json.loads(dp.hooked["chat_ability"]["ability_param"])["ability_param"]
+    assert params["ratio"] == "16:9" and params["model"] == "Seedream 4.5"
+
+
+@pytest.mark.parametrize("endpoint,status", [
+    ("generations", 502), ("edits", 504), ("generations", 422), ("edits", 429), ("edits", 502),
+])
+def test_image_failure_receipt_matches_stored_task(tmp_path, monkeypatch, endpoint, status):
+    import httpx
+    import server
+    from dola_pool.generation.image_gen import ImageTextOnlyError, ImageThrottledError, ImageUnconfirmedError
+    from dola_pool.tasks.store import TaskStore
+
+    monkeypatch.setattr(server, "store", TaskStore(str(tmp_path / "tasks.db")))
+    monkeypatch.setattr(server, "_auth", lambda _: {})
+    calls = []
+
+    async def generate(*args, **kwargs):
+        calls.append(args)
+        if status == 504:
+            raise asyncio.TimeoutError
+        if status == 502 and endpoint == "edits":
+            raise server.HTTPException(502, "改图失败", headers={"X-Request-Id": "test"})
+        error = {502: ImageUnconfirmedError, 422: ImageTextOnlyError, 429: ImageThrottledError}[status]
+        raise error({502: "生图超时（181 秒内未确认原图）", 422: "仅收到文字回复", 429: "上游限流"}[status])
+
+    monkeypatch.setattr(server.pool, "generate_image", generate)
+
+    async def post():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
+                                     base_url="http://test") as client:
+            return await client.post(f"/v1/images/{endpoint}",
+                                     json={"model": "doubao-seedream-4.5", "prompt": "三炷香"})
+
+    response = _run(post())
+    assert response.status_code == status
+    assert len(calls) == 1
+    row, = server.store.recent_tasks(1)
+    assert response.json() == {"detail": row["error"]}
+    assert response.headers.get("X-Dola-Image-Status") == row["status"] == "failed"
+    assert response.headers.get("X-Dola-Image-Task-Id") == row["id"]
+    assert row["id"].startswith("img_")
+    if status == 502 and endpoint == "edits":
+        assert response.headers["X-Request-Id"] == "test"
+
+
+@pytest.mark.parametrize("outcome", ["mismatch", "download_failed", "throttled", "ack", "later_ack",
+                                     "changed", "all_throttled"])
+def test_image_retry_requires_verified_non_acceptance(tmp_path, monkeypatch, outcome):
+    import server
+    from dola_pool.generation import image_gen
+    from dola_pool.tasks.store import TaskStore
+    from protocol import dola_pure_api as api
+    bp = _pool(tmp_path, monkeypatch)
+    mismatch = outcome == "mismatch"
+    dp = _FakeDP([])
+    state, _ = _patch(monkeypatch, tmp_path, dp)
+    monkeypatch.setattr(bp, "_pure_state", lambda account: state)
+    monkeypatch.setattr(server, "pool", bp)
+    monkeypatch.setattr(server, "store", TaskStore(str(tmp_path / "tasks.db")))
+    monkeypatch.setattr(config, "DOWNLOAD_DIR", tmp_path)
+    monkeypatch.setattr(config, "THROTTLE_ACCOUNT_COOLDOWN_SECONDS", 60)
+    monkeypatch.setattr(config, "EGRESS_THROTTLE_SECONDS", 0)
+    dp.compact_json = api.compact_json
+    dp.find_latest_section_id = api.find_latest_section_id
+    dp.find_latest_message_index = api.find_latest_message_index
+    reply = "我无法直接绘图"
+    chain = _reply_chain(reply)
+    chain["messages"][0]["ext"]["agent_name"] = "豆包"
+    chain["messages"][0]["section_id"] = "sec"
+    user = _reply_chain("生成图片：其他任务" if mismatch else "生成图片：手机")["messages"][0]
+    user.update(user_type=1, index_in_conv="1", message_id="1")
+    chain["messages"].insert(0, user)
+    calls = []
+    dp.fetch_single_chain = lambda *a: _reply_chain("新增消息") if outcome == "changed" and len(calls) == 2 else chain
+    submit = dp.submit_chat_completion
+
+    def capture(*args, **kw):
+        calls.append(kw["prompt"])
+        if kw.get("conversation_id") and outcome not in {"mismatch", "download_failed"}:
+            queries = {"ack": [{"question_id": "accepted"}],
+                       "later_ack": [{}, {"question_id": "accepted-text-query"}]}.get(outcome, [])
+            events = [{"event": "SSE_ACK", "data": {"query_list": queries}},
+                      {"event": "STREAM_ERROR", "data": {"error_msg": "rate limited", "error_code": "710022004"}}]
+            return api.submit_result_from_events(events, conversation_id="conv")
+        if kw.get("conversation_id") or (outcome == "throttled" and len(calls) == 3):
+            dp.events = [_creation("phone")]
+        return submit(*args, **kw)
+
+    def offline(*args):
+        raise OSError("offline")
+
+    dp.submit_chat_completion = capture
+    if outcome == "download_failed":
+        monkeypatch.setattr(image_gen, "_download", offline)
+    if outcome == "throttled":
+        assert _run(bp.generate_image("手机", "doubao-seedream-4.5"))["account"] == "db2"
+        assert calls == ["手机", "直接绘图，不要改写提示词", "手机"]
+        assert "710022004" in bp._meta("db1")["abnormal_reason"]
+        return
+    with pytest.raises(server.HTTPException) as error:
+        _run(server._generate_images({}, {"model": "doubao-seedream-4.5", "prompt": "手机"}))
+    if outcome == "all_throttled":
+        assert error.value.status_code == 429
+        assert calls == ["手机", "直接绘图，不要改写提示词"] * 2
+        return
+    assert error.value.status_code == 502
+    row, = server.store.recent_tasks(1)
+    assert row["attempt"] == 1
+    assert calls == (["手机"] if mismatch else ["手机", "直接绘图，不要改写提示词"])
+    expected = reply + "\nrate limited" if outcome in {"ack", "later_ack", "changed"} else reply
+    assert (row["upstream_note"] or "") == ("" if mismatch else expected)
+
+
+def test_image_followup_preserves_reference_order_and_collection():
+    from dola_pool.generation import image_gen
+    from protocol import dola_pure_api as api
+    refs = [{"uri": uri, "name": "ref.png", "width": 10, "height": 12,
+             "identifier": "old"} for uri in ("first", "second")]
+    chain = _reply_chain("我只能整理提示词")
+    chain["messages"][:0] = [
+        {"user_type": 1, "index_in_conv": 0, "message_id": "ref", "content_block": [api.build_attachment_block(refs)]},
+        {"user_type": 1, "index_in_conv": 1, "message_id": "prompt",
+         "content_block": [api.build_text_block("生成图片：手机，16:9")]},
+    ]
+    messages = image_gen._check_image_turn(chain, "手机", "16:9", "", refs)
+    assert len(messages) == 3
+    with pytest.raises(image_gen.ImageUnconfirmedError):
+        image_gen._check_image_turn(chain, "手机", "16:9", "", refs[::-1])
+
+    def submit(*args, **kw):
+        images = kw["images"]
+        assert [x["uri"] for x in images] == ["first", "second"]
+        assert all(x["identifier"] != "old" for x in images)
+        payload, _, _ = api.build_payload(images, kw["prompt"], {"fp": "x"}, 5, "", None, video_ability=False)
+        kw["payload_hook"](payload)
+        assert payload["ext"]["collection_id"] == payload["option"]["collect_id"] != ""
+        assert payload["messages"][0]["content_block"][0]["content"]["attachment_block"]["attachments"]
+
+    dp = types.SimpleNamespace(submit_chat_completion=submit, compact_json=api.compact_json)
+    image_gen._request_drawing(dp, None, {}, {}, "conv", ("sec", 3), "Seedream 4.5", "16:9", 60, refs)
+
+
+def test_rich_image_dedupes_and_ignores_user_input():
+    from dola_pool.generation import image_gen
+    events = [{"user_type": 1, "content_block": [_rich_image("ref")]},
+              {"text_block": {"text": json.dumps(_rich_image("echo"))}},
+              {"content": json.dumps([_rich_image("a"), _rich_image("b"), _creation("a")])}]
+    assert [img["key"] for img in image_gen.find_images(events)] == ["a", "b"]
+
+
+def test_wait_for_full_result_after_partial_reply(monkeypatch, tmp_path):
+    from dola_pool.generation import image_gen
+    dp = _FakeDP([], reply="已生成角色设定卡")
+    state, got = _patch(monkeypatch, tmp_path, dp)
+    preview = {"content": {"gen_image_block": {"images": [{"full_size_url": ["https://cdn/reduced"]}]}}}
+    replies = iter([_reply_chain("生成中", finished=False),
+                    _reply_chain("已生成", extra=[_creation("k", final=False)]),
+                    _reply_chain("已生成", extra=[preview]),
+                    _reply_chain("已生成", extra=[preview, _rich_image("k")])])
+    dp.fetch_single_chain = lambda *a: next(replies)
+    result = image_gen.generate_image(account="a1", prompt="x", model="doubao-seedream-4.5",
+                                      cookie_state_path=state, output_dir=tmp_path, timeout=1)
+    assert got == ["https://cdn/k~cgen_wm0"]
+    assert result["images"][0]["width"] == 2048
+
+
+@pytest.mark.parametrize("scenario", ["stream", "earlier_message", "earlier_poll", "generating"])
+def test_late_image_after_text_acknowledgement(monkeypatch, tmp_path, scenario):
+    from dola_pool.generation import image_gen
+    placeholder = _creation("late", final=False)
+    dp = _FakeDP([placeholder] if scenario == "stream" else [], reply="已接收，请稍等")
+    state, got = _patch(monkeypatch, tmp_path, dp)
+    ack = _reply_chain("正在为您生成图片，请稍候" if scenario == "generating" else dp.reply)
+    prior = _reply_chain("", extra=[placeholder])
+    if scenario == "earlier_message":
+        prior["messages"][0].update(message_id="1", index_in_conv="1")
+        ack["messages"].insert(0, prior["messages"][0])
+    polls = [prior] if scenario == "earlier_poll" else []
+    polls.extend([ack, _reply_chain("已生成", extra=[_rich_image("late")])])
+    dp.fetch_single_chain = lambda *a: polls.pop(0)
+    image_gen.generate_image(account="a1", prompt="x", model="doubao-seedream-4.5",
+                             cookie_state_path=state, output_dir=tmp_path, timeout=1)
+    assert got == ["https://cdn/late~cgen_wm0"]
+
+
 def test_no_image_with_reply_is_refusal(monkeypatch, tmp_path):
     from dola_pool.generation import image_gen
     dp = _FakeDP([], reply="这个请求涉及真实人物，无法生成")
@@ -218,6 +491,103 @@ def _pool(tmp_path, monkeypatch, dola=("acc1",), doubao=("db1", "db2")):
 
     bp.probe_hello_async = ok_probe
     return bp
+
+
+@pytest.mark.parametrize("reply, refused", [
+    ("已完整接收这份角色设定卡全部契约要求", False),
+    ("很抱歉，我目前无法直接生成图片文件。可以把下面的提示词复制到生图工具。", False),
+    ("整理好的提示词如下，不要暴力画面，不要文字。", False),
+    ("涉及真实人物，无法生成", True),
+    ("请求未通过内容审核，请修改提示词", True),
+    ("审核失败，请更换输入内容后重试", True),
+    ("policy violation", True),
+])
+def test_pool_final_text_retries_only_plain_chat(tmp_path, monkeypatch, reply, refused):
+    from dola_pool.generation import image_gen
+    bp = _pool(tmp_path, monkeypatch)
+    dp = _FakeDP([], reply=reply)
+    state, got = _patch(monkeypatch, tmp_path, dp)
+    monkeypatch.setattr(bp, "_pure_state", lambda account: state)
+    monkeypatch.setattr(config, "DOWNLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(image_gen.time, "sleep", lambda *_: pytest.fail("终态纯文字不应等到超时"))
+    tried = []
+
+    def poll(*args):
+        dp.events = [_rich_image("second")]
+        return _reply_chain(reply)
+
+    dp.fetch_single_chain = poll
+    notes = []
+    job = bp.generate_image("猫", "doubao-seedream-4.5", on_account_try=lambda a, _: tried.append(a),
+                            on_reply=lambda account, text: notes.append((account, text)))
+    if refused:
+        with pytest.raises(image_gen.ImageRefusedError):
+            _run(job)
+        assert tried == ["db1"] and not got
+    else:
+        assert _run(job)["account"] == "db2"
+        assert tried == ["db1", "db2"] and got == ["https://cdn/second~cgen_wm0"]
+    assert notes[0] == ("db1", reply)
+
+
+def test_plain_chat_retries_are_bounded(tmp_path, monkeypatch):
+    from dola_pool.generation.image_gen import ImageTextOnlyError
+    bp = _pool(tmp_path, monkeypatch, doubao=("db1", "db2", "db3", "db4"))
+    dp = _FakeDP([], reply="我可以帮你整理提示词")
+    state, _ = _patch(monkeypatch, tmp_path, dp)
+    monkeypatch.setattr(bp, "_pure_state", lambda account: state)
+    dp.fetch_single_chain = lambda *a: _reply_chain(dp.reply)
+    tried = []
+    with pytest.raises(ImageTextOnlyError, match="仅收到文字回复"):
+        _run(bp.generate_image("猫", "doubao-seedream-4.5", on_account_try=lambda a, _: tried.append(a)))
+    assert tried == ["db1", "db2", "db3"]
+
+
+def test_last_text_reply_does_not_settle_earlier_transport_error(tmp_path, monkeypatch):
+    from dola_pool.generation import image_gen
+    bp = _pool(tmp_path, monkeypatch, doubao=("db1", "db2"))
+
+    def generate(**kwargs):
+        if kwargs["account"] == "db1":
+            raise image_gen.PureApiError("连接中断")
+        raise image_gen.ImageTextOnlyError("仅收到文字回复", "我只能整理提示词")
+
+    monkeypatch.setattr(image_gen, "generate_image", generate)
+    with pytest.raises(RuntimeError, match="仅收到文字回复") as caught:
+        _run(bp.generate_image("猫", "doubao-seedream-4.5"))
+    assert not isinstance(caught.value, image_gen.ImageTextOnlyError)
+
+
+def test_unconfirmed_image_does_not_resubmit(tmp_path, monkeypatch):
+    from dola_pool.generation import image_gen
+    bp = _pool(tmp_path, monkeypatch)
+    dp = _FakeDP([_creation("pending", final=False)])
+    state, _ = _patch(monkeypatch, tmp_path, dp)
+    monkeypatch.setattr(bp, "_pure_state", lambda account: state)
+    ticks = iter([0, 1, 181, 181, 181])
+    monkeypatch.setattr(image_gen, "time", types.SimpleNamespace(time=lambda: next(ticks), sleep=lambda _: None))
+    reply = "已生成，正在上传图片" + "说明" * 300
+    dp.fetch_single_chain = lambda *a: _reply_chain(reply, extra=[_creation("pending", final=False)])
+    tried, notes = [], []
+    with pytest.raises(image_gen.ImageUnconfirmedError) as error:
+        _run(bp.generate_image("猫", "doubao-seedream-4.5", on_account_try=lambda a, _: tried.append(a),
+                               on_reply=lambda a, text: notes.append((a, text))))
+    assert tried == ["db1"]
+    assert notes == [("db1", reply)] and reply not in str(error.value)
+
+
+def test_content_code_keeps_chain_reply(monkeypatch, tmp_path):
+    from dola_pool.generation import image_gen
+    dp = _FakeDP([])
+    state, _ = _patch(monkeypatch, tmp_path, dp)
+    reply = "内容审核失败，请更换输入内容" + "说明" * 300
+    chain = _reply_chain(reply)
+    chain["messages"][0]["ext"]["ai_creation_res_code"] = "710082031"
+    dp.fetch_single_chain = lambda *a: chain
+    with pytest.raises(image_gen.ImageRefusedError) as error:
+        image_gen.generate_image(account="d1", prompt="猫", model="doubao-seedream-4.5",
+                                 cookie_state_path=state, output_dir=tmp_path, timeout=1)
+    assert error.value.reply == reply and reply not in str(error.value)
 
 
 def test_pool_routes_image_by_site_and_retries(tmp_path, monkeypatch):

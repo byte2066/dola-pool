@@ -10,6 +10,8 @@ class LoginRequest(BaseModel):
     site: str | None = None
     login_method: str | None = None
     email: str = ""
+    phone: str = Field("", repr=False)
+    terms_accepted: bool = Field(False, strict=True)
     password: str = Field("", repr=False)
     totp: str = Field("", repr=False)
     cookies: str = Field("", repr=False)
@@ -29,6 +31,7 @@ class LoginActions:
     google: Callable
     apple: Callable
     qr: Callable
+    phone: Callable
     import_cookies: Callable
     bind_proxy: Callable
     get_proxy: Callable

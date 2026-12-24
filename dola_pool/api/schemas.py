@@ -59,7 +59,10 @@ class TaskResponse(BaseModel):
     error: str | None = None
     failure_code: str | None = None
     failure_stage: Literal["recovering", "rate_limited", "acceptance_unconfirmed", "generation_failed",
-                           "binding_review", "delivery_validation"] | None = None
+                           "binding_review", "delivery_validation", "pre_submission",
+                           "generation_unconfirmed", "delivery_incomplete"] | None = None
+    doubao_strategy: Literal["dialogue_specs"] | None = None
+    strategy_version: int | None = None
     upstream_error: dict | None = None
     # 实际执行方式 chat / work；还没派到号、要看账号类型才能定的豆包 auto 任务显示 auto
     execution_mode: str | None = None

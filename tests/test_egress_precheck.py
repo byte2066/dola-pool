@@ -69,9 +69,10 @@ def test_unbound_accounts_and_disabled_precheck_are_not_probed(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("work", [False, True])
-def test_disabled_proxy_is_excluded_before_any_dispatch(tmp_path, monkeypatch, work):
+@pytest.mark.parametrize("isolate", [False, True])
+def test_disabled_proxy_is_excluded_before_any_dispatch(tmp_path, monkeypatch, work, isolate):
     module, bp = _pool(tmp_path, monkeypatch, ("acc1",))
-    monkeypatch.setattr(module.config, "ISOLATE_SHARED_EGRESS", True)
+    monkeypatch.setattr(module.config, "ISOLATE_SHARED_EGRESS", isolate)
     monkeypatch.setattr(module.config, "EGRESS_PRECHECK", False)
     monkeypatch.setattr(module.proxy_store, "get_account_proxy", lambda name: None)
     monkeypatch.setattr(module.proxy_store, "binding_disabled", lambda name: True)

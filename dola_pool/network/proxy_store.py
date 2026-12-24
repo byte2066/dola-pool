@@ -16,7 +16,7 @@
   所以共用同一个旋转网关也不会被同出口隔离误伤。
 
 浏览器每次启动/验证账号前通过 browser.py 查账号对应的代理；
-未给账号指定代理时回落到 config.DOLA_PROXY（环境默认代理）。
+未绑定时豆包直连，Dola 使用 config.PROXY。
 """
 import os
 import re
@@ -170,6 +170,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
     """给已有库补上动态代理需要的列（幂等）。"""
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(proxies)")}
     wanted = {
+        "site_scope": "TEXT NOT NULL DEFAULT 'dola'",
         "mode": "TEXT NOT NULL DEFAULT 'static'",
         "session_template": "TEXT DEFAULT ''",
         "sticky_ttl": "INTEGER NOT NULL DEFAULT 0",
@@ -251,6 +252,13 @@ def get_proxy(proxy_id: str) -> dict | None:
         conn.close()
 
 
+def _check_scope(scope: str, mode: str):
+    if scope not in ("doubao", "dola"):
+        raise ValueError("请选择国内豆包或海外 Dola")
+    if scope == "doubao" and mode != "static":
+        raise ValueError("豆包仅支持国内静态代理")
+
+
 def create_proxy(name: str, protocol: str, host: str, port: int,
                  username: str = "", password: str = "",
                  remark: str = "", mode: str = "static",
@@ -259,11 +267,13 @@ def create_proxy(name: str, protocol: str, host: str, port: int,
                  rotate_min_interval: int | None = None,
                  extract_url: str = "",
                  extract_interval: int = 0,
-                 nodes_text: str = "", kdl: proxy_kdl.KdlPreset | None = None) -> dict:
+                 nodes_text: str = "", kdl: proxy_kdl.KdlPreset | None = None,
+                 site_scope: str = "dola") -> dict:
     name = (name or "").strip()
     protocol = (protocol or "http").strip().lower()
     host = (host or "").strip()
     mode = (mode or "static").strip().lower()
+    _check_scope(site_scope, mode)
     nodes_text = (nodes_text or "").strip()
     extract_auth = ""
     if kdl is not None or proxy_kdl.is_endpoint(extract_url or ""):
@@ -303,13 +313,13 @@ def create_proxy(name: str, protocol: str, host: str, port: int,
             """INSERT INTO proxies
                 (id, name, protocol, host, port, username, password, remark, enabled,
                  created_at, mode, session_template, sticky_ttl, rotate_on_risk,
-                 rotate_min_interval, extract_url, extract_interval, extract_auth)
-                VALUES (?,?,?,?,?,?,?,?,1,?,?,?,?,?,?,?,?,?)""",
+                 rotate_min_interval, extract_url, extract_interval, extract_auth, site_scope)
+                VALUES (?,?,?,?,?,?,?,?,1,?,?,?,?,?,?,?,?,?,?)""",
             (proxy_id, name, protocol, host, int(port or 0),
               username or "", password or "", remark or "", time.time(),
               mode, (session_template or "").strip(), ttl,
               1 if rotate_on_risk else 0, min_interval,
-              (extract_url or "").strip(), int(extract_interval or 0), extract_auth),
+              (extract_url or "").strip(), int(extract_interval or 0), extract_auth, site_scope),
         )
         conn.commit()
     except sqlite3.IntegrityError as exc:
@@ -332,9 +342,13 @@ def update_proxy(proxy_id: str, *, name=None, protocol=None, host=None,
                  enabled=None, mode=None, session_template=None,
                  sticky_ttl=None, rotate_on_risk=None,
                  rotate_min_interval=None, extract_url=None,
-                 extract_interval=None, kdl: proxy_kdl.KdlPreset | None = None) -> dict:
+                 extract_interval=None, kdl: proxy_kdl.KdlPreset | None = None,
+                 site_scope=None) -> dict:
     fields = []
     values = []
+    if site_scope is not None:
+        fields.append("site_scope=?")
+        values.append(site_scope)
     if name is not None:
         fields.append("name=?")
         values.append((name or "").strip())
@@ -402,6 +416,18 @@ def update_proxy(proxy_id: str, *, name=None, protocol=None, host=None,
         return _safe_dict(current) if current else {}
     conn = _connect()
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        old = conn.execute("SELECT * FROM proxies WHERE id=?", (proxy_id,)).fetchone()
+        if not old:
+            raise ValueError("代理不存在")
+        scope = old["site_scope"] if site_scope is None else site_scope
+        _check_scope(scope, mode or old["mode"])
+        if conn.execute("SELECT 1 FROM account_proxy WHERE proxy_id=?", (proxy_id,)).fetchone():
+            if scope != old["site_scope"]:
+                raise ValueError("已绑定账号的代理不能切换平台")
+            endpoint = dict(protocol=protocol, host=host, port=port, username=username)
+            if scope == "doubao" and any(v is not None and old[k] != v for k, v in endpoint.items()):
+                raise ValueError("豆包代理已绑定，不能原地更换出口，请新建后明确换绑")
         cur = conn.execute(
             f"UPDATE proxies SET {', '.join(fields)} WHERE id=?",
             (*values, proxy_id),
@@ -426,7 +452,9 @@ def update_proxy(proxy_id: str, *, name=None, protocol=None, host=None,
 def delete_proxy(proxy_id: str):
     conn = _connect()
     try:
-        conn.execute("DELETE FROM account_proxy WHERE proxy_id=?", (proxy_id,))
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM account_proxy WHERE proxy_id=?", (proxy_id,)).fetchone():
+            raise ValueError("代理已绑定账号，请先明确换绑或解除绑定")
         conn.execute("DELETE FROM proxy_sessions WHERE proxy_id=?", (proxy_id,))
         conn.execute("DELETE FROM proxies WHERE id=?", (proxy_id,))
         conn.commit()
@@ -486,15 +514,18 @@ def rename_account(old: str, new: str) -> None:
         conn.close()
 
 
-def set_account_proxy(account: str, proxy_id: str | None):
+def set_account_proxy(account: str, proxy_id: str | None, *, site: str | None = None):
     conn = _connect()
     try:
+        conn.execute("BEGIN IMMEDIATE")
         if proxy_id:
             row = conn.execute(
-                "SELECT id FROM proxies WHERE id=?", (proxy_id,)
+                "SELECT site_scope, enabled FROM proxies WHERE id=?", (proxy_id,)
             ).fetchone()
-            if not row:
-                raise ValueError("代理不存在")
+            if not row or not row["enabled"]:
+                raise ValueError("代理不存在或已停用")
+            if site and row["site_scope"] != site:
+                raise ValueError("代理与账号平台不匹配")
             conn.execute(
                 """INSERT INTO account_proxy(account, proxy_id) VALUES (?,?)
                    ON CONFLICT(account) DO UPDATE SET proxy_id=excluded.proxy_id""",
@@ -588,8 +619,9 @@ def login_environment_snapshot(accounts: list[str]) -> dict[str, dict]:
                 if item["login_proxy_source"] != "unknown" else None
             )
             if not item["has_current_binding"]:
-                item.update(current_proxy_name="默认代理", current_proxy_protocol="",
-                            current_proxy_mode="default")
+                direct = not default_proxy(item["site"])
+                item.update(current_proxy_name="直连" if direct else "默认代理", current_proxy_protocol="",
+                            current_proxy_mode="direct" if direct else "default")
             elif not item["current_proxy_name"]:
                 item.update(current_proxy_name="代理已删除或停用",
                             current_proxy_protocol="", current_proxy_mode="unavailable")
@@ -599,7 +631,7 @@ def login_environment_snapshot(accounts: list[str]) -> dict[str, dict]:
         conn.close()
 
 
-def proxy_snapshot_for(account: str, *, proxy_url: str | None = None) -> dict:
+def proxy_snapshot_for(account: str, *, proxy_url: str | None = None, site: str | None = None) -> dict:
     """Return non-secret proxy identity, without the dynamic session or credentials."""
     info = get_account_proxy(account)
     if info:
@@ -611,7 +643,7 @@ def proxy_snapshot_for(account: str, *, proxy_url: str | None = None) -> dict:
                 "proxy_mode": "unavailable", "proxy_source": "bound-unavailable"}
     raw = proxy_url
     if raw is None:
-        raw = config.PROXY or ""
+        raw = default_proxy(site or account_site(account))
     raw = str(raw or "").strip()
     if raw == "":
         return {"proxy_id": None, "proxy_name": "直连", "proxy_protocol": "",
@@ -732,19 +764,38 @@ def _egress_of_url(proxy_url: str) -> str:
     return f"{parts.scheme}://{parts.hostname}:{port}"
 
 
-def proxy_url_for(account: str, *, rotate: bool = False) -> str:
+def account_site(account: str) -> str:
+    from dola_pool.generation.sites import site_of_state_file
+    return site_of_state_file(Path("accounts") / account / "cookie_state.json")
+
+
+def default_proxy(site: str) -> str:
+    return "" if site == "doubao" else (config.PROXY or "")
+
+
+def proxy_url_for(account: str, *, rotate: bool = False, site: str | None = None) -> str:
     """账号实际使用的代理 URL（动态代理会带上该号自己的 session）。
 
     这是全项目构造代理 URL 的唯一入口 —— browser.py / browser_pool.py /
     aiohttp 下载路径都走这里，避免各处重复拼 username。
     """
+    # 扫码时还没有 cookie_state，由登录方明确指定平台。
+    site = site or account_site(account)
     info = get_account_proxy(account)
     if not info:
-        return config.PROXY or ""
+        if binding_disabled(account):
+            raise RuntimeError("账号绑定的代理已停用，禁止直连")
+        return default_proxy(site)
+    if info.get("site_scope", "dola") != site:
+        raise RuntimeError("账号与代理平台不匹配，请检查代理分组")
+    if site == "doubao" and info.get("mode") != "static":
+        raise RuntimeError("豆包仅支持国内静态代理")
     mode = info.get("mode") or "static"
     if mode == "extract":
         node = _ensure_node(account, info, rotate=rotate)
-        return _url_from_node(node) if node else (config.PROXY or "")
+        if not node:
+            raise RuntimeError("账号代理没有可用节点，禁止直连回退")
+        return _url_from_node(node)
     if mode != "dynamic":
         return _url_from_record(info)
     session = _ensure_session(account, info, rotate=rotate)
@@ -779,12 +830,14 @@ def egress_key_for(account: str) -> str:
     """账号的出口身份。动态代理按 session 区分，静态代理按 host:port。"""
     info = get_account_proxy(account)
     if not info:
-        return _egress_of_url(config.PROXY or "")
+        if binding_disabled(account):
+            return f"disabled:{account}"
+        return _egress_of_url(default_proxy(account_site(account)))
     mode = info.get("mode") or "static"
     if mode == "extract":
         node = _ensure_node(account, info)
         if not node:
-            return _egress_of_url(config.PROXY or "")
+            return f"unavailable:{info['id']}"
         # 每个节点是独立出口，按节点 id 区分
         return f"{_egress_of_url(_url_from_node(node))}#node{node['id']}"
     base = _egress_of_url(_url_from_record(info, username=""))
@@ -961,7 +1014,10 @@ def probe_proxy_record(proxy_id: str, session: str | None = None) -> dict:
 
 def probe_account_exit_ip(account: str) -> dict:
     """探测某个号当前真实出口 IP，并记录到 proxy_sessions。"""
-    url = proxy_url_for(account)
+    try:
+        url = proxy_url_for(account)
+    except RuntimeError as exc:
+        return {"ok": False, "ip": "", "error": str(exc)}
     info = get_account_proxy(account)
     if info and info.get("mode") == "extract" and not (get_session(account) or {}).get("node_id"):
         return {"ok": False, "ip": "", "error": "账号代理没有可用节点，未探测默认出口"}

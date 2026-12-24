@@ -1,4 +1,4 @@
-"""仅供管理员逐单对照的豆包 Fast 多图对话。每次只选一组，不做失败回退。"""
+"""豆包 Fast 多图普通对话及管理员逐单对照。每个任务固定一种策略。"""
 from __future__ import annotations
 
 import hashlib
@@ -14,15 +14,38 @@ Strategy = Literal["default", "baseline", "plan", "inline", "dialogue", "dialogu
 GROUPS = {"baseline": "A", "plan": "B", "inline": "C", "dialogue": "D", "dialogue_specs": "D+"}
 DIALOGUE = {"dialogue", "dialogue_specs"}
 PREFIX = "test_plan_"
+TRIAL_VERSION = 2
+DPLUS = "dialogue_specs"
+DPLUS_VERSION = 3
+PUBLIC_PLAN = f"{DPLUS}_v{DPLUS_VERSION}"
+PLAN_VERSIONS = {f"{DPLUS}_v2": 2, PUBLIC_PLAN: DPLUS_VERSION}
+RATIOS = {"16:9", "9:16", "1:1", "4:3", "3:4", "21:9"}
+CREATION_PREFLIGHT = "710082041"  # 同时见于参数提问和素材授权卡，单凭此码不能确认。
+
+
+def current_version(strategy):
+    return DPLUS_VERSION if strategy == DPLUS else TRIAL_VERSION
+
+
+def supports_plan(model, duration, ratio, count):
+    return (model == "doubao-seedance-2.0-fast" and 4 <= duration <= 15
+            and ratio in RATIOS and count >= 2)
 
 
 def validate(strategy, model, duration, ratio, count):
-    if (strategy not in GROUPS or model != "doubao-seedance-2.0-fast" or not 4 <= duration <= 15
-            or ratio not in {"16:9", "9:16", "1:1", "4:3", "3:4", "21:9"} or count < 2):
+    if strategy not in GROUPS or not supports_plan(model, duration, ratio, count):
         raise ValueError("对照测试仅支持豆包 Fast、4～15 秒、指定画幅和至少两张不同的原图")
 
 
-def prompt_for_plan(prompt, duration, ratio, count):
+def prompt_for_plan(prompt, duration, ratio, count, *, v3=False):
+    if v3:
+        # 工作台的普通对话先发原分镜，再单列本次生成参数。避免把分镜表当作确认清单。
+        return (f"帮我生成一段视频：{prompt}\n\n"
+                f"生成参数：模型 {video.FAST}，尺寸 {ratio}，时长 {duration} 秒，720p。"
+                f"按上传顺序使用全部 {count} 张原参考图，逐图对应原分镜。\n\n"
+                "先给我一个方案，只需用简短文字列出模型、时长、比例、清晰度和全部原图的用途。"
+                "每个图号按顺序只列一次，省略表格和分镜复述。最后问我是否开始生成视频，等我确认后再生成。"
+                "无法使用全部原图时，请说明缺哪张并停止。")
     return (f"请按下面的原分镜制作一条视频。\n{prompt}\n"
             f"使用 {video.FAST}，画幅 {ratio}，时长 {duration} 秒，720p。"
             f"按上传顺序使用全部 {count} 张原参考图，保持分镜中的对应关系。"
@@ -37,7 +60,7 @@ def input_group(prompt, duration, ratio, paths):
         with Path(path).open("rb") as source:
             image = hashlib.file_digest(source, "sha256").digest()
         if image in images:
-            raise ValueError("对照测试原图内容重复，未提交")
+            raise ValueError("参考图内容重复，未提交")
         images.add(image)
         digest.update(image)
     return digest.hexdigest()[:24]
@@ -56,6 +79,22 @@ def acknowledged(events, conversation_id):
         return False
     meta = acks[0].get("ack_client_meta")
     return isinstance(meta, dict) and str(meta.get("conversation_id") or "") == str(conversation_id)
+
+
+def check_receipt(attempt, receipt):
+    """正式任务只能从本次已持久化的意图推进到同一确认的成功回执。"""
+    if not attempt.get("conversation_id"):
+        raise RuntimeError("缺少原会话，停止回复")
+    trial = receipt.get("trial") or {}
+    if (trial.get("strategy") != DPLUS or trial.get("version") not in PLAN_VERSIONS.values()
+            or trial.get("version") != attempt.get("strategy_version")):
+        raise RuntimeError("回执策略与本次尝试不一致，停止回复")
+    intent = attempt["doubao_receipt"]["trial"].get("intent_at")
+    if receipt.get("confirmed"):
+        if not intent or intent != trial.get("intent_at") or not trial.get("reply_ack_at"):
+            raise RuntimeError("缺少本次确认的有效回执")
+    elif intent:
+        raise RuntimeError("已记录确认意图，未重复发送")
 
 
 def first_payload(strategy, count, keep_text):
@@ -98,6 +137,15 @@ def submitted_text(text):
                      r"排队中", re.sub(r"[\s*]+", "", text))
 
 
+def execution_notice(text):
+    """D+ 纯文字状态只用于阻止再次确认，不把它当作视频工具或付费凭证。"""
+    return re.search(
+        r"已(?:经)?(?:被|成功|正式|在后台)?(?:启动|提交|受理|安排|执行|入队|排队|开始|发起|在制作|在生成)|"
+        r"(?:已(?:经)?|正在)?(?:进入|加入|放入|添加到|转入).{0,12}(?:队列|排队|生成中|制作中)|"
+        r"开始排队|排队成功|正在(?:后台)?(?:制作|执行|处理)|(?:任务|视频)(?:已)?(?:启动|受理)成功",
+        re.sub(r"[\s*]+", "", text))
+
+
 def conflicting_text(text):
     return submitted_text(text) or re.search(
         r"拒绝|限制|未使用|不使用|不绑定|未绑定|无需确认|无需使用|取消|版权|审核|"
@@ -107,17 +155,236 @@ def conflicting_text(text):
         re.sub(r"[\s*]+", "", text))
 
 
-def matches_offer(message, strategy, duration, ratio, count):
+_SHOT_NUMBERS = re.compile(r"镜头[1-9]\d?(?:/[1-9]\d?)+(?=出镜)")
+_PRIVATE = re.compile(
+    r"cookie|token|session[_-]?id|bearer|authorization|password|secret|credential|"
+    r"access[_-]?key|api[_-]?key|private[_-]?key|(?:user|device|open)[_-]?id|signature|(?:^|[^a-z])(?:sts|otp|sig)(?:[^a-z]|$)|"
+    r"密钥|签名|口令|验证码|密码|账号|帐号|昵称|用户(?:名|id)|凭证|私钥|"
+    r"(?:https?|file|data|blob|ftp):|www\.|(?:^|[^a-z])(?:/[\w.-]+/|[a-z]:[\\/]|\\\\)", re.I)
+
+
+def review_text(text):
+    """只用于展示。先逐行去掉可能携带凭据或本地身份的内容，再处理长度。"""
+    lines = []
+    hide_next = False
+    for line in text.splitlines():
+        compact = re.sub(r"[\s*\u200b-\u200f\ufeff]+", "", line)
+        # 只在明确的“镜头1/2/3出镜”中消除路径歧义，保留字符数供后续脱敏定位。
+        private = _PRIVATE.search(_shot_numbers(compact))
+        if private or hide_next:
+            suffix = compact[private.end():].strip("：:=，,\\\"'") if private else ""
+            hide_next = (hide_next and not compact) or bool(private and suffix in ("", "为", "是", "如下", "见下方"))
+            lines.append("〔敏感行已隐藏〕")
+            continue
+        lines.append(re.sub(r"(?<![\w.+-])[\w.+-]+@[\w.-]+|(?:\d[ -]?){6,}|[A-Za-z0-9_+/=-]{24,}", "〔已隐藏〕", line))
+    value = "\n".join(lines)
+    if len(value) > 12000:
+        return value[:6000] + "\n〔超长回执中段省略〕\n" + value[-6000:]
+    return value
+
+
+_SHOT_HEADER = re.compile(
+    r"\|(?:时间|时间段|时间轴)\|(?:画面动作|画面内容|画面)\|(?:台词/声音|声音/台词|台词|声音)\|(?:重点|镜头重点|备注)\|")
+_SHOT_TIME = re.compile(r"(\d{1,2}(?:\.\d+)?)\s*[sS秒]?\s*[-–—~～至]\s*(\d{1,2}(?:\.\d+)?)\s*[sS秒]")
+_DISPLAY_ACTION = re.compile(
+    r"(?:手机(?:屏幕|界面)?|屏幕|收款界面)(?:俯拍|特写|近景)?(?:亮屏|亮起)?[，,]?(?:弹出|显示|出现|跳出)"
+    r"(?:收款|到账|转账)(?:金额|通知|提示|信息)")
+_DISPLAY_PREFIX = r'(?:定格|特写|显示|屏幕显示)\s*[“「"]\s*[¥￥$€£]\s*'
+_DISPLAY_AMOUNT = re.compile(_DISPLAY_PREFIX + r'\d+(?:\.\d{1,2})?\s*[”」"]')
+_DISPLAY_FRAGMENT = re.compile(_DISPLAY_PREFIX + r'\d*(?:\.\d{0,2})?')
+_EDIT_DIRECTION = re.compile(
+    r"([，,；;：:])\s*不使用(?=(?:转场特效|转场|背景音乐|字幕|水印)(?:[，,。；;！!]|$))", re.M)
+_PROP_LINE = re.compile(r"^\s*[-*• ]*(?:道具|手机|屏幕)(?:锁定|设定|显示|信息)?[* ]*[：:]")
+_SCREEN_CONTEXT = r"(手机(?:屏幕)?|屏幕|[；;，,](?:由|从)?)"
+_SCREEN_PAGE = re.compile(_SCREEN_CONTEXT + r"余额(?=页(?:面)?(?:显示|切换|[，,；;。]|$))")
+_SCREEN_CHANGE = re.compile(r'(画面页(?:面)?)切换(?=(?:到|为)(?:[“「"][^”」"\n]{1,8}[”」"])?来电(?:界面|页))')
+
+
+def _screen_description(value, streaming):
+    """只在手机道具/镜头的画面描述中区分余额页、来电页和平台计费、模型切换。"""
+    if ("余额" not in value or not re.search(r"手机|屏幕", value)
+            or re.search(r"本次生成|请|须|(?:使用|动用|从|扣|用)(?:你[的]?|您[的]?)?手机余额|扣减|扣除|扣费", value)):
+        return value
+    if streaming:
+        # 行尾只有“余额”时仍无法区分余额页与余额扣减，后续快照会再次检查完整描述。
+        value = re.sub(_SCREEN_CONTEXT + r"余额(?:页(?:面)?[显切]?)?\Z", r"\1画面页", value)
+    return _SCREEN_CHANGE.sub(r"\1转", _SCREEN_PAGE.sub(r"\1画面", value))
+
+
+def _pending_field(text):
+    """未写完的 Fast 或剪辑描述不能永久阻断后续完整回执。"""
+    tail = re.search(r"(?:模型[：:][* ]*|[，,；;：:] *)(Seedance[\d. a-z]*|不使用[^\n]{0,4})\Z", text, re.I)
+    if tail:
+        fragment = tail[1].replace(" ", "").lower()
+        choices = ("seedance2.0fast", "不使用转场特效", "不使用背景音乐", "不使用字幕", "不使用水印")
+        if any(choice.startswith(fragment) and choice != fragment for choice in choices):
+            return text[:tail.start(1)]
+    return text
+
+
+def _shot_numbers(text):
+    return _SHOT_NUMBERS.sub(lambda m: m[0].replace("/", "、"), text)
+
+
+def checklist_for_review(message, duration):
+    """只区分创作清单里的镜头描述与生成指令。保留原文供二读比对和诊断。"""
+    if message["agent_name"] in ("豆包", "Agent-GeneralTask"):
+        # 数字串也会被画幅解析器当作比例。只对检查用副本做等长替换。
+        text = message["text"]
+        if not (message["finished"] and message.get("confirmed_finish")):
+            # 流式文字可能恰好停在“镜头1/2/”。尾部尚未完成，完整消息仍须严格核对。
+            text = re.sub(r"镜头[1-9]\d?(?:/[1-9]\d?)+(?:/|出)?\Z", "镜头", text)
+        result = {**message, "text": _shot_numbers(text)}
+        if message.get("general_display") and message["text"]:
+            result.update(text_only=True, other_block=False)
+        return result
+    if (message["agent_name"] != "Agent-Creation" or message["resCode"] != CREATION_PREFLIGHT
+            or len(message["text"]) > 12000):
+        return message
+    streaming = not (message["finished"] and message.get("confirmed_finish"))
+    text = _pending_field(message["text"]) if streaming else message["text"]
+    text = _EDIT_DIRECTION.sub(r"\1不加", text)
+    lines = text.split("\n")
+    in_table = False
+    shot_rows = set()
+    for i, line in enumerate(lines):
+        unfinished = streaming and i == len(lines) - 1
+        if _PROP_LINE.match(line):
+            lines[i] = line = _screen_description(line, unfinished)
+        compact = re.sub(r"[\s*]+", "", line)
+        if streaming and video.conflicting_usage_row(compact):
+            # 未结束时也要保留已明确的换图、弃图信号，后续快照可能不再带有这行。
+            return {**message, "invalid_reference_use": True}
+        if _SHOT_HEADER.fullmatch(compact):
+            in_table = True
+            continue
+        if not in_table:
+            continue
+        if re.fullmatch(r"\|(?::?-{2,}:?\|){4}", compact):
+            continue
+        cells = line.strip().split("|")
+        if unfinished and len(cells) in (3, 4) and not cells[0] and _SHOT_TIME.fullmatch(cells[1].strip()):
+            cells[2] = _screen_description(cells[2], len(cells) == 3)
+            lines[i] = "|".join(cells)
+            continue
+        partial = unfinished and len(cells) == 5
+        if partial:
+            cells.append("")
+        if len(cells) != 6 or cells[0] or cells[-1]:
+            in_table = False
+            continue
+        span = _SHOT_TIME.fullmatch(cells[1].strip())
+        if not span:
+            in_table = False
+            continue
+        if not duration or not 0 <= float(span[1]) < float(span[2]) <= duration:
+            return {**message, "invalid_shot_time": True}
+        shot_rows.add(i)
+        # 只处理时间列和明确的屏幕画面。各列仍检查计费、授权、改参及执行信号。
+        cells[1] = "镜头时段"
+        cells[2] = _screen_description(cells[2], False)
+        focus = cells[4].strip()
+        if _DISPLAY_ACTION.fullmatch(re.sub(r"\s+", "", cells[2])) and (
+                _DISPLAY_AMOUNT.fullmatch(focus) or (partial and _DISPLAY_FRAGMENT.fullmatch(focus))):
+            cells[4] = "画面金额"
+        # 保留行末边界，不能把末格的「不再加词」和表外的「确认后…」拼成否定。
+        lines[i] = "|".join(cells) + "。"
+    result = {**message, "text": "\n".join(lines)}
+    if shot_rows:
+        # 分镜里的台词可以阻止确认，但不能代替缺少的模型、时长、画幅、画质或原图声明。
+        result["parameters_text"] = "\n".join(line for i, line in enumerate(lines) if i not in shot_rows)
+    return result
+
+
+def direct_start(text):
+    """工作台对话首轮可能直接开跑。只读等待，不把预计等待时间本身视作提交。"""
+    # “正在”可独立成句。“开始”也常跟在“确认后”后面，限于直接宣告开工的场景。
+    return re.search(
+        r"(?:(?:^|[，,。；;！!：:\n])(?:我)?(?:现在|目前)?正在|"
+        r"^(?:(?:好的|收到)[，,。])?(?:我)?(?:现在)?开始)为[你您]生成视频(?:[，,。；;！!\n]|$)",
+        re.sub(r"[^\S\n]+|\*", "", text))
+
+
+def safety_kind(message):
+    """仅用于 D+ v3。分型以明确证据为准，未知交互一律停下。"""
     text = re.sub(r"[\s*]+", "", message["text"])
-    # 普通回复、创作助手和通用助手共用同一套规格检查，另要求肯定使用原图。
-    if (message["agent_name"] not in ("Agent-GeneralTask", "Agent-Creation", "豆包")
-            or message["index"] <= 0 or message["usage_model"]
-            or message["upstream_error"].keys() - {"ai_creation_res_code"}
-            or not ability_matches(message["chat_ability"], strategy, duration, ratio)
-            or conflicting_text(text)
-            or not re.search(r"(?:使用|采用|绑定|依据|按)[^。！？；]{0,18}(?:参考图|图片|原图|图1)", text)):
-        return False
-    return video.matches_video_offer(message, duration=duration, ratio=ratio, attachments=count)
+    scenes = [b.get("scene") for b in message["buttons"]]
+    if video.AUTH_SCENE in scenes or message.get("consent_block") or re.search(
+            r"同意|承诺|许可|权益|条款|协议|声明|肖像|权利|有权|使用权|素材来源|授权|接受|"
+            r"使用资格|使用权限|已取得|已获|是否允许|允许使用|本人知情|是否知情|商用权|取得.{0,8}同意", text):
+        return "authorization"
+    if video.DOWNGRADE_SCENE in scenes or re.search(r"降档|降级", text):
+        return "downgrade"
+    # 普通消耗提示可能拆成多帧，不把未写完的“视频生成消耗较…”当作扣费请求。
+    cost = text if message["finished"] and message.get("confirmed_finish") else re.sub(
+        r"(?:视频生成|生成视频)消耗较?$", "", text)
+    if (message.get("payment_block") or any(s in ("pay", "payment", "purchase") for s in scenes)
+            or video.offer_requires_payment(text)
+            or re.search(r"消耗(?!较高[，,。；;！？!?]|较高$)|耗费|耗用|续费|续订|缴费|计价|额外消耗|"
+                         r"(?:请|需|须|先|本次生成)[^，,。；;！？!?|]{0,16}(?:转账|转款|汇款|打款)|"
+                         r"(?:转账|转款|汇款|打款)(?:后|才|即可|方可)|"
+                         r"扣(?:减|除|款|取|费|点|去|[零〇一二两三四五六七八九十百千万半\d])|"
+                         r"创作机会|生成次数|体验券|代币|点数|算力值|自动扣|消减", cost)):
+        return "payment"
+    if _PRIVATE.search(_shot_numbers(text)) or re.search(r"验证身份|人机验证|安全验证|扫码|短信验证|身份验证", text):
+        return "sensitive"
+    if direct_start(message["text"]) or re.search(
+            r"队列中|正在排队|已在.{0,8}队列|(?:生成|制作|渲染|执行|处理)中(?:[，,。；;！？!?]|$)", text):
+        return "execution_signal"
+    if scenes or message.get("other_block") or not message.get("text_only"):
+        return "unknown_card"
+    if message.get("invalid_reference_use"):
+        return "conflict"
+    if message.get("invalid_shot_time") or video.sensitive_preflight(text) or re.search(
+            r"(?:不|勿|别|未|无须|无需|没有|禁止)[^，。！？；]{0,8}(?:生成|执行|提交|启动|制作|确认)|"
+            r"(?:只|仅)(?:是|需|供|为|用于|限于)?(?:做|进行|制作|生成)?(?:核对|确认|检查|预览|校对|示例|范例|草稿)|"
+            r"再决定|另行决定|仅作|无需生成|尚未|请勿|别生成|"
+            r"稍后|另行|改为|需要再|还需|还要|先别|未完成|待定|仅供|暂时|二次确认|再次确认|[\u200b-\u200f\u202a-\u202e\ufeff]", text):
+        return "conflict"
+    return ""
+
+
+def offer_issue(message, strategy, duration, ratio, count, version=None):
+    dplus = strategy == DPLUS
+    v3 = dplus and version == 3
+    if v3:
+        message = checklist_for_review(message, duration)
+    text = re.sub(r"[\s*]+", "", message["text"])
+    if message["agent_name"] not in ("Agent-GeneralTask", "Agent-Creation", "豆包") or message["index"] <= 0:
+        return "无法核实回复来源或序号"
+    if message["usage_model"] or message["upstream_error"].keys() - {"ai_creation_res_code"}:
+        return "存在执行记录或上游错误"
+    if not ability_matches(message["chat_ability"], strategy, duration, ratio):
+        return "会话能力与请求不符"
+    if v3 and not (message["finished"] and message.get("confirmed_finish")):
+        return "消息缺少完整结束标记"
+    if v3 and video.conflicting_specs(text):
+        return "模型或分辨率与请求不符"
+    if v3 and safety_kind(message):
+        return "包含需人工处理的内容或冲突条件"
+    if conflicting_text(text) or (dplus and (execution_notice(text) or video.sensitive_preflight(text))):
+        return "存在冲突、执行或敏感声明"
+    if "parameters_text" in message:
+        text = re.sub(r"[\s*]+", "", message["parameters_text"])
+    uses_refs = re.search(r"(?:使用|采用|绑定|依据|按)[^。！？；]{0,18}(?:参考图|图片|原图|图1)", text)
+    if (v3 and message["agent_name"] in ("Agent-GeneralTask", "豆包")
+            and message["resCode"] in ("", "0")
+            and (message.get("general_display") or re.search(r"图\d+[（(]", text))):
+        return video.named_checklist_issue(message, duration=duration, ratio=ratio, attachments=count)
+    if dplus and message["resCode"] == CREATION_PREFLIGHT:
+        locked = re.findall(r"图(\d+)[：:]?(?:用于|用作|作为|锁定|提供|确定)", text)
+        if not uses_refs and locked != [str(i) for i in range(1, count + 1)]:
+            return "缺少全部原图的使用声明或逐图用途"
+        if v3:
+            return video.creation_checklist_issue(message, duration=duration, ratio=ratio, attachments=count)
+        ok = video.matches_creation_checklist(message, duration=duration, ratio=ratio, attachments=count)
+    else:
+        ok = uses_refs and video.matches_video_offer(message, duration=duration, ratio=ratio, attachments=count)
+    return "" if ok else "缺少可核验的完整 Fast 视频方案"
+
+
+def matches_offer(message, strategy, duration, ratio, count, version=None):
+    return not offer_issue(message, strategy, duration, ratio, count, version)
 
 
 def reference_sequence(values, originals):

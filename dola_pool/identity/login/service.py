@@ -8,6 +8,7 @@ from dola_pool.network.account_transport import redact_error
 
 from .interaction import LoginCancelled, LoginControl, LoginTimeout
 from .models import LoginActions, LoginRequest
+from .qr_diagnostics import QrDiagnostics
 from .registry import LoginRegistry, Provider
 
 
@@ -54,19 +55,21 @@ class LoginService:
         previous = self.actions.get_proxy(name) if bind else None
         try:
             if bind:
-                await asyncio.to_thread(self.actions.bind_proxy, name, req.proxy_id)
+                await asyncio.to_thread(self.actions.bind_proxy, name, req.proxy_id, site=req.site)
             proxy_snapshot = None
             if self.actions.record_login_environment:
                 from dola_pool.network import proxy_store
                 # This is a short local SQLite read. Keeping it synchronous avoids inserting
                 # an extra event-loop yield before an interactive login challenge is published.
                 if provider.bind_before_login:
-                    proxy_snapshot = proxy_store.proxy_snapshot_for(name)
+                    proxy_snapshot = proxy_store.proxy_snapshot_for(name, site=req.site)
                     control.update(login_proxy_name=proxy_snapshot["proxy_name"])
+                    if provider.key == "qr" and req.site == "doubao":
+                        control.update(login_proxy_source=proxy_snapshot.get("proxy_source"))
             result = await provider.run(req, control, self.actions)
             # Cookie 导入由 provider 在验证前自行绑定，不能使用导入前的默认网络快照。
             if result.verified and self.actions.record_login_environment and not provider.bind_before_login:
-                proxy_snapshot = proxy_store.proxy_snapshot_for(name)
+                proxy_snapshot = proxy_store.proxy_snapshot_for(name, site=req.site)
                 control.update(login_proxy_name=proxy_snapshot["proxy_name"])
             if result.verified and self.actions.record_login_environment and proxy_snapshot is not None:
                 proxy_snapshot.pop("proxy_endpoint", None)
@@ -95,7 +98,19 @@ class LoginService:
     async def run(self, req: LoginRequest, provider: Provider):
         name = req.name
         job = self.jobs[name]
-        control = LoginControl(job.update)
+        trace = QrDiagnostics() if req.site == "doubao" and provider.key == "qr" else None
+
+        def update(**fields):
+            # Do not accept late browser callbacks after the terminal record.
+            if "finished_at" in job:
+                return
+            job.update({k: v for k, v in fields.items() if k != "qr_request_failed"})
+            if job["status"] == "running":
+                return trace.observe(job, fields)
+
+        if trace:
+            trace.observe(job, {})
+        control = LoginControl(update if trace else job.update)
         self.controls[name] = control
         try:
             if self.semaphore.locked():
@@ -117,13 +132,15 @@ class LoginService:
             job.update(status="failed", phase="timeout", error=str(exc))
         except Exception as exc:
             message = redact_error(exc)
-            for secret in (req.password, req.totp, req.cookies):
+            for secret in (req.password, req.totp, req.cookies, req.phone):
                 if secret:
                     message = message.replace(secret, "[REDACTED]")
             job.update(status="failed", phase="failed", error=message[:300])
         finally:
             control.clear()
             job.update(cancellable=False, stage="", finished_at=time.time())
+            if trace:
+                trace.observe(job, {})
             if self.controls.get(name) is control:
                 self.controls.pop(name)
             self._finish(name, job, asyncio.current_task())
@@ -161,4 +178,6 @@ class LoginService:
             if self.tasks.get(name) is task:
                 job.update(status="cancelled", phase="cancelled", stage="", challenge=None,
                            cancellable=False, finished_at=time.time())
+                if job.get("site") == "doubao" and job.get("method") == "qr":
+                    QrDiagnostics().observe(job, {})
                 self._finish(name, job, task)

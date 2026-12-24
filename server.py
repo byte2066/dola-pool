@@ -20,6 +20,7 @@ import shutil
 import threading
 import time
 import uuid
+from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -42,6 +43,7 @@ from dola_pool.identity.login.service import LoginService
 from dola_pool.identity.cookie_export import CookieExportError, build_export
 from dola_pool.identity.cookie_login import import_cookie_account, import_cookie_accounts_from_text
 from dola_pool.identity.doubao_login import doubao_login_flow, use_headless as doubao_qr_use_headless
+from dola_pool.identity.doubao_phone import doubao_phone_flow
 from dola_pool.identity.credential_import import allocate_credentials, parse_account_text
 from dola_pool.identity.user_store import create_user as user_create
 from dola_pool.identity.user_store import delete_user as user_delete
@@ -166,7 +168,7 @@ from dola_pool.tasks.store import PendingTaskLimitExceeded, TaskQuotaExceeded, T
 Path(config.DOWNLOAD_DIR).mkdir(parents=True, exist_ok=True)
 Path("web").mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "2.12.1"
+APP_VERSION = "2.12.2"
 
 # 自带的 Swagger / ReDoc 关掉：/docs 用与管理面板同风格的 web/docs.html
 app = FastAPI(title="dola-pool", version=APP_VERSION, docs_url=None, redoc_url=None)
@@ -404,17 +406,40 @@ async def _wait_update_drain(task_id: str) -> None:
         store.update(task_id, queue_note="")
 
 
+_ACTIVE_CHAT_PLANS: set[str] = set()
+
+
 async def _run_task(task_id, model, prompt, ratio, duration, reference_images, client):
+    row = store.get(task_id) or {}
     if task_id.startswith(doubao_plan.PREFIX):
-        row = store.get(task_id)
         if row and row.get("status") in ("queued", "processing"):
             await _resume_task(row)
         return
+    planned = row.get("doubao_chat_plan")
+    if planned:
+        if task_id in _ACTIVE_CHAT_PLANS or row.get("status") not in ("queued", "processing"):
+            return
+        _ACTIVE_CHAT_PLANS.add(task_id)
+    try:
+        if doubao_receipts.may_have_submitted(row):
+            if row.get("account") and row.get("conversation_id") and doubao_receipts.public_dplus(row):
+                await _resume_pure_conversation(row)
+            else:
+                store.update(task_id, status="failed", finished_at=time.time(), queue_note="",
+                             error="D+ 受理结果未知，缺少可核对的原账号或会话，未重复提交")
+            return
+        await _run_task_once(task_id, model, prompt, ratio, duration, reference_images, client, row)
+    finally:
+        if planned:
+            _ACTIVE_CHAT_PLANS.discard(task_id)
+
+
+async def _run_task_once(task_id, model, prompt, ratio, duration, reference_images, client, task_row):
     api_key_hash = client.get("api_key_hash")
     acquired = False
     reference_root = None
     try:
-        task_row = store.get(task_id) or {}
+        chat_plan = task_row.get("doubao_chat_plan")
         # 派号用客户请求的方式：execution_mode 会被改成上一个号的实际方式，重启后重新受理不能拿它派号
         execution_mode = task_row.get("requested_mode") or task_row.get("execution_mode") or "auto"
         video_count = int(task_row.get("video_count") or 1)
@@ -449,6 +474,16 @@ async def _run_task(task_id, model, prompt, ratio, duration, reference_images, c
         # （= 拿到并发槽）的那一刻由下面的 on_account_try 置为 processing。
 
         def on_conversation_id(account, conversation_id, deadline_at):
+            if is_dplus():
+                now = time.time()
+                if (account != current_attempt["account"] or not current_attempt.get("submit_intent_at")
+                        or current_attempt.get("conversation_id") or not conversation_id):
+                    raise RuntimeError("首次回执与当前提交不一致，停止回复")
+                trial = dict(strategy=doubao_plan.DPLUS, version=current_attempt["strategy_version"], conversation_at=now)
+                save_dplus(dict(conversation_id=conversation_id, conversation_at=now, doubao_receipt={"trial": trial}),
+                           conversation_id=conversation_id, deadline_at=deadline_at, last_poll_at=now,
+                           queue_note="已取得上游会话，正在查询视频结果")
+                return
             store.update(task_id, status="processing", account=account,
                          conversation_id=conversation_id, deadline_at=deadline_at,
                          queue_note="已取得上游会话，正在查询视频结果",
@@ -462,39 +497,70 @@ async def _run_task(task_id, model, prompt, ratio, duration, reference_images, c
 
         # 每个号的 dola 回执原话（按尝试顺序），面板把当前号显示在前、其它号折叠
         note_state: dict = {"account": None, "notes": []}
-        try:
-            history = json.loads((store.get(task_id) or {}).get("attempt_history") or "[]")
-        except (ValueError, TypeError):
-            history = []
+        saved_history = task_row.get("attempt_history")
+        history = doubao_receipts.history(saved_history)
         current_attempt = None
 
-        def save_history():
-            del history[:-100]
-            payload = json.dumps(history, ensure_ascii=False)
-            while len(payload.encode('utf-8')) > 65536 and len(history) > 1:
-                history.pop(0)
-                payload = json.dumps(history, ensure_ascii=False)
-            store.update(task_id, attempt_history=payload)
+        def history_json(attempt):
+            entries = [*history[:-1], attempt]
+            payload = json.dumps(entries, ensure_ascii=False)
+            while len(payload.encode('utf-8')) > 65536 and len(entries) > 1:
+                entries.pop(0)
+                payload = json.dumps(entries, ensure_ascii=False)
+            return payload
+
+        def save_history(**fields):
+            nonlocal saved_history
+            saved_history = history_json(current_attempt)
+            store.update(task_id, attempt_history=saved_history, **fields)
+
+        def is_dplus():
+            return current_attempt is not None and current_attempt.get("doubao_strategy") == doubao_plan.DPLUS
+
+        attempt_lock = threading.Lock()
+
+        def save_dplus(changes, **fields):
+            # 先持久化再变更本地快照。超时后仍在运行的同步线程不能覆盖取回记录或终态。
+            nonlocal saved_history
+            with attempt_lock:
+                if current_attempt["outcome"] != "running":
+                    raise RuntimeError("本次尝试已结束，已停止发送")
+                if "submit_intent_at" in changes and current_attempt.get("submit_intent_at"):
+                    raise RuntimeError("已记录首次提交，未重复发送")
+                if "doubao_receipt" in changes and "conversation_id" not in changes:
+                    doubao_plan.check_receipt(current_attempt, changes["doubao_receipt"])
+                payload = history_json({**current_attempt, **changes})
+                store.update_chat_attempt(task_id, current_attempt["account"], current_attempt.get("conversation_id"),
+                                          saved_history, attempt_history=payload, **fields)
+                saved_history = payload
+                current_attempt.update(changes)
 
         def on_attempt_end(account, attempt, started, error):
             if current_attempt is not None:
+                if is_dplus():
+                    save_dplus(dict(finished_at=time.time(), error=redact_error(error),
+                                    outcome="failed" if error else "completed"))
+                    return
                 current_attempt.update(finished_at=time.time(), error=redact_error(error),
                                        outcome="failed" if error else "completed")
                 save_history()
 
-        def on_poll(now, note=None, wait_seconds=None, progress=None, doubao_receipt=None):
-            if doubao_receipt and current_attempt is not None:
-                current_attempt["doubao_receipt"] = doubao_receipt
-                save_history()
+        def on_poll(now, note=None, wait_seconds=None, progress=None, doubao_receipt=None, doubao_submitting=False):
             fields = {"last_poll_at": now}
+            changes = {}
+            if doubao_submitting:
+                if not is_dplus():
+                    raise RuntimeError("未绑定 D+ 尝试，停止发送")
+                changes["submit_intent_at"] = now
+            if doubao_receipt and current_attempt is not None:
+                # 轮询器复用 trial.turns，后续消息不能改写已保存的快照。
+                changes["doubao_receipt"] = deepcopy(doubao_receipt)
             if progress:
                 # 号池自己的进度说明（如「30 秒：等第 1 段出片」）：进「⏳」行，不当成 dola 原话
-                store.set_queue_note(task_id, progress)
+                fields["queue_note"] = str(progress)[:500]
                 if current_attempt is not None and current_attempt.get("stage") != progress:
-                    current_attempt["stage"] = redact_error(progress)[:240]
-                    current_attempt.setdefault("stages", []).append({"at": now, "stage": redact_error(progress)[:240]})
-                    current_attempt["stages"] = current_attempt["stages"][-40:]
-                    save_history()
+                    stage = redact_error(progress)[:240]
+                    changes.update(stage=stage, stages=[*current_attempt["stages"][-39:], {"at": now, "stage": stage}])
             if note:
                 fields["upstream_note"] = note        # dola 回执原话（含「预计等待 N 分钟」）
                 acc = note_state["account"] or ""
@@ -506,19 +572,34 @@ async def _run_task(task_id, model, prompt, ratio, duration, reference_images, c
                 fields["upstream_notes"] = json.dumps(notes, ensure_ascii=False)
             if wait_seconds:
                 fields["upstream_wait"] = int(wait_seconds)
-            store.update(task_id, **fields)
+            if is_dplus():
+                save_dplus(changes, **fields)
+            elif changes:
+                current_attempt.update(changes)
+                save_history(**fields)
+            else:
+                store.update(task_id, **fields)
 
         tried_accs: list[str] = []
 
-        def on_account_try(account, attempt):
+        def on_account_try(account, attempt, *, input_group=None):
             nonlocal current_attempt
+            if chat_plan:
+                active = store.get(task_id) or {}
+                if (active.get("status") not in ("queued", "processing")
+                        or active.get("attempt_history") != saved_history
+                        or doubao_receipts.may_have_submitted(active)):
+                    raise RuntimeError("任务状态或派号记录已变化，未重复提交")
             # 拿到账号即拿到并发槽 —— 此刻才算真正开始生成（等待期间保持 queued）。
             tried_accs.append(account)
             note_state["account"] = account
             current_attempt = {"account": account, "attempt": attempt, "started_at": time.time(),
                                "stage": "准备生成", "outcome": "running", "stages": []}
+            if input_group:
+                current_attempt.update(doubao_strategy=doubao_plan.DPLUS, strategy_version=doubao_plan.PLAN_VERSIONS[chat_plan],
+                                       input_group=input_group)
             history.append(current_attempt)
-            save_history()
+            del history[:-100]
             fields = dict(status="processing", account=account, attempt=attempt, queue_note="",
                           conversation_id=None,
                           attempted_accounts=json.dumps(tried_accs, ensure_ascii=False),
@@ -526,14 +607,16 @@ async def _run_task(task_id, model, prompt, ratio, duration, reference_images, c
                           # 换号：预计等待清空、本号计时从现在起（倒计时不沿用上一个号的）
                           attempt_started_at=time.time(), upstream_wait=None)
             if sites.is_doubao_model(model):
-                fields["execution_mode"] = pool.execution_mode_for(account, execution_mode)
+                fields["execution_mode"] = "chat" if input_group else pool.execution_mode_for(account, execution_mode)
             if len(tried_accs) == 1:
                 # started_at 只记首次尝试，否则换号会把出片耗时均值（ETA）拉长
                 fields["started_at"] = time.time()
-            store.update(task_id, **fields)
+            save_history(**fields)
 
         reference_root, reference_paths = await download_reference_images(
             [] if pair_context.get("first") else reference_images or [], task_id)
+        if chat_plan and len(reference_paths) != task_row.get("reference_count"):
+            raise ValueError("参考图下载数量不符，未提交")
         if reference_paths:
             # 趁原图还在（终态会被清理）先存一份缩略图，供面板回看
             thumbs = await asyncio.to_thread(
@@ -564,6 +647,8 @@ async def _run_task(task_id, model, prompt, ratio, duration, reference_images, c
         try:
             async with timeout_scope:
                 extra_delivery = {}
+                if chat_plan:
+                    extra_delivery["doubao_chat_plan"] = chat_plan
                 if sites.is_doubao_model(model) and _accepts_kwarg(pool.generate_video, "task_id"):
                     extra_delivery["task_id"] = task_id
                 if (model == doubao_receipts.FAST_ID and reference_paths and execution_mode != "work"
@@ -629,6 +714,8 @@ async def _run_task(task_id, model, prompt, ratio, duration, reference_images, c
         raise
     except Exception as e:
         from dola_pool.dialogue.generation_errors import OfficialDeliveryError
+        if chat_plan and (store.get(task_id) or {}).get("status") not in ("queued", "processing"):
+            return
         stop = service_state.interruption(e)
         if stop is not None:
             # 服务正在停止：浏览器先被关掉报的错，按中断处理，不记失败
@@ -655,7 +742,8 @@ async def _run_task(task_id, model, prompt, ratio, duration, reference_images, c
         except Exception as exc:  # noqa: BLE001 - 取回只是补救，不能影响失败落库
             print(f"[recover] {task_id} 启动自动取回失败: {exc}", flush=True)
     finally:
-        if 'current_attempt' in locals() and current_attempt is not None and current_attempt.get("outcome") == "running":
+        if ('current_attempt' in locals() and current_attempt is not None and not is_dplus()
+                and current_attempt.get("outcome") == "running"):
             final_row = store.get(task_id) or {}
             current_attempt.update(finished_at=time.time(), outcome=final_row.get("status", "interrupted"),
                                    error=redact_error(final_row.get("error") or ""))
@@ -707,6 +795,13 @@ def _is_work_pair_task(row: dict) -> bool:
     return _is_work_task(row) and row.get("execution_mode") != "work" and int(row.get("duration") or 0) == 30
 
 
+def _can_read_chat(row: dict) -> bool:
+    """正式 D+ 按原尝试匹配账号及会话，兼容手机号等登录来源。"""
+    if row.get("doubao_chat_plan"):
+        return bool(doubao_receipts.public_dplus(row))
+    return bool(pool.is_pure_account(row["account"]))
+
+
 def _maybe_start_recovery(task_id: str, exc: BaseException) -> bool:
     """超时原会话继续取回；工作模式分段重试留下的会话也继续核对额度。"""
     row = store.get(task_id) or {}
@@ -720,7 +815,7 @@ def _maybe_start_recovery(task_id: str, exc: BaseException) -> bool:
         account, conv = target["account"], target["conversation_id"]
         if row.get("status") != "completed":
             store.update(task_id, account=account, conversation_id=conv)
-    if not account or not conv or not (work or pool.is_pure_account(account)):
+    if not account or not conv or not (work or _can_read_chat(row)):
         return False
     if _is_work_pair_task(row):
         pending = pair.setdefault("pending", [])
@@ -749,7 +844,7 @@ def _note_recovered_quota(row: dict, result: dict | None):
 
 
 async def _read_chat_video(row: dict, delegation: doubao_threads.Delegation):
-    """后台取回与重启续查走同一只读路径。线程状态仅在该任务的轮询期间复用。"""
+    """后台取回、手动取回与重启续查走同一只读路径。线程状态仅在该任务的轮询期间复用。"""
     account, conv = row["account"], row["conversation_id"]
     kwargs = ({"reference_count": _reference_count(row),
                "duration": row.get("duration"), "ratio": row.get("ratio")}
@@ -1141,9 +1236,14 @@ def _requeue_interrupted(task_id: str) -> None:
     还没提交的才清空账号重新派号。
     """
     cur = store.get(task_id) or {}
+    if cur.get("doubao_chat_plan") and cur.get("status") not in ("queued", "processing"):
+        return
     if cur.get("conversation_id") and cur.get("account"):
         store.update(task_id, status="queued", last_poll_at=0,
                      error="任务被中断（服务重启），重启后接着等 dola 原会话")
+    elif doubao_receipts.may_have_submitted(cur):
+        store.update(task_id, status="failed", finished_at=time.time(), queue_note="",
+                     error="D+ 受理结果未知，缺少可核对的原账号或会话，未重复提交")
     else:
         store.update(task_id, status="queued", account=None, last_poll_at=0,
                      error="任务被中断（服务重启），已重新排队")
@@ -1151,6 +1251,14 @@ def _requeue_interrupted(task_id: str) -> None:
 
 async def _resume_task(row: dict):
     task_id = row["id"]
+    if row.get("doubao_chat_plan"):
+        row = store.get(task_id) or {}
+        if task_id in _ACTIVE_CHAT_PLANS or row.get("status") not in ("queued", "processing"):
+            return
+        if doubao_receipts.may_have_submitted(row):
+            await _run_task(task_id, row["model"], row["prompt"], row.get("ratio"), row.get("duration"),
+                            _task_reference_images(row.get("reference_images")), _task_client(row))
+            return
     account = row.get("account")
     if task_id.startswith(doubao_plan.PREFIX):
         if TEST_JOBS.get(task_id, {}).get("status") == "running":
@@ -1402,6 +1510,8 @@ def _watchdog_plan() -> list[dict]:
     failed_ids: set[str] = set()
     for row in info["waiting"]:
         task_id = row["id"]
+        if task_id in _ACTIVE_CHAT_PLANS:
+            continue
         since = row.get("queued_since") or row["created_at"] or time.time()
         minutes = (time.time() - float(since)) / 60
         print(f"[watchdog] {task_id} 排队 {minutes:.0f} 分钟仍没轮到（上游持续限流），判失败",
@@ -1416,6 +1526,8 @@ def _watchdog_plan() -> list[dict]:
     actions: list[dict] = []
     for row in info["stuck"] + info["orphans"]:
         task_id = row["id"]
+        if task_id in _ACTIVE_CHAT_PLANS:
+            continue
         if task_id.startswith(doubao_plan.PREFIX) and TEST_JOBS.get(task_id, {}).get("status") == "running":
             continue
         if task_id in failed_ids:
@@ -1457,10 +1569,10 @@ async def _daily_quota_reset_loop() -> None:
             )
         await asyncio.sleep(delay)
         try:
-            count = pool.reset_daily_quotas()
+            count = pool.reset_daily_quotas(scheduled=True)
             print(
                 f"[reset] 每日额度重置完成（{config.LIMIT_RESET_TZ} "
-                f"{config.LIMIT_RESET_HOUR}:00），恢复 {count} 个账号",
+                f"{config.LIMIT_RESET_HOUR}:00），刷新 {count} 个账号的余额缓存，保留未到期限制",
                 flush=True,
             )
         except Exception as exc:
@@ -1548,7 +1660,6 @@ async def create_video(request: Request, authorization: str | None = Header(defa
             raw = await request.json()
         except Exception:
             raise HTTPException(400, "invalid json body")
-    _log_image_fields(raw, "openai")
     try:
         req = VideoGenRequest.model_validate(raw)
     except Exception as exc:
@@ -1564,10 +1675,11 @@ async def create_video(request: Request, authorization: str | None = Header(defa
     )
     refs = list(dict.fromkeys(refs + _deep_image_urls(raw)))
     if refs:
-        print(f"[api] 收到参考图 {len(refs)} 张: {refs[0][:80]}", flush=True)
+        print(f"[api] 收到参考图 {len(refs)} 张", flush=True)
     resolution, prompt, source = _request_resolution(raw, req.prompt)
     _log_request_fields(raw, "openai", resolution, source)
     return await _submit_task(client, req.model, prompt, ratio, duration, refs,
+                              original_refs=req.reference_images,
                               reference_source=req.reference_source,
                               resolution=resolution, size=size, execution_mode=req.execution_mode,
                               video_count=req.video_count, delivery_policy=req.delivery_policy,
@@ -1586,7 +1698,7 @@ async def create_video_vinted_alias(request: Request,
 async def _submit_task(client, model, prompt, ratio, duration, reference_images,
                        reference_source=None, resolution=None, size=None, execution_mode="auto", video_count=1,
                        delivery_policy=None, require_unwatermarked=None,
-                       source_strategy=None, allow_source_fallback=None):
+                       source_strategy=None, allow_source_fallback=None, original_refs=None):
     """公共受理逻辑：校验模型/时长/账号池 -> 入队 -> 后台跑，返回 TaskResponse。"""
     _check_prompt_encoding(prompt)
     count_error = work_reply.work_count_error(model, duration, execution_mode, video_count)
@@ -1636,8 +1748,16 @@ async def _submit_task(client, model, prompt, ratio, duration, reference_images,
     if duration not in client["allowed_durations"] and not (
             sites.is_doubao_model(model) and duration not in SUPPORTED_DURATIONS):
         raise HTTPException(422, f"当前 API Key 不允许生成 {duration} 秒视频")
+    expected_count = len(reference_images or [])
+    use_dplus = (config.DOUBAO_FAST_DPLUS and execution_mode in ("auto", "chat") and video_count == 1
+                 and doubao_plan.supports_plan(model, duration, ratio, max(expected_count, len(original_refs or [])))
+                 and (upscale.normalize_resolution(resolution) or upscale.resolution_from_size(size)) in (None, "720p"))
+    if use_dplus and original_refs and len(_normalize_image_refs(original_refs)) != len(original_refs):
+        raise HTTPException(422, "多图对话的参考图不能为空或重复")
     try:
         reference_images = await validate_reference_urls(reference_images)
+        if use_dplus and len(reference_images) != expected_count:
+            raise ValueError("多图对话的参考图数量不符，未提交")
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     # data: URL（客户端内联的参考图）先落盘：几 MB 的 base64 绝不能进 tasks.db，
@@ -1695,6 +1815,7 @@ async def _submit_task(client, model, prompt, ratio, duration, reference_images,
             require_unwatermarked=int(resolved_req_unwm),
             source_strategy=resolved_src_strategy,
             allow_source_fallback=int(resolved_allow_fb),
+            doubao_chat_plan=doubao_plan.PUBLIC_PLAN if use_dplus else "",
         )
     except TaskQuotaExceeded as exc:
         raise HTTPException(429, str(exc)) from exc
@@ -2000,7 +2121,7 @@ def _can_recover_delivery(row: dict) -> bool:
     if has_vid:
         return True
     try:
-        return bool(pool.is_pure_account(account))
+        return _can_read_chat(row)
     except Exception:
         return False
 
@@ -2095,6 +2216,7 @@ async def _relay_video_link(row: dict, link: str, request: Request):
 
 
 _PREVIEW_TOKEN_TTL = 120
+_PLAYBACK_TOKEN_TTL = 300
 _PREVIEW_TOKENS: dict[str, dict] = {}
 
 
@@ -2139,6 +2261,40 @@ def _verify_preview_token(raw_token: str | None, expected_task_id: str | None = 
     if not tid or (expected_task_id is not None and tid != expected_task_id):
         return None
     return tid
+
+
+def _issue_playback_token(task_id: str) -> dict:
+    """Issue a short-lived, single-task capability for admin-only, no-store playback."""
+    now = time.time()
+    _prune_preview_tokens(now)
+    raw = secrets.token_urlsafe(32)
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    expires_at = now + _PLAYBACK_TOKEN_TTL
+    _PREVIEW_TOKENS[digest] = {
+        "task_id": task_id,
+        "expires_at": expires_at,
+        "scope": "playback",
+    }
+    return {
+        "ok": True,
+        "task_id": task_id,
+        "playback_url": f"/preview/{raw}.mp4?relay=1",
+        "expires_at": expires_at,
+        "expires_in": _PLAYBACK_TOKEN_TTL,
+    }
+
+
+def _verify_playback_token(raw_token: str | None) -> str | None:
+    tok = str(raw_token or "").strip()
+    if not tok:
+        return None
+    now = time.time()
+    _prune_preview_tokens(now)
+    digest = hashlib.sha256(tok.encode("utf-8")).hexdigest()
+    entry = _PREVIEW_TOKENS.get(digest)
+    if not entry or entry.get("scope") != "playback" or float(entry.get("expires_at") or 0) <= now:
+        return None
+    return str(entry.get("task_id") or "") or None
 
 
 # HEAD 也要接：不少客户端 / 播放器先 HEAD 探链接，只注册 GET 时 HEAD 会落到静态目录变成 404
@@ -2220,6 +2376,21 @@ async def admin_task_preview_token(task_id: str, x_admin_key: str | None = Heade
     )
 
 
+@app.post("/api/admin/tasks/{task_id}/playback-token")
+async def admin_task_playback_token(task_id: str, x_admin_key: str | None = Header(default=None)):
+    """签发严格直链任务的管理员临时播放授权；仅按需流式中转，不下载或转存成片。"""
+    _admin_auth(x_admin_key)
+    row = store.get(task_id)
+    if not row or row.get("status") != "completed" or not row.get("video_link") or row.get("storage_url"):
+        raise HTTPException(404, "video not found")
+    if not video_link.is_link_only(row.get("delivery_policy")):
+        raise HTTPException(409, "仅严格仅直链任务支持管理员临时流式预览")
+    return JSONResponse(
+        content=_issue_playback_token(task_id),
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+    )
+
+
 @app.api_route("/api/admin/tasks/{task_id}/preview", methods=["GET", "HEAD"])
 async def admin_task_preview(task_id: str, x_admin_key: str | None = Header(default=None)):
     """返回短时预览授权 JSON（不再携管理凭据直接 302 跳转外部 CDN）。"""
@@ -2236,7 +2407,7 @@ async def admin_task_preview(task_id: str, x_admin_key: str | None = Header(defa
 
 
 @app.api_route("/preview/{name}", methods=["GET", "HEAD"])
-async def preview_short_link(name: str, relay: bool = False,
+async def preview_short_link(name: str, request: Request, relay: bool = False,
                              x_admin_key: str | None = Header(default=None),
                              authorization: str | None = Header(default=None)):
     """凭短时单任务 preview_token 302 跳转外部 CDN，严禁携带任何管理/认证请求头。"""
@@ -2244,11 +2415,23 @@ async def preview_short_link(name: str, relay: bool = False,
         raise HTTPException(403, "预览地址禁止携带管理凭据或 Authorization 请求头")
     raw_token = name[:-4] if name.endswith(".mp4") else name
     task_id = _verify_preview_token(raw_token)
+    playback_stream = False
+    if not task_id and relay:
+        task_id = _verify_playback_token(raw_token)
+        playback_stream = bool(task_id)
     if not task_id:
         raise HTTPException(403, "预览授权无效或已过期")
     row = store.get(task_id)
     if not row or not (row.get("status") == "completed" or _can_admin_preview(row)) or not row.get("video_link"):
         raise HTTPException(404, "video not found")
+    if playback_stream:
+        if (row.get("status") != "completed" or row.get("storage_url")
+                or not video_link.is_link_only(row.get("delivery_policy"))):
+            raise HTTPException(403, "该任务不允许管理员临时流式预览")
+        link = await _current_video_link(row)
+        if not link:
+            raise HTTPException(502, "upstream video link unavailable")
+        return await _relay_video_link(row, link, request)
     if relay and video_link.is_link_only(row.get("delivery_policy")):
         raise HTTPException(409, "仅直链任务禁止通过服务器中继播放")
     link = await _current_video_link(row)
@@ -2944,12 +3127,14 @@ async def get_video(task_id: str, authorization: str | None = Header(default=Non
     if not row:
         raise HTTPException(404, "task not found")
     status, video_url, video_url_hd = _client_video(row)
+    attempt = doubao_receipts.public_dplus(row)
     binding = (doubao_receipts.latest(row).get("binding")
                if status == "completed" and row["model"] == doubao_receipts.FAST_ID else None)
     return TaskResponse(
         id=row["id"], status=status, model=row["model"],
         reference_binding=binding if binding in ("verified", "unknown") else None,
         failure_stage=doubao_receipts.failure_stage(row),
+        doubao_strategy=attempt.get("doubao_strategy"), strategy_version=attempt.get("strategy_version"),
         prompt=row["prompt"], video_url=video_url, error=row["error"], videos=_task_videos(row) or None,
         **upstream_error.public_fields(row),
         progress=_progress_payload(status=status, created_at=row["created_at"],
@@ -3023,6 +3208,8 @@ def _image_response(result: dict, response_format: str) -> dict:
 
 
 async def _generate_images(client, raw: dict) -> dict:
+    from dola_pool.generation.image_gen import ImageTextOnlyError, ImageThrottledError
+
     try:
         req = ImageGenRequest.model_validate(raw)
     except Exception as exc:
@@ -3064,6 +3251,20 @@ async def _generate_images(client, raw: dict) -> dict:
         )
         store.update(job_id, status="processing", started_at=started)
 
+        def record_image_failure(message: str) -> dict[str, str]:
+            # 同步任务已结束，调用方可据此区分本服务的失败回执与中间网关错误。
+            store.update(job_id, status="failed", error=message, finished_at=time.time())
+            return {
+                "X-Dola-Image-Task-Id": job_id,
+                "X-Dola-Image-Status": "failed",
+            }
+
+        replies = []
+
+        def _on_image_reply(account: str, text: str) -> None:
+            replies.append({"account": account, "note": text, "at": time.time()})
+            store.update(job_id, upstream_note=text, upstream_notes=json.dumps(replies, ensure_ascii=False))
+
         def _on_account_try(account_name: str, tried_list: list[str]) -> None:
             store.update(
                 job_id,
@@ -3082,21 +3283,24 @@ async def _generate_images(client, raw: dict) -> dict:
             }
             if _accepts_kwarg(pool.generate_image, "on_account_try"):
                 gen_kwargs["on_account_try"] = _on_account_try
+            if _accepts_kwarg(pool.generate_image, "on_reply"):
+                gen_kwargs["on_reply"] = _on_image_reply
             result = await asyncio.wait_for(
                 pool.generate_image(req.prompt, req.model, **gen_kwargs),
                 timeout=config.IMAGE_REQUEST_TIMEOUT + 60,
             )
         except asyncio.TimeoutError:
             err_msg = f"生图超时（{config.IMAGE_REQUEST_TIMEOUT} 秒）"
-            store.update(job_id, status="failed", error=err_msg, finished_at=time.time())
-            raise HTTPException(504, err_msg)
+            raise HTTPException(504, err_msg, headers=record_image_failure(err_msg))
         except HTTPException as exc:
-            store.update(job_id, status="failed", error=str(exc.detail), finished_at=time.time())
+            exc.headers = {**(exc.headers or {}), **record_image_failure(str(exc.detail))}
             raise
         except Exception as exc:
             err_msg = failure_text.summarize(str(exc))
-            store.update(job_id, status="failed", error=err_msg, finished_at=time.time())
-            raise HTTPException(502, err_msg) from exc
+            status = 422 if isinstance(exc, ImageTextOnlyError) else 502
+            if isinstance(exc, ImageThrottledError):
+                status = 429
+            raise HTTPException(status, err_msg, headers=record_image_failure(err_msg)) from exc
         images = result.get("images") or []
         first_item = images[0] if images else {}
         first_path = Path(first_item["local_path"]) if first_item.get("local_path") else None
@@ -3396,19 +3600,20 @@ async def admin_login(body: AdminLogin):
     }
 
 
-def _qr_desktop_notice():
+def _doubao_desktop_notice():
     if (not doubao_qr_use_headless()
             and sys.platform.startswith("linux")
             and not any(os.getenv(key, "").strip() for key in ("DISPLAY", "WAYLAND_DISPLAY"))):
-        return "当前已关闭豆包扫码无头模式，且服务进程未检测到图形桌面，豆包扫码登录不可用。"
+        return "当前已关闭豆包无头模式，且服务进程未检测到图形桌面，豆包扫码和手机号登录不可用。"
     return ""
 
 
 def _login_catalog():
     catalog = LOGIN_REGISTRY.catalog()
-    notice = _qr_desktop_notice()
+    notice = _doubao_desktop_notice()
     if notice:
-        catalog["doubao"]["methods"]["qr"]["unavailable"] = notice
+        for method in ("qr", "phone"):
+            catalog["doubao"]["methods"][method]["unavailable"] = notice
     return catalog
 
 
@@ -3934,9 +4139,14 @@ async def admin_batch_proxy(body: BatchProxyBody,
     names = _clean_batch_names(body.names)
     if not names:
         raise HTTPException(400, "请先勾选账号")
-    if body.proxy_id and body.proxy_id not in {p["id"] for p in list_proxies()}:
-        raise HTTPException(400, "代理不存在")
+    try:
+        for site in {pool.site_of(n) for n in names if n in pool.accounts}:
+            validate_proxy_ids([body.proxy_id] if body.proxy_id else [], site=site)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
     busy = {acc["name"] for acc in pool.list_accounts() if acc.get("busy")}
+    busy.update(store.busy_account_ids())
+    busy.update(n for n in names if JOBS.get(n, {}).get("status") == "running")
     updated: list[str] = []
     failed: list[dict] = []
     for name in names:
@@ -3947,7 +4157,7 @@ async def admin_batch_proxy(body: BatchProxyBody,
             failed.append({"name": name, "error": "账号正在出片，未改动"})
             continue
         try:
-            set_account_proxy(name, body.proxy_id)
+            set_account_proxy(name, body.proxy_id, site=pool.site_of(name))
             updated.append(name)
         except Exception as exc:
             failed.append({"name": name, "error": str(exc)[:150]})
@@ -4011,6 +4221,21 @@ async def admin_test_generate(name: str, body: TestGenRequest,
         raise HTTPException(422, str(exc)) from exc
     if resolved_policy == "link_only":
         _validate_link_only_request(body.model, body.duration, execution_mode, body.video_count)
+    browser_runtime = "cloak" if body.browser_runtime == "cloak" else "patchright"
+    if browser_runtime == "cloak":
+        if (body.execution_mode != "chat" or execution_mode != "chat"
+                or pool.site_of(name) != sites.DOLA or pool.is_pure_account(name)):
+            raise HTTPException(
+                422, "CloakBrowser 诊断仅支持 Dola 登录号的普通 chat 模式；API/工作号不走此诊断路径")
+        if body.reference_images:
+            raise HTTPException(422, "CloakBrowser 诊断暂未验证参考图上传，请勿携带参考图")
+        from dola_pool.automation import cloak_retry
+        try:
+            unavailable = cloak_retry.runtime_unavailable_reason(name, body.duration)
+        except Exception as exc:  # noqa: BLE001 - 启动前检查不能把内部异常原文回给客户端
+            unavailable = type(exc).__name__
+        if unavailable:
+            raise HTTPException(422, f"CloakBrowser 诊断无法启动：{unavailable}")
     trial = body.doubao_strategy != "default"
     if trial:
         if (pool.site_of(name) != sites.DOUBAO or body.execution_mode != "chat" or execution_mode != "chat"
@@ -4062,6 +4287,7 @@ async def admin_test_generate(name: str, body: TestGenRequest,
         "require_unwatermarked": resolved_req_unwm,
         "source_strategy": resolved_src_strategy,
         "allow_source_fallback": resolved_allow_fb,
+        "browser_runtime": browser_runtime,
         **({"doubao_strategy": body.doubao_strategy} if trial else {}),
         "status": "running",
         "started_at": time.time(),
@@ -4073,11 +4299,12 @@ async def admin_test_generate(name: str, body: TestGenRequest,
         references, delivery_policy=resolved_policy, require_unwatermarked=resolved_req_unwm,
         source_strategy=resolved_src_strategy or None,
         allow_source_fallback=(resolved_allow_fb if resolved_src_strategy else None),
-        **({"doubao_strategy": body.doubao_strategy} if trial else {})))
+        browser_runtime=browser_runtime, **({"doubao_strategy": body.doubao_strategy} if trial else {})))
     return {
         "task_id": task_id, "account": name, "delivery_policy": resolved_policy,
         "source_strategy": resolved_src_strategy or None,
         "allow_source_fallback": resolved_allow_fb if resolved_src_strategy else None,
+        "browser_runtime": browser_runtime,
     }
 
 
@@ -4088,7 +4315,7 @@ async def _run_test_generate(task_id: str, name: str, prompt: str,
                              require_unwatermarked: bool | None = None,
                              source_strategy: str | None = None,
                              allow_source_fallback: bool | None = None,
-                             doubao_strategy: str = "default") -> None:
+                             browser_runtime: str = "patchright", doubao_strategy: str = "default") -> None:
     reference_root = None
     trial = doubao_strategy != "default"
     created = False
@@ -4104,9 +4331,10 @@ async def _run_test_generate(task_id: str, name: str, prompt: str,
         created = True
         started = time.time()
         attempt = {"account": name, "attempt": 1, "started_at": started,
-                   "stage": "准备生成", "outcome": "running", "stages": []}
+                   "stage": "准备生成", "outcome": "running", "stages": [],
+                   "browser_runtime": browser_runtime}
         if trial:
-            attempt.update(doubao_strategy=doubao_strategy, strategy_version=1)
+            attempt.update(doubao_strategy=doubao_strategy, strategy_version=doubao_plan.current_version(doubao_strategy))
         def save_attempt():
             store.update(task_id, attempt_history=json.dumps([attempt], ensure_ascii=False))
         store.update(task_id, status="processing", started_at=started,
@@ -4117,7 +4345,8 @@ async def _run_test_generate(task_id: str, name: str, prompt: str,
             attempt["conversation_id"] = conversation_id
             if trial:
                 attempt["conversation_at"] = time.time()
-                attempt["doubao_receipt"] = {"trial": {"strategy": doubao_strategy, "version": 1,
+                attempt["doubao_receipt"] = {"trial": {"strategy": doubao_strategy,
+                                                      "version": attempt["strategy_version"],
                                                       "conversation_at": attempt["conversation_at"]}}
             store.update(task_id, conversation_id=conversation_id, deadline_at=deadline_at,
                          attempt_history=json.dumps([attempt], ensure_ascii=False),
@@ -4167,6 +4396,9 @@ async def _run_test_generate(task_id: str, name: str, prompt: str,
             extra_delivery["source_strategy"] = source_strategy
         if allow_source_fallback is not None and _accepts_kwarg(pool.test_generate, "allow_source_fallback"):
             extra_delivery["allow_source_fallback"] = allow_source_fallback
+        if browser_runtime == "cloak":
+            # 仅显式诊断传这个参数，保持旧 pool stub / 默认调用签名兼容。
+            extra_delivery["browser_runtime"] = browser_runtime
         result = await pool.test_generate(name, prompt, ratio, duration, model, on_poll=on_poll,
                                           on_conversation_id=on_conversation_id, execution_mode=execution_mode,
                                           video_count=video_count, reference_image_paths=reference_paths,
@@ -4287,6 +4519,8 @@ def _retry_block(row: dict) -> str:
         return "原会话已经出片，请核对原片及其模型和参考图回执，不重复生成"
     if str(row.get("id") or "").startswith(doubao_plan.PREFIX):
         return "对照测试只核对原会话，禁止按默认策略重新提交"
+    if doubao_receipts.may_have_submitted(row):
+        return "D+ 已记录发送意图，请核对原会话，禁止重复生成"
     if row.get("quota_claim_state") == "pending_reconcile":
         return "任务已出片且记账待对账，请先点击「完成对账」，不要重新提交生成以免重复扣费"
     if (row.get("delivery_status") in _DELIVERY_FAILED_STATES
@@ -4428,25 +4662,10 @@ async def admin_work_task_recover(task_id: str, x_admin_key: str | None = Header
                             "quota_claim_state": outcome.get("quota_claim_state")}
                 if source and not source.get("ok"):
                     detail = str(source.get("error") or source.get("watermark_reason") or "").strip()
-            if row.get("conversation_id") and pool.is_pure_account(account):
+            if row.get("conversation_id") and _can_read_chat(row):
                 from dola_pool.dialogue.generation_errors import OfficialDeliveryError
                 try:
-                    fetch_kwargs = dict(
-                        reference_count=_reference_count(row), duration=row.get("duration"),
-                        ratio=row.get("ratio"), delivery_policy="link_only", require_unwatermarked=req_unwm)
-                    if row.get("source_strategy") and _accepts_kwarg(pool.fetch_conversation_video, "source_strategy"):
-                        fetch_kwargs["source_strategy"] = row["source_strategy"]
-                    if row.get("source_strategy") and _accepts_kwarg(pool.fetch_conversation_video, "allow_source_fallback"):
-                        fetch_kwargs["allow_source_fallback"] = bool(row.get("allow_source_fallback"))
-                    if sites.is_doubao_model(row.get("model")) and _accepts_kwarg(pool.fetch_conversation_video, "expected_model"):
-                        fetch_kwargs["expected_model"] = row["model"]
-                    if vid and _accepts_kwarg(pool.fetch_conversation_video, "expected_vid"):
-                        fetch_kwargs["expected_vid"] = vid
-                    res = await asyncio.to_thread(
-                        pool.fetch_conversation_video, account, row["conversation_id"], **fetch_kwargs)
-                    if res and res.get("doubao_receipt"):
-                        store.record_doubao_receipt(task_id, account, row["conversation_id"], res["doubao_receipt"])
-                    _note_recovered_quota(row, res)
+                    res = await _read_chat_video(row, doubao_threads.Delegation())
                 except OfficialDeliveryError as exc:
                     _finish_official_delivery_failure(task_id, row, exc, stop_watch=False)
                     raise HTTPException(409, str(exc)) from exc
@@ -4502,8 +4721,11 @@ async def admin_account_proxy_set(name: str, body: AccountProxyBind,
     _admin_auth(x_admin_key)
     if name not in pool.accounts:
         raise HTTPException(404, "account not found")
+    if (JOBS.get(name, {}).get("status") == "running" or name in store.busy_account_ids()
+            or any(a.get("busy") for a in pool.list_accounts() if a["name"] == name)):
+        raise HTTPException(409, "账号正在使用，未改动代理")
     try:
-        set_account_proxy(name, body.proxy_id)
+        set_account_proxy(name, body.proxy_id, site=pool.site_of(name))
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"ok": True}
@@ -4613,7 +4835,7 @@ async def admin_import_accounts(body: ImportTextBody,
         raise HTTPException(400, "text 不能为空")
     records = parse_account_text(body.text)
     try:
-        selected_proxies = validate_proxy_ids(body.proxy_ids)
+        selected_proxies = validate_proxy_ids(body.proxy_ids, site="dola")
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
     if not records:
@@ -4666,7 +4888,7 @@ async def admin_proxy_create(body: ProxyCreate,
         created = create_proxy(
             body.name, body.protocol, body.host, body.port,
             body.username, body.password, body.remark,
-            mode=body.mode,
+            mode=body.mode, site_scope=body.site_scope,
             session_template=body.session_template,
             sticky_ttl=body.sticky_ttl,
             rotate_on_risk=body.rotate_on_risk,
@@ -4712,19 +4934,25 @@ async def admin_proxy_password(proxy_id: str, response: Response,
 async def admin_proxy_delete(proxy_id: str,
                              x_admin_key: str | None = Header(default=None)):
     _admin_auth(x_admin_key)
-    delete_proxy(proxy_id)
+    try:
+        delete_proxy(proxy_id)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
     return {"ok": True}
 
 
 @app.post("/api/admin/proxies/delete-batch")
 async def admin_proxy_delete_batch(body: BatchIds, x_admin_key: str | None = Header(default=None)):
-    """勾选多个代理一起删；已绑定这些代理的账号改回默认代理（与单个删除一致）。"""
+    """批量删除未绑定的代理，已绑定的跳过。"""
     _admin_auth(x_admin_key)
     known = {p["id"] for p in list_proxies()}
     deleted = []
     for proxy_id in dict.fromkeys(body.ids):
         if proxy_id in known:
-            delete_proxy(proxy_id)
+            try:
+                delete_proxy(proxy_id)
+            except ValueError:
+                continue
             deleted.append(proxy_id)
     return {"ok": True, "deleted": deleted, "skipped": [i for i in body.ids if i not in deleted]}
 
@@ -4913,7 +5141,7 @@ async def admin_user_delete(username: str,
 
 def _login_service() -> LoginService:
     actions = LoginActions(
-        google=add_account_flow, apple=apple_login_flow, qr=doubao_login_flow,
+        google=add_account_flow, apple=apple_login_flow, qr=doubao_login_flow, phone=doubao_phone_flow,
         import_cookies=import_cookie_account, bind_proxy=bind_selected_proxy,
         get_proxy=get_account_proxy, set_proxy=set_account_proxy,
         record_login_environment=proxy_store.record_login_environment,
@@ -4979,10 +5207,6 @@ async def _cred_refresher_loop() -> None:
 @app.post("/api/admin/accounts", status_code=202)
 async def admin_account_add(body: AccountAdd, x_admin_key: str | None = Header(default=None)):
     _admin_auth(x_admin_key)
-    try:
-        validate_proxy_ids([body.proxy_id] if body.proxy_id else [])
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from None
     if not NAME_RE.match(body.name):
         raise HTTPException(400, "invalid account name")
     if body.name in pool.accounts:
@@ -4991,8 +5215,9 @@ async def admin_account_add(body: AccountAdd, x_admin_key: str | None = Header(d
         raise HTTPException(409, "add job running")
     try:
         req, provider = _login_service().prepare(body)
-        if req.site == "doubao" and provider.key == "qr":
-            notice = _qr_desktop_notice()
+        validate_proxy_ids([req.proxy_id] if req.proxy_id else [], site=req.site)
+        if req.site == "doubao" and provider.key in ("qr", "phone"):
+            notice = _doubao_desktop_notice()
             if notice:
                 raise HTTPException(409, notice)
     except json.JSONDecodeError:
@@ -5021,6 +5246,24 @@ async def admin_jobs(response: Response = None, x_admin_key: str | None = Header
     if response is not None:
         response.headers["Cache-Control"] = "no-store, private"
     return {"jobs": JOBS}
+
+
+@app.post("/api/admin/jobs/{name}/login-mobile-404")
+async def admin_login_mobile_404(name: str, x_admin_key: str | None = Header(default=None)):
+    """记录操作员观察，不推断手机的实际 HTTP 状态或风控原因。"""
+    _admin_auth(x_admin_key)
+    job = JOBS.get(name, {})
+    control = LOGIN_CONTROLS.get(name)
+    if (job.get("method") != "qr" or job.get("status") != "running"
+            or not job.get("qr_image") or not control):
+        raise HTTPException(409, "当前没有可报告的二维码")
+    saved = control.update(qr_mobile_404={
+        "at": time.time(), "issued_at": job["qr_updated_at"],
+        "scan": job.get("qr_scan"), "check": job.get("qr_check"),
+    })
+    if saved is False:
+        raise HTTPException(503, "手机端 404 仅记录在内存中，诊断日志写入失败，请检查磁盘空间和权限")
+    return {"ok": True}
 
 
 @app.post("/api/admin/jobs/{name}/login-refresh")
@@ -5105,7 +5348,7 @@ async def admin_add_job_retry(name: str, x_admin_key: str | None = Header(defaul
     try:
         proxy_id = job.get("proxy_id")
         if proxy_id:
-            validate_proxy_ids([proxy_id])
+            validate_proxy_ids([proxy_id], site=job.get("site") or "dola")
         req, provider = _login_service().prepare(AccountAdd(
             name=name, site=job.get("site"), login_method=job.get("method"),
             proxy_id=proxy_id, **cred))
@@ -5184,12 +5427,15 @@ async def admin_tasks(limit: int | None = None, q: str = "", x_admin_key: str | 
     limit = min(max(limit, 1), 1000)
     tasks = store.search_tasks(q, limit) if q.strip() else store.recent_tasks(limit)
     stats = store.fast_route_stats() if hasattr(store, "fast_route_stats") else {}
+    dplus, accounts = store.dplus_stats() if hasattr(store, "dplus_stats") else ({}, {})
     for t in tasks:
         if sites.is_doubao_model(t.get("model")) and t.get("task_type") != "image":
             t["doubao_receipt"] = doubao_receipts.latest(t)
             if t["model"] == doubao_receipts.FAST_ID:
                 t["failure_stage"] = doubao_receipts.failure_stage(t)
                 t["doubao_route_stats"] = stats.get(t.get("account"), {})
+                if t.get("doubao_chat_plan") and t.get("execution_mode") == "chat":
+                    t["doubao_dplus_stats"] = accounts.get(t.get("account"), {})
         # 任务列表显示实际账号所属站点。历史任务里模型名可能仍是 seedance-*，
         # 仅看模型前缀会把豆包 Cookie 任务误标成 dola。
         account = str(t.get("account") or "").strip()
@@ -5211,7 +5457,7 @@ async def admin_tasks(limit: int | None = None, q: str = "", x_admin_key: str | 
             t["progress"] = _progress_payload(status=t["status"], created_at=t.get("created_at"),
                                               duration=t.get("duration"))
     # 服务器当前时间：面板用它校正浏览器时钟偏差，实时计时才准
-    return {"tasks": tasks, "now": time.time(), "limit": limit}
+    return {"tasks": tasks, "now": time.time(), "limit": limit, "doubao_dplus_stats": dplus}
 
 
 @app.get("/api/admin/videos")
@@ -5320,7 +5566,10 @@ async def admin_stats(x_admin_key: str | None = Header(default=None)):
     accs = pool.list_accounts(processing_accounts=store.busy_account_ids())
     sched = [a for a in accs if a["scheduling"] and not a["cooling"]]
     st["total_accounts"] = len(accs)
-    st["available_accounts"] = sum(1 for a in sched if a["remaining"] > 0)
+    st["available_accounts"] = sum(
+        1 for a in sched if a["remaining"] > 0
+        and (a.get("site") != sites.DOUBAO or (
+            not a.get("duplicate_of") and a.get("group") not in pool.BLOCKED_GROUPS)))
     # 剩余「点数」只算 dola 号：豆包号不报剩余，本地上限只是兜底（默认 999），加进来会把总数撑爆
     st["total_remaining"] = sum(a["remaining"] for a in sched if a.get("site") != "doubao")
     totals = st.pop("per_account_total", {})

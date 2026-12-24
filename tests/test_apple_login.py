@@ -159,7 +159,7 @@ def srv(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "LOGIN_TASKS", {})
     monkeypatch.setattr(server, "ADD_ACCOUNT_SEM", asyncio.Semaphore(1))
     monkeypatch.setattr(server, "ADD_SEM_HOLDER", {"what": ""})
-    monkeypatch.setattr(server, "validate_proxy_ids", lambda ids: ids)
+    monkeypatch.setattr(server, "validate_proxy_ids", lambda ids, **kwargs: ids)
     monkeypatch.setattr(server, "get_account_proxy", lambda name: None)
     events = []
     monkeypatch.setattr(server, "pool", SimpleNamespace(accounts=[], find_accounts_by_email=lambda email: [],
@@ -171,7 +171,7 @@ def srv(tmp_path, monkeypatch):
 
 def test_apple_job_binds_the_proxy_before_opening_the_browser(srv, monkeypatch):
     server, events = srv
-    monkeypatch.setattr(server, "bind_selected_proxy", lambda *a: events.append(("bind", a)))
+    monkeypatch.setattr(server, "bind_selected_proxy", lambda *a, **kwargs: events.append(("bind", a)))
     async def flow(name, email, password, control):
         assert events[0][0] == "bind" and server.JOBS[name]["source"] == "apple"
         control.update(stage="等待验证码")
@@ -240,7 +240,7 @@ def test_cancel_while_waiting_clears_the_job_and_releases_the_queue(srv, monkeyp
         entered.set()
         await control.ask("code", "等待验证码", 30)
     monkeypatch.setattr(server, "apple_login_flow", flow)
-    monkeypatch.setattr(server, "bind_selected_proxy", lambda *args: None)
+    monkeypatch.setattr(server, "bind_selected_proxy", lambda *args, **kwargs: None)
     monkeypatch.setattr(server, "set_account_proxy", lambda *args: None)
     async def scenario():
         await server.admin_account_add(server.AccountAdd(name="new_apple", email="example@test.invalid",
@@ -364,7 +364,7 @@ let addSite='dola',addMode='apple',loginPlatforms={dola:{methods:{apple:{form:'a
 const nodes={'#dlg .row .btn-p':{},'#loginClose':{}};
 for(const name of ['loginStage','loginCode','loginCodeBox','loginContinue','loginCancel','loginFeedback'])nodes['#'+name]={value:'',hidden:false,textContent:'',disabled:false};
 const q=s=>nodes[s],refresh=()=>{},alert=()=>{},showDlg=()=>{dialogEpoch++;stopLoginProgress();};
-let api=async(url,opts)=>{if(!opts)return {jobs:{acc1:job}};posted.push(opts.body);return {ok:true};};
+let api=async(url,opts)=>{if(!opts?.method)return {jobs:{acc1:job}};posted.push(opts.body);return {ok:true};};
 ''' + code + r'''
 (async()=>{
  loginProgressName='acc1';await pollLoginProgress(1);clearTimeout(loginProgressTimer);

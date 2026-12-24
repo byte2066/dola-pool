@@ -89,7 +89,7 @@ SSL 用面板一键申请（Let's Encrypt），续签计划任务面板自带。
 |---|---|---|
 | `DOLA_PUBLIC_BASE` | `https://你的域名` | `video_url` 拼接基址，客户端必须可达 |
 | `DOLA_API_KEYS` | `sk-dola-…` | 环境变量 Key（不受额度限制），逗号分隔多个 |
-| `DOLA_MAX_CONCURRENCY` | `3`（0 = 不限） | 全局并发闸门；号池大/机器小建议设正数 |
+| `DOLA_MAX_CONCURRENCY` | `5`（0 = 不限） | 达到上限后排队。已有配置文件中的显式值仍生效，面板「设置 → 全局并发」保存的值优先 |
 | `DOLA_MAX_PENDING_TASKS` | `5000` | 待处理任务上限（超出 429）。放开并发后这才是真正的派发闸门 |
 | `DOLA_THREAD_POOL_MAX` | `512` | 阻塞线程池；纯 API 出片跑在 `asyncio.to_thread` 里，`0` = 自动(CPU×8) |
 | `DOLA_PURE_POLL_INTERVAL` | `60` | 上游轮询间隔（秒）。每次轮询都要过 BDMS 签名，调大直接降签名压力 |
