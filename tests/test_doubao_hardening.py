@@ -260,7 +260,9 @@ def test_service_recovery_keeps_noncompliant_video_failed_and_accounts_once(tmp_
     assert row["status"] == "failed" and "参考图未用于生成" in row["error"]
     assert row["video_url"].endswith("/videos/original.mp4") and output.exists()
     assert pool.calls == 1 and len(pool.claimed) == 1
-    assert pool.requirements == {"reference_count": 2, "duration": 15, "ratio": "9:16"}
+    assert isinstance(pool.requirements.pop("delegation"), g.doubao_threads.Delegation)
+    assert pool.requirements == {"reference_count": 2, "duration": 15, "ratio": "9:16",
+                                 "expected_model": "doubao-seedance-2.0-fast"}
 
 
 def test_work_service_recovery_keeps_reference_failure_failed(tmp_path, monkeypatch):

@@ -40,6 +40,7 @@ def _stubs():
 
     v.generate_video = _gen
     v.resume_video = _gen
+    v.SubmissionUnconfirmedError = type("SubmissionUnconfirmedError", (TimeoutError,), {})
     sys.modules["dola_pool.automation.video_worker_ui"] = v
     yield
 
@@ -221,7 +222,7 @@ class _FakeDP:
         return Path(path)
 
 
-def _gen(monkeypatch, tmp_path, dp, model="doubao-seedance-2.0-mini", duration=5, **kwargs):
+def _gen(monkeypatch, tmp_path, dp, model="doubao-seedance-2.0-mini", duration=5, ratio="16:9", **kwargs):
     from dola_pool.generation import doubao_gen
     state = tmp_path / "cookie_state.json"
     state.write_text(json.dumps({"cookies_list": [{"name": "sessionid", "value": "s", "domain": ".doubao.com"}],
@@ -231,7 +232,7 @@ def _gen(monkeypatch, tmp_path, dp, model="doubao-seedance-2.0-mini", duration=5
     monkeypatch.setattr(doubao_gen.time, "sleep", lambda *_a: None)
     monkeypatch.setattr(doubao_gen, "_media_duration", lambda _p: 5.05)
     return doubao_gen.generate_doubao_video(
-        account="d1", prompt="x", ratio="16:9", duration=duration, model=model,
+        account="d1", prompt="x", ratio=ratio, duration=duration, model=model,
         cookie_state_path=state, output_dir=tmp_path, **kwargs)
 
 

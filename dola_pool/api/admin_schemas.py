@@ -5,7 +5,7 @@ import config
 from pydantic import BaseModel, Field
 
 from dola_pool.api.validation import SUPPORTED_DURATIONS
-from dola_pool.dialogue import work_reply
+from dola_pool.dialogue import doubao_plan, work_reply
 from dola_pool.identity.login.models import LoginRequest
 from dola_pool.network.proxy_kdl import KdlPreset
 
@@ -28,6 +28,8 @@ class TestGenRequest(BaseModel):
     allow_source_fallback: bool | None = None
     # 号处于风控/限流暂停/没绑代理等状态时，先返回提醒；确认后带 force=true 再发
     force: bool = False
+    doubao_strategy: doubao_plan.Strategy = "default"
+    trial_id: str | None = Field(None, pattern=r"^[a-f0-9]{32}$")
 
 
 class UpdateRequest(BaseModel):

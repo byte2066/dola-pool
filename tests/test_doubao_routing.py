@@ -1,4 +1,5 @@
 """截图回归：创作参数、普通助手误接单、AI 原文格式和客户端问号编码。"""
+import asyncio
 import json
 from types import SimpleNamespace
 
@@ -8,7 +9,7 @@ from dola_pool.dialogue import dola_responder as r
 from dola_pool.dialogue.generation_errors import UpstreamReplyError
 from test_ai_dialogue import bounded_gen, decision, stub_ai
 from test_dola_responder import FakeResp, FakeSession
-from test_doubao import FREE_ACCEPTED, _FakeDP, _pool, _run, _stubs
+from test_doubao import FREE_ACCEPTED, _FakeDP, _gen, _pool, _run, _stubs
 
 
 @pytest.fixture(autouse=True)
@@ -154,6 +155,78 @@ def test_plain_assistant_reports_route_failure_without_claiming_quota_or_plan(tm
 ACC156 = ('✅ 视频生成提示词（可直接复制）\n> 16:9，时长5秒，电影感写实镜头，清晨湖面，一只白鹭低飞掠过\n'
           '你现在是要我直接帮你发起这个视频生成吗?')
 PLAIN = {'agent_name':'豆包','use_creation':'0','has_video_gen':'0'}
+SCRIPT_DENIAL = '抱歉，这个剧情内容不符合规范，我不能按该脚本生成视频。\n\n可以改成正常的职场请假沟通剧情，我再帮你制作。'
+
+
+@pytest.mark.parametrize('text', [
+    '很抱歉，你所要求生成的内容涉及不当剧情，我不能按照你的需求进行生成，请理解。',
+    SCRIPT_DENIAL,
+    '很抱歉，该脚本剧情仍然包含容易引发不良误解的不当职场情节，违反内容安全规范，我无法进行生成，请你更换合规正向的剧情脚本后再提交生成请求。',
+    '抱歉，这个剧情内容不符合规范。\n\n我不能按该脚本生成视频。',
+    '很抱歉，你所要求生成的内容涉及不当剧情。\n\n我不能按照你的需求进行生成，请理解。',
+], ids=['inappropriate', 'noncompliant', 'safety', 'split-script', 'split-plot'])
+@pytest.mark.parametrize('priority', ['rules', 'ai'])
+def test_script_denial_ends_first_attempt_without_reply_or_switch(tmp_path, monkeypatch, text, priority):
+    _, pool = _pool(tmp_path, monkeypatch)
+    calls = stub_ai(monkeypatch, decision('switch_account', 'quota', text))
+    monkeypatch.setitem(r.SETTINGS, 'priority', priority)
+    dp = _FakeDP([(0, text, [], PLAIN)], vid_after=1)
+    attempts = []
+
+    async def generate(account, *args, **kwargs):
+        attempts.append(account)
+        return await asyncio.to_thread(_gen, monkeypatch, tmp_path, dp)
+
+    pool._generate_effective = generate
+    with pytest.raises(UpstreamReplyError) as caught:
+        _run(pool.generate_video('请假', '9:16', 13, 'doubao-seedance-2.0-fast'))
+    error = caught.value
+    assert error.category == '内容拒绝' and error.reply == text
+    assert error.generation_started is False and not error.allow_account_retry
+    assert attempts == ['db1'] and not dp.replies and not calls
+    row = next(a for a in pool.list_accounts() if a['name'] == 'db1')
+    assert not row['abnormal_until'] and not row['rate_limited']
+
+
+def test_creator_denial_after_confirmation_stops_without_further_reply(tmp_path, monkeypatch):
+    dp = _FakeDP([(0, ACC156, [], PLAIN), (1, SCRIPT_DENIAL, [], {'agent_name': 'Agent-Creation'})])
+    with pytest.raises(UpstreamReplyError) as caught:
+        bounded_gen(monkeypatch, tmp_path, dp)
+    assert caught.value.category == '内容拒绝' and not caught.value.allow_account_retry
+    assert dp.replies == ['确认生成']
+
+
+def test_plain_question_classified_by_ai_as_content_is_not_a_skill_failure(tmp_path, monkeypatch):
+    text = '这个内容我没办法帮你生成哦，换个主题试试吧？'
+    stub_ai(monkeypatch, decision('stop', 'content', text))
+    dp = _FakeDP([(0, text, [], PLAIN)])
+    with pytest.raises(UpstreamReplyError) as caught:
+        bounded_gen(monkeypatch, tmp_path, dp)
+    assert caught.value.category == '内容拒绝' and not caught.value.allow_account_retry
+    assert not dp.replies
+
+
+@pytest.mark.parametrize('text', [
+    '该脚本**不符合社区规范**，请修改后重新提交。',
+    '很抱歉，我无法为你制作视频，因为剧情包含不当职场情节。',
+    '这段剧情涉嫌违规，不能继续生成。',
+])
+def test_script_policy_variants(text):
+    from dola_pool.dialogue.upstream_reply import reply_failure
+    assert reply_failure(text) == '内容拒绝'
+
+
+@pytest.mark.parametrize('text', [
+    '我目前不能直接生成视频，可以帮你整理脚本。',
+    '脚本格式不符合规范，无法生成视频，请检查时长。',
+    '如果内容不符合规范，将无法生成视频。是否立即生成？',
+    '脚本没有涉及不当剧情。当前网络错误，无法生成视频。',
+    '未涉及不当剧情。当前额度不足，无法生成视频。',
+    '已移除不当剧情，现在为你生成视频。',
+])
+def test_advice_and_capability_limits_are_not_policy_denials(text):
+    from dola_pool.dialogue.upstream_reply import reply_failure
+    assert reply_failure(text) != '内容拒绝'
 
 
 @pytest.mark.parametrize('text,expected', [
@@ -222,6 +295,8 @@ def test_readonly_recovery_ends_plain_chat_but_keeps_genuine_generation_pending(
     assert out['final'] is True and not out['plan_unavailable'] and not dp.replies
     dp.script=[(0,FREE_ACCEPTED,[],{'agent_name':'Agent-Creation','use_creation':'1'})]
     assert g.fetch_conversation_video(state,'conv1',output_dir=tmp_path)['final'] is False
+    dp.script = [(0, SCRIPT_DENIAL, [], {'agent_name': 'Agent-Creation'})]
+    assert g.fetch_conversation_video(state, 'conv1', output_dir=tmp_path)['final'] is True
     dp.script=[(0,'仅整理提示词',[],{'agent_name':'豆包'})]
     dp.vid_after=0
     assert g.fetch_conversation_video(state,'conv1',output_dir=tmp_path)['local_path']

@@ -2077,6 +2077,12 @@ def build_payload(
     return payload, local_conv_id, attachment_msg_id
 
 
+def _has_submission_error(data: dict) -> bool:
+    # 豆包可能只返回错误码，不能因缺少描述丢掉限流信号。成功帧的 0 也不能清除前一帧。
+    return bool(data.get("error_msg")) or (
+        SITE == "doubao" and str(data.get("error_code")) in {"710022002", "710022004", "429"})
+
+
 def parse_sse(resp: requests.Response, timeout_sec: int) -> tuple[str, str, str, list[dict[str, Any]]]:
     """读取 chat/completion SSE。
 
@@ -2110,10 +2116,14 @@ def parse_sse(resp: requests.Response, timeout_sec: int) -> tuple[str, str, str,
         events.append(event)
         data = event.get("data")
         if isinstance(data, dict):
-            if data.get("error_msg"):
+            if _has_submission_error(data):
                 error = fix_mojibake_text(data.get("error_msg") or "")
                 error_code = str(data.get("error_code") or "")
-                log(f"   [{event_name}] {error} ({error_code})")
+                if SITE == "doubao":
+                    safe_code = error_code if re.fullmatch(r"[0-9]{1,32}", error_code) else "unknown"
+                    log(f"   SSE submission error ({safe_code})")
+                else:
+                    log(f"   [{event_name}] {error} ({error_code})")
             if event_name == "SSE_ACK":
                 ack_meta = data.get("ack_client_meta")
                 if not isinstance(ack_meta, dict):
@@ -2401,7 +2411,7 @@ def submit_result_from_events(
     error_code = ""
     for event in events:
         data = event.get("data")
-        if isinstance(data, dict) and data.get("error_msg"):
+        if isinstance(data, dict) and _has_submission_error(data):
             error = fix_mojibake_text(data.get("error_msg") or "")
             error_code = str(data.get("error_code") or "")
 

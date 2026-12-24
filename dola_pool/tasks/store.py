@@ -440,6 +440,43 @@ class TaskStore:
             self._conn.execute(f"UPDATE tasks SET {cols} WHERE id=?", vals)
             self._conn.commit()
 
+    def fast_route_stats(self):
+        from dola_pool.generation import doubao_receipts
+        with _LOCK:
+            rows = self._conn.execute(
+                "SELECT status,attempt_history FROM tasks WHERE model=? AND reference_count>0 "
+                "AND execution_mode='chat' AND status IN ('failed','completed') AND id NOT GLOB 'test_plan_*' "
+                "AND COALESCE(recover_state,'')!='watching' ORDER BY created_at DESC LIMIT 200",
+                (doubao_receipts.FAST_ID,)).fetchall()
+        return doubao_receipts.route_stats(rows)
+
+    def record_doubao_receipt(self, task_id, account, conversation_id, receipt):
+        """续查只更新匹配会话。不得覆盖新尝试、重复计数或改变任务状态。"""
+        if not receipt or not conversation_id:
+            return
+        with _LOCK:
+            row = self._conn.execute("SELECT attempt_history FROM tasks WHERE id=? AND account=? AND conversation_id=?",
+                                     (task_id, account, conversation_id)).fetchone()
+            if not row:
+                return
+            try:
+                attempts = json.loads(row["attempt_history"] or "[]")
+            except (TypeError, ValueError):
+                return
+            if not isinstance(attempts, list):
+                return
+            if not attempts:
+                attempts.append(dict(account=account, conversation_id=conversation_id))
+            last = attempts[-1]
+            if not isinstance(last, dict) or last.get("account") != account or last.get("conversation_id") != conversation_id:
+                return
+            if last.get("doubao_receipt") == receipt:
+                return
+            last["doubao_receipt"] = receipt
+            self._conn.execute("UPDATE tasks SET attempt_history=? WHERE id=?",
+                               (json.dumps(attempts, ensure_ascii=False), task_id))
+            self._conn.commit()
+
     def set_queue_note(self, task_id, note: str) -> None:
         """只写排队原因，不动 updated_at：看门狗按 updated_at 算排队时长，写原因不能把排队时钟清零。"""
         with _LOCK:
@@ -810,6 +847,11 @@ class TaskStore:
                     self._conn.execute(
                         "UPDATE tasks SET status='failed', error=?, finished_at=?, updated_at=? WHERE id=?",
                         ("服务重启中断，生图任务未继续", now, now, row["id"]),
+                    )
+                elif row["id"].startswith("test_plan_") and not row["conversation_id"]:
+                    self._conn.execute(
+                        "UPDATE tasks SET status='failed', error=?, finished_at=?, updated_at=? WHERE id=?",
+                        ("对照测试中断，未能核实上游是否受理，未重复提交", now, now, row["id"]),
                     )
                 elif row["conversation_id"]:
                     self._conn.execute(

@@ -500,3 +500,63 @@ def test_test_generate_rejects_15s_on_seedance_20(tmp_path, monkeypatch):
 
     _run(go())
     assert started == ["acc1"]                                                   # 只有 10 秒那条真的发了
+
+
+@pytest.mark.parametrize("upstream", [
+    "Dola 明确返回 710022002（当前服务访问频繁）",
+    "提交失败: HTTP 429 Too Many Requests",
+])
+def test_test_generate_transient_rejection_applies_account_and_egress_protection(tmp_path, monkeypatch, upstream):
+    browser_pool, bp, _ = _pool(tmp_path, monkeypatch, {"acc1": "a"})
+    monkeypatch.setattr(config, "EGRESS_THROTTLE_SECONDS", 120)
+    monkeypatch.setattr(config, "EGRESS_THROTTLE_MIN_ACCOUNTS", 1)
+    calls = []
+
+    async def rejected(*args, **kwargs):
+        calls.append(args[0])
+        raise RuntimeError(upstream)
+
+    bp._generate_effective = rejected
+    result = _run(bp.test_generate("acc1", "p", ratio="16:9", duration=5))
+    assert result["ok"] is False and calls == ["acc1"]
+    meta = bp._meta("acc1")
+    assert meta["throttle_streak"] == 1 and meta["abnormal_until"] > time.time()
+    assert "710022002" in meta["abnormal_reason"] or "HTTP 429" in meta["abnormal_reason"]
+    assert bp.egress_throttle_remaining("acc1") > 0
+    snap = bp.egress_throttle_snapshot()
+    assert len(snap) == 1 and snap[0]["accounts"] == ["acc1"]
+
+
+def test_test_generate_success_clears_only_throttle_pause_and_egress(tmp_path, monkeypatch):
+    browser_pool, bp, _ = _pool(tmp_path, monkeypatch, {"acc1": "a"})
+    monkeypatch.setattr(config, "EGRESS_THROTTLE_SECONDS", 120)
+    monkeypatch.setattr(config, "EGRESS_THROTTLE_MIN_ACCOUNTS", 1)
+    bp.note_account_throttle("acc1", "710022002")
+    bp.note_egress_throttle("acc1", "710022002")
+    assert _row(bp, "acc1")["group"] == browser_pool.GROUP_ABNORMAL
+    assert bp.egress_throttle_remaining("acc1") > 0
+
+    async def accepted(account, *args, **kwargs):
+        return {"ok": True, "account": account, "delivery": "link", "video_url": "https://example.invalid/v"}
+
+    bp._generate_effective = accepted
+    result = _run(bp.test_generate("acc1", "p", ratio="16:9", duration=5))
+    assert result["ok"] is True and result["delivery"] == "link"
+    meta = bp._meta("acc1")
+    assert meta["throttle_streak"] == 0 and not meta["abnormal_until"]
+    assert _row(bp, "acc1")["group"] in (browser_pool.GROUP_FULL, browser_pool.GROUP_HALF)
+    assert bp.egress_throttle_remaining("acc1") == 0 and bp.egress_throttle_snapshot() == []
+
+
+def test_test_generate_unconfirmed_submission_is_not_reclassified_as_throttle(tmp_path, monkeypatch):
+    browser_pool, bp, _ = _pool(tmp_path, monkeypatch, {"acc1": "a"})
+    monkeypatch.setattr(config, "EGRESS_THROTTLE_SECONDS", 120)
+
+    async def uncertain(account, *args, **kwargs):
+        raise browser_pool.SubmissionUnconfirmedError("提交结果未确认；没有明确限流回执")
+
+    bp._generate_effective = uncertain
+    result = _run(bp.test_generate("acc1", "p", ratio="16:9", duration=5))
+    assert result["ok"] is False and result["submission_unconfirmed"] is True
+    assert (bp._meta("acc1")["throttle_streak"] or 0) == 0
+    assert bp.egress_throttle_remaining("acc1") == 0

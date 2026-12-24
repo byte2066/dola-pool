@@ -124,9 +124,9 @@ from dola_pool.api.validation import (
 from dola_pool.api.validation import _duration_supported as _duration_supported
 from dola_pool.automation.stress_test import run_stress
 from dola_pool.core import runtime_settings, service_state, updater
-from dola_pool.dialogue import dola_responder, failure_text, upstream_error, work_reply
+from dola_pool.dialogue import dola_responder, doubao_plan, failure_text, upstream_error, work_reply
 from dola_pool.dialogue.prompt_context import dispatch_prompt, reference_supplement
-from dola_pool.generation import sites
+from dola_pool.generation import doubao_receipts, doubao_threads, sites
 from dola_pool.media import metadata, object_storage, upscale, video_link
 from dola_pool.media.metadata import RATIO_TO_DIMENSIONS as RATIO_TO_DIMENSIONS
 from dola_pool.media.references import (
@@ -405,6 +405,11 @@ async def _wait_update_drain(task_id: str) -> None:
 
 
 async def _run_task(task_id, model, prompt, ratio, duration, reference_images, client):
+    if task_id.startswith(doubao_plan.PREFIX):
+        row = store.get(task_id)
+        if row and row.get("status") in ("queued", "processing"):
+            await _resume_task(row)
+        return
     api_key_hash = client.get("api_key_hash")
     acquired = False
     reference_root = None
@@ -477,7 +482,10 @@ async def _run_task(task_id, model, prompt, ratio, duration, reference_images, c
                                        outcome="failed" if error else "completed")
                 save_history()
 
-        def on_poll(now, note=None, wait_seconds=None, progress=None):
+        def on_poll(now, note=None, wait_seconds=None, progress=None, doubao_receipt=None):
+            if doubao_receipt and current_attempt is not None:
+                current_attempt["doubao_receipt"] = doubao_receipt
+                save_history()
             fields = {"last_poll_at": now}
             if progress:
                 # 号池自己的进度说明（如「30 秒：等第 1 段出片」）：进「⏳」行，不当成 dola 原话
@@ -485,7 +493,7 @@ async def _run_task(task_id, model, prompt, ratio, duration, reference_images, c
                 if current_attempt is not None and current_attempt.get("stage") != progress:
                     current_attempt["stage"] = redact_error(progress)[:240]
                     current_attempt.setdefault("stages", []).append({"at": now, "stage": redact_error(progress)[:240]})
-                    current_attempt["stages"] = current_attempt["stages"][-12:]
+                    current_attempt["stages"] = current_attempt["stages"][-40:]
                     save_history()
             if note:
                 fields["upstream_note"] = note        # dola 回执原话（含「预计等待 N 分钟」）
@@ -556,6 +564,11 @@ async def _run_task(task_id, model, prompt, ratio, duration, reference_images, c
         try:
             async with timeout_scope:
                 extra_delivery = {}
+                if sites.is_doubao_model(model) and _accepts_kwarg(pool.generate_video, "task_id"):
+                    extra_delivery["task_id"] = task_id
+                if (model == doubao_receipts.FAST_ID and reference_paths and execution_mode != "work"
+                        and _accepts_kwarg(pool.generate_video, "fast_routes") and hasattr(store, "fast_route_stats")):
+                    extra_delivery["fast_routes"] = store.fast_route_stats
                 if task_delivery_policy and _accepts_kwarg(pool.generate_video, "delivery_policy"):
                     extra_delivery["delivery_policy"] = task_delivery_policy
                 if task_require_unwm is not None and _accepts_kwarg(pool.generate_video, "require_unwatermarked"):
@@ -723,15 +736,60 @@ def _maybe_start_recovery(task_id: str, exc: BaseException) -> bool:
     store.update(task_id, recover_state="watching", recover_until=until)
     print(f"[recover] {task_id}（{account}）等待超时，后台继续盯会话 {conv}，"
           f"最多 {config.RECOVER_TIMEOUT_SECONDS // 60} 分钟", flush=True)
-    asyncio.create_task(_recover_loop(task_id))
+    asyncio.create_task(_recover_loop(task_id, getattr(exc, "delegation", None)))
     return True
 
 
-async def _recover_loop(task_id: str) -> None:
+def _note_recovered_quota(row: dict, result: dict | None):
+    if (result and result.get("final") and result.get("doubao_quota_blocked")
+            and sites.is_doubao_model(row.get("model"))):
+        at = row.get("attempt_started_at") or row.get("started_at") or row.get("created_at")
+        if at or result.get("quota_observed_at"):
+            pool.note_doubao_quota(row["account"], result, at)
+
+
+async def _read_chat_video(row: dict, delegation: doubao_threads.Delegation):
+    """后台取回与重启续查走同一只读路径。线程状态仅在该任务的轮询期间复用。"""
+    account, conv = row["account"], row["conversation_id"]
+    kwargs = ({"reference_count": _reference_count(row),
+               "duration": row.get("duration"), "ratio": row.get("ratio")}
+              if sites.is_doubao_model(row.get("model")) else {})
+    if row.get("delivery_policy"):
+        kwargs["delivery_policy"] = row["delivery_policy"]
+        kwargs["require_unwatermarked"] = bool(row.get("require_unwatermarked"))
+    if row.get("source_strategy") and _accepts_kwarg(pool.fetch_conversation_video, "source_strategy"):
+        kwargs["source_strategy"] = row["source_strategy"]
+    if row.get("source_strategy") and _accepts_kwarg(pool.fetch_conversation_video, "allow_source_fallback"):
+        kwargs["allow_source_fallback"] = bool(row.get("allow_source_fallback"))
+    if sites.is_doubao_model(row.get("model")) and _accepts_kwarg(pool.fetch_conversation_video, "expected_model"):
+        kwargs["expected_model"] = row["model"]
+    if row.get("doubao_download_vid") and _accepts_kwarg(pool.fetch_conversation_video, "expected_vid"):
+        kwargs["expected_vid"] = row["doubao_download_vid"]
+    if sites.is_doubao_model(row.get("model")) and _accepts_kwarg(pool.fetch_conversation_video, "delegation"):
+        if not delegation.receipt.report:
+            previous = doubao_receipts.latest(row)
+            delegation.receipt.restore(previous)
+            delegation.active |= bool(previous.get("delegated"))
+            delegation.confirmed |= bool(previous.get("confirmed"))
+            delegation.usage_models.update(delegation.receipt.models)
+        kwargs["delegation"] = delegation
+    try:
+        result = await asyncio.to_thread(pool.fetch_conversation_video, account, conv, **kwargs)
+    finally:
+        receipt = delegation.receipt
+        if receipt.report and receipt.report != receipt.previous:
+            store.record_doubao_receipt(row["id"], account, conv, receipt.report)
+            receipt.previous = receipt.report
+    _note_recovered_quota(row, result)
+    return result
+
+
+async def _recover_loop(task_id: str, delegation: doubao_threads.Delegation | None = None) -> None:
     """后台盯守一个超时任务的 dola 会话：出片就下载并把任务改成「完成」。只查询不提交。"""
     if task_id in RECOVERING:
         return
     RECOVERING.add(task_id)
+    delegation = delegation or doubao_threads.Delegation()
     try:
         initial = store.get(task_id) or {}
         if _is_work_task(initial):
@@ -749,19 +807,7 @@ async def _recover_loop(task_id: str) -> None:
             res = None
             if pool.egress_throttle_remaining(account) <= 0:   # 出口被限流时这一轮先不查
                 try:
-                    kwargs = ({"reference_count": _reference_count(row),
-                               "duration": row.get("duration"), "ratio": row.get("ratio")}
-                              if sites.is_doubao_model(row.get("model")) else {})
-                    if row.get("delivery_policy"):
-                        kwargs["delivery_policy"] = row["delivery_policy"]
-                        kwargs["require_unwatermarked"] = bool(row.get("require_unwatermarked"))
-                    if row.get("source_strategy") and _accepts_kwarg(pool.fetch_conversation_video, "source_strategy"):
-                        kwargs["source_strategy"] = row["source_strategy"]
-                    if row.get("source_strategy") and _accepts_kwarg(pool.fetch_conversation_video, "allow_source_fallback"):
-                        kwargs["allow_source_fallback"] = bool(row.get("allow_source_fallback"))
-                    if row.get("doubao_download_vid") and _accepts_kwarg(pool.fetch_conversation_video, "expected_vid"):
-                        kwargs["expected_vid"] = row["doubao_download_vid"]
-                    res = await asyncio.to_thread(pool.fetch_conversation_video, account, conv, **kwargs)
+                    res = await _read_chat_video(row, delegation)
                 except Exception as exc:  # noqa: BLE001 - 单次查询失败下一轮再试
                     from dola_pool.dialogue.generation_errors import OfficialDeliveryError
                     if isinstance(exc, OfficialDeliveryError):
@@ -773,7 +819,7 @@ async def _recover_loop(task_id: str) -> None:
                 async with lock:
                     fresh = store.get(task_id) or row
                     outcome = await _apply_recovered_delivery(task_id, fresh, res, from_refresh=False,
-                                                              stop_watch_state="gave_up" if res.get("validation_error") else "recovered")
+                                                              queue_note="", stop_watch_state="gave_up" if res.get("validation_error") else "recovered")
                 if outcome.get("identity_mismatch"):
                     store.update(task_id, error=failure_text.summarize(outcome["error"]), recover_state="gave_up")
                     print(f"[recover] {task_id} {outcome['label']}：{outcome['error']}", flush=True)
@@ -1032,6 +1078,7 @@ async def _resume_pure_conversation(row: dict) -> None:
     if task_id in RESUMING or task_id in RECOVERING:
         return
     RESUMING.add(task_id)
+    delegation = doubao_threads.Delegation()
     account, conv = row["account"], row["conversation_id"]
     duration = int(row.get("duration") or 0)
     now = time.time()
@@ -1046,24 +1093,14 @@ async def _resume_pure_conversation(row: dict) -> None:
             if time.time() > until:
                 err = "服务重启后接着等 dola 原会话，等到出片时限仍未出片（等待出片超时）"
                 store.update(task_id, status="failed", error=err, finished_at=time.time())
-                _maybe_start_recovery(task_id, TimeoutError(err))
+                timeout = TimeoutError(err)
+                timeout.delegation = delegation
+                _maybe_start_recovery(task_id, timeout)
                 return
             res = None
             if pool.egress_throttle_remaining(account) <= 0:   # 出口被限流时这一轮先不查
                 try:
-                    kwargs = ({"reference_count": _reference_count(row),
-                               "duration": row.get("duration"), "ratio": row.get("ratio")}
-                              if sites.is_doubao_model(row.get("model")) else {})
-                    if row.get("delivery_policy"):
-                        kwargs["delivery_policy"] = row["delivery_policy"]
-                        kwargs["require_unwatermarked"] = bool(row.get("require_unwatermarked"))
-                    if row.get("source_strategy") and _accepts_kwarg(pool.fetch_conversation_video, "source_strategy"):
-                        kwargs["source_strategy"] = row["source_strategy"]
-                    if row.get("source_strategy") and _accepts_kwarg(pool.fetch_conversation_video, "allow_source_fallback"):
-                        kwargs["allow_source_fallback"] = bool(row.get("allow_source_fallback"))
-                    if row.get("doubao_download_vid") and _accepts_kwarg(pool.fetch_conversation_video, "expected_vid"):
-                        kwargs["expected_vid"] = row["doubao_download_vid"]
-                    res = await asyncio.to_thread(pool.fetch_conversation_video, account, conv, **kwargs)
+                    res = await _read_chat_video(row, delegation)
                 except Exception as exc:  # noqa: BLE001 - 单次查询失败下一轮再试
                     from dola_pool.dialogue.generation_errors import OfficialDeliveryError
                     if isinstance(exc, OfficialDeliveryError):
@@ -1115,6 +1152,15 @@ def _requeue_interrupted(task_id: str) -> None:
 async def _resume_task(row: dict):
     task_id = row["id"]
     account = row.get("account")
+    if task_id.startswith(doubao_plan.PREFIX):
+        if TEST_JOBS.get(task_id, {}).get("status") == "running":
+            return
+        if account and row.get("conversation_id"):
+            await _resume_pure_conversation(row)
+        else:
+            store.update(task_id, status="failed", finished_at=time.time(),
+                         error="对照测试中断，缺少账号或会话记录，未重新提交")
+        return
     pair = _pair_state(row)
     if pair.get("first") and not pair.get("pending") and not pair.get("active"):
         await _run_task(task_id, row["model"], row["prompt"],
@@ -1370,6 +1416,8 @@ def _watchdog_plan() -> list[dict]:
     actions: list[dict] = []
     for row in info["stuck"] + info["orphans"]:
         task_id = row["id"]
+        if task_id.startswith(doubao_plan.PREFIX) and TEST_JOBS.get(task_id, {}).get("status") == "running":
+            continue
         if task_id in failed_ids:
             continue
         if task_id in WATCHDOG_DISPATCHED:
@@ -2896,8 +2944,12 @@ async def get_video(task_id: str, authorization: str | None = Header(default=Non
     if not row:
         raise HTTPException(404, "task not found")
     status, video_url, video_url_hd = _client_video(row)
+    binding = (doubao_receipts.latest(row).get("binding")
+               if status == "completed" and row["model"] == doubao_receipts.FAST_ID else None)
     return TaskResponse(
         id=row["id"], status=status, model=row["model"],
+        reference_binding=binding if binding in ("verified", "unknown") else None,
+        failure_stage=doubao_receipts.failure_stage(row),
         prompt=row["prompt"], video_url=video_url, error=row["error"], videos=_task_videos(row) or None,
         **upstream_error.public_fields(row),
         progress=_progress_payload(status=status, created_at=row["created_at"],
@@ -3959,17 +4011,45 @@ async def admin_test_generate(name: str, body: TestGenRequest,
         raise HTTPException(422, str(exc)) from exc
     if resolved_policy == "link_only":
         _validate_link_only_request(body.model, body.duration, execution_mode, body.video_count)
-    if not body.force:
+    trial = body.doubao_strategy != "default"
+    if trial:
+        if (pool.site_of(name) != sites.DOUBAO or body.execution_mode != "chat" or execution_mode != "chat"
+                or body.video_count != 1 or not body.trial_id or not body.prompt.strip()):
+            raise HTTPException(422, "对照测试需要豆包普通账号、chat、单条视频、分镜和 trial_id")
+        try:
+            doubao_plan.validate(body.doubao_strategy, body.model, body.duration, body.ratio, len(body.reference_images))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    elif body.trial_id:
+        raise HTTPException(422, "trial_id 仅供对照测试使用")
+    if trial or not body.force:
         warnings = pool.test_generate_warnings(name, body.model, body.duration, execution_mode=execution_mode)
         if warnings:
+            if trial:
+                raise HTTPException(409, "对照测试未提交，请先处理账号提示。" + "；".join(warnings))
             # 前端认 TEST_GEN_WARN: 前缀，弹确认框列出原因，确认后带 force=true 重发
             raise HTTPException(409, "TEST_GEN_WARN:" + "\n".join(warnings))
+    task_id = doubao_plan.PREFIX + body.trial_id if trial else "test_" + uuid.uuid4().hex
     try:
         references = await validate_reference_urls(body.reference_images)
-        references = await asyncio.to_thread(materialize_data_urls, references)
+        if trial:
+            if any(not url.lower().startswith(("http://", "https://", "data:image/")) for url in references):
+                raise ValueError("对照测试仅支持公开 URL 或上传的图片")
+            if len(references) != len(body.reference_images):
+                raise ValueError("对照测试包含重复参考图，未提交")
+            if task_id in TEST_JOBS or store.get(task_id):
+                raise HTTPException(409, f"该测试已提交，请查询原任务 {task_id}")
+            if any(j.get("account") == name and j.get("status") == "running" for j in TEST_JOBS.values()):
+                raise HTTPException(409, "该账号已有测试在运行，请先核对原任务")
+            # 在异步落盘前占位，避免同一表单连点启动两个任务。
+            TEST_JOBS[task_id] = {"status": "running", "account": name}
+        try:
+            references = await asyncio.to_thread(materialize_data_urls, references)
+        finally:
+            if trial:
+                TEST_JOBS.pop(task_id, None)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    task_id = "test_" + uuid.uuid4().hex
     TEST_JOBS[task_id] = {
         "account": name,
         "prompt": body.prompt,
@@ -3982,6 +4062,7 @@ async def admin_test_generate(name: str, body: TestGenRequest,
         "require_unwatermarked": resolved_req_unwm,
         "source_strategy": resolved_src_strategy,
         "allow_source_fallback": resolved_allow_fb,
+        **({"doubao_strategy": body.doubao_strategy} if trial else {}),
         "status": "running",
         "started_at": time.time(),
         "result": None,
@@ -3991,7 +4072,8 @@ async def admin_test_generate(name: str, body: TestGenRequest,
         task_id, name, body.prompt, body.ratio, body.duration, body.model, execution_mode, body.video_count,
         references, delivery_policy=resolved_policy, require_unwatermarked=resolved_req_unwm,
         source_strategy=resolved_src_strategy or None,
-        allow_source_fallback=(resolved_allow_fb if resolved_src_strategy else None)))
+        allow_source_fallback=(resolved_allow_fb if resolved_src_strategy else None),
+        **({"doubao_strategy": body.doubao_strategy} if trial else {})))
     return {
         "task_id": task_id, "account": name, "delivery_policy": resolved_policy,
         "source_strategy": resolved_src_strategy or None,
@@ -4005,8 +4087,12 @@ async def _run_test_generate(task_id: str, name: str, prompt: str,
                              delivery_policy: str | None = None,
                              require_unwatermarked: bool | None = None,
                              source_strategy: str | None = None,
-                             allow_source_fallback: bool | None = None) -> None:
+                             allow_source_fallback: bool | None = None,
+                             doubao_strategy: str = "default") -> None:
     reference_root = None
+    trial = doubao_strategy != "default"
+    created = False
+    attempt = {}
     try:
         # 测试生成同样消耗账号额度，因此写入正式任务库，便于在任务列表追踪结果。
         store.create(task_id, model, prompt, ratio, duration, account=name, execution_mode=execution_mode, video_count=video_count,
@@ -4015,9 +4101,12 @@ async def _run_test_generate(task_id: str, name: str, prompt: str,
                      require_unwatermarked=1 if require_unwatermarked else 0,
                      source_strategy=source_strategy or "",
                      allow_source_fallback=1 if allow_source_fallback else 0)
+        created = True
         started = time.time()
         attempt = {"account": name, "attempt": 1, "started_at": started,
                    "stage": "准备生成", "outcome": "running", "stages": []}
+        if trial:
+            attempt.update(doubao_strategy=doubao_strategy, strategy_version=1)
         def save_attempt():
             store.update(task_id, attempt_history=json.dumps([attempt], ensure_ascii=False))
         store.update(task_id, status="processing", started_at=started,
@@ -4026,17 +4115,29 @@ async def _run_test_generate(task_id: str, name: str, prompt: str,
         save_attempt()
         def on_conversation_id(account, conversation_id, deadline_at):
             attempt["conversation_id"] = conversation_id
-            save_attempt()
+            if trial:
+                attempt["conversation_at"] = time.time()
+                attempt["doubao_receipt"] = {"trial": {"strategy": doubao_strategy, "version": 1,
+                                                      "conversation_at": attempt["conversation_at"]}}
             store.update(task_id, conversation_id=conversation_id, deadline_at=deadline_at,
+                         attempt_history=json.dumps([attempt], ensure_ascii=False),
                          queue_note="已取得上游会话，正在查询视频结果", last_poll_at=time.time())
-        def on_poll(now, note=None, wait_seconds=None, progress=None):
+        def on_poll(now, note=None, wait_seconds=None, progress=None, doubao_receipt=None):
+            if doubao_receipt:
+                attempt["doubao_receipt"] = doubao_receipt
+                save_attempt()
+                if trial and doubao_receipt.get("trial", {}).get("intent_at") and not doubao_receipt.get("confirmed"):
+                    row = store.get(task_id) or {}
+                    if (row.get("status") != "processing" or row.get("account") != name
+                            or not row.get("conversation_id") or doubao_receipts.latest(row) != doubao_receipt):
+                        raise RuntimeError("测试任务状态变化或确认意图未写入，未回复")
             fields = {"last_poll_at": now}
             if progress:
                 store.set_queue_note(task_id, progress)
                 if attempt["stage"] != progress:
                     attempt["stage"] = redact_error(progress)[:240]
                     attempt["stages"].append({"at": now, "stage": attempt["stage"]})
-                    attempt["stages"] = attempt["stages"][-12:]
+                    attempt["stages"] = attempt["stages"][-40:]
                     save_attempt()
             if note:
                 fields["upstream_note"] = note
@@ -4045,11 +4146,19 @@ async def _run_test_generate(task_id: str, name: str, prompt: str,
             store.update(task_id, **fields)
 
         reference_root, reference_paths = await download_reference_images(reference_images or [], task_id)
+        if trial:
+            if len(reference_paths) != len(reference_images or []):
+                raise ValueError("参考图下载数量不符，未提交")
+            attempt["input_group"] = await asyncio.to_thread(
+                doubao_plan.input_group, prompt, duration, ratio, reference_paths)
+            save_attempt()
         if reference_paths:
             thumbs = await asyncio.to_thread(save_reference_thumbnails, reference_paths, task_id)
             if thumbs:
                 store.update(task_id, reference_thumbs=json.dumps(thumbs))
         extra_delivery = {}
+        if trial:
+            extra_delivery["doubao_strategy"] = doubao_strategy
         if delivery_policy and _accepts_kwarg(pool.test_generate, "delivery_policy"):
             extra_delivery["delivery_policy"] = delivery_policy
         if require_unwatermarked is not None and _accepts_kwarg(pool.test_generate, "require_unwatermarked"):
@@ -4066,7 +4175,6 @@ async def _run_test_generate(task_id: str, name: str, prompt: str,
             result["videos"] = [{**item, "video_url": f"{config.PUBLIC_BASE}/videos/{Path(item['local_path']).name}"}
                                 for item in result["videos"]]
         TEST_JOBS[task_id]["result"] = _sanitize_test_job({"result": result})["result"]
-        TEST_JOBS[task_id]["status"] = "done"
         err = result.get("error", "") if not result.get("ok") else ""
         attempt.update(outcome="completed" if result.get("ok") else "failed",
                        error=redact_error(err), finished_at=time.time())
@@ -4131,10 +4239,16 @@ async def _run_test_generate(task_id: str, name: str, prompt: str,
                          **upstream_error.failure_fields(result), finished_at=time.time())
             if result.get("recoverable"):
                 _maybe_start_recovery(task_id, TimeoutError(err))
+        TEST_JOBS[task_id]["status"] = "done"
     except Exception as exc:
         TEST_JOBS[task_id]["status"] = "failed"
         TEST_JOBS[task_id]["error"] = failure_text.summarize(str(exc), limit=600)
+        if not created:
+            return
         try:
+            if trial and attempt:
+                attempt.update(outcome="failed", error=TEST_JOBS[task_id]["error"], finished_at=time.time())
+                save_attempt()
             status = "风控" if _is_risk_error(str(exc)) else "failed"
             store.update(task_id, status=status, error=failure_text.summarize(str(exc)),
                          **upstream_error.failure_fields(exc), finished_at=time.time())
@@ -4144,9 +4258,10 @@ async def _run_test_generate(task_id: str, name: str, prompt: str,
         if reference_root:
             shutil.rmtree(reference_root, ignore_errors=True)
         # 失败的测试任务保留参考图，面板「重试生成」要复用；保留期清理时一起删
-        if (store.get(task_id) or {}).get("status") != "failed":
+        if trial or (store.get(task_id) or {}).get("status") != "failed":
             cleanup_local_references(reference_images or [])
-            store.update(task_id, reference_images="[]")
+            if created:
+                store.update(task_id, reference_images="[]")
 
 
 def _is_risk_error(err: str) -> bool:
@@ -4168,6 +4283,10 @@ def _retry_block(row: dict) -> str:
         return "生图任务暂不支持从面板重试"
     if row.get("status") != "failed":
         return "只有失败的任务可以重试"
+    if doubao_receipts.latest(row).get("has_video"):
+        return "原会话已经出片，请核对原片及其模型和参考图回执，不重复生成"
+    if str(row.get("id") or "").startswith(doubao_plan.PREFIX):
+        return "对照测试只核对原会话，禁止按默认策略重新提交"
     if row.get("quota_claim_state") == "pending_reconcile":
         return "任务已出片且记账待对账，请先点击「完成对账」，不要重新提交生成以免重复扣费"
     if (row.get("delivery_status") in _DELIVERY_FAILED_STATES
@@ -4319,10 +4438,15 @@ async def admin_work_task_recover(task_id: str, x_admin_key: str | None = Header
                         fetch_kwargs["source_strategy"] = row["source_strategy"]
                     if row.get("source_strategy") and _accepts_kwarg(pool.fetch_conversation_video, "allow_source_fallback"):
                         fetch_kwargs["allow_source_fallback"] = bool(row.get("allow_source_fallback"))
+                    if sites.is_doubao_model(row.get("model")) and _accepts_kwarg(pool.fetch_conversation_video, "expected_model"):
+                        fetch_kwargs["expected_model"] = row["model"]
                     if vid and _accepts_kwarg(pool.fetch_conversation_video, "expected_vid"):
                         fetch_kwargs["expected_vid"] = vid
                     res = await asyncio.to_thread(
                         pool.fetch_conversation_video, account, row["conversation_id"], **fetch_kwargs)
+                    if res and res.get("doubao_receipt"):
+                        store.record_doubao_receipt(task_id, account, row["conversation_id"], res["doubao_receipt"])
+                    _note_recovered_quota(row, res)
                 except OfficialDeliveryError as exc:
                     _finish_official_delivery_failure(task_id, row, exc, stop_watch=False)
                     raise HTTPException(409, str(exc)) from exc
@@ -5059,7 +5183,13 @@ async def admin_tasks(limit: int | None = None, q: str = "", x_admin_key: str | 
         limit = max(config.PANEL_TASK_LIMIT, 200) if q.strip() else config.PANEL_TASK_LIMIT
     limit = min(max(limit, 1), 1000)
     tasks = store.search_tasks(q, limit) if q.strip() else store.recent_tasks(limit)
+    stats = store.fast_route_stats() if hasattr(store, "fast_route_stats") else {}
     for t in tasks:
+        if sites.is_doubao_model(t.get("model")) and t.get("task_type") != "image":
+            t["doubao_receipt"] = doubao_receipts.latest(t)
+            if t["model"] == doubao_receipts.FAST_ID:
+                t["failure_stage"] = doubao_receipts.failure_stage(t)
+                t["doubao_route_stats"] = stats.get(t.get("account"), {})
         # 任务列表显示实际账号所属站点。历史任务里模型名可能仍是 seedance-*，
         # 仅看模型前缀会把豆包 Cookie 任务误标成 dola。
         account = str(t.get("account") or "").strip()

@@ -70,11 +70,16 @@ class VideoSkillUnavailableError(UpstreamReplyError):
         super().__init__("视频技能未生效", reply, generation_started=False)
 
 
+def binding_review_only(error):
+    return str(error).startswith("参考图绑定待核验") and "; " not in str(error)
+
+
 class WorkVideoMismatchError(UpstreamReplyError):
     """工作模式已经产出视频，但实际时长或条数不符；保留成片，停止补做与换号。"""
     def __init__(self, reply, result):
         self.result = result
-        super().__init__("成片参数不符", reply, generation_started=True, allow_account_retry=False)
+        category = "成片待核验" if binding_review_only(reply) else "成片参数不符"
+        super().__init__(category, reply, generation_started=True, allow_account_retry=False)
 
 
 class OfficialDeliveryError(UpstreamReplyError):

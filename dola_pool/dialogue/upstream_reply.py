@@ -11,6 +11,17 @@ CONTENT_RE = re.compile(
     r'内容安全|安全策略|版权限制|涉及版权|content policy|copyrighted content|face not verified|unverified face|'
     r'copyright.{0,25}(?:infringement|violation|not allowed)|著作権.{0,20}(?:侵害|保護)|portrait protection|'
     r'(?:real people|real person).*(?:not supported|cannot)', re.I | re.S)
+# 豆包也会用自然语言解释拒稿。只在内容问题附近有拒绝或要求修改时命中，
+# 避免把「格式不符合规范」、一般能力限制或条件提示判为拒稿。
+_CONTENT_ISSUE = re.compile(
+    r'(?:内容|剧情|情节|脚本|剧本|提示词)(?:仍然|仍|存在)?'
+    r'(?:不符合(?:平台|社区|相关|内容|创作)*(?:规范|规定|准则)|不合规|涉嫌违规|违规)|'
+    r'(?:涉及|包含|含有|存在)[^，。！？；]{0,20}?不当(?:职场)?(?:剧情|情节|内容|暗示|关系)|'
+    r'请(?:你|您)?(?:更换|换成|改为)合规的?(?:创作)?(?:内容|剧情|脚本|提示词)|'
+    r'违反了?(?:平台|相关|内容|创作)+(?:规范|规定|准则)')
+_CONTENT_DECLINE = re.compile(
+    r'(?:不能|无法|没办法|没法|不支持|拒绝)[^，。！？；]{0,20}(?:生成|制作|创作)|'
+    r'请(?:你|您)?(?:修改|调整|更换|换个|换一)')
 MISSING_RE = re.compile(
     r'缺少(?:核心内容|提示词|参考图|必要信息)|请(?:先)?(?:提供|上传|输入).{0,12}(?:提示词|参考图片|主题)|'
     r'(?:please|need to)\s+(?:provide|upload|enter).{0,25}(?:prompt|reference image|subject)|'
@@ -28,9 +39,19 @@ FAILED_RE = re.compile(
 NETWORK_RE = re.compile(r'通信エラー|ネットワークエラー|network error|connection (?:failed|reset)|网络(?:错误|失败)', re.I)
 
 
+def _script_refused(text: str) -> bool:
+    # 同一条回复中，原因与拒绝语可能分段或顺序颠倒。限制距离，避免拼接长脚本中的无关语句。
+    value = re.sub(r'[\s*_]+', '', text)
+    value = re.sub(r'(?:如果|假如|若|没有|并未|[不未](?:涉及|包含|含有|存在|违反))[^，。！？；]*', '', value)
+    return any(_CONTENT_DECLINE.search(value, max(0, issue.start() - 80), issue.end() + 80)
+               for issue in _CONTENT_ISSUE.finditer(value))
+
+
 def reply_failure(text):
     """Return an explicit category; an acceptance phrase cannot override a refusal."""
-    for category, pattern in [('内容拒绝', CONTENT_RE), ('额度不足', QUOTA_RE),
+    if CONTENT_RE.search(text or '') or _script_refused(text or ''):
+        return '内容拒绝'
+    for category, pattern in [('额度不足', QUOTA_RE),
                               ('需要补充信息', MISSING_RE), ('网络失败', NETWORK_RE),
                               ('上游生成失败', FAILED_RE)]:
         if pattern.search(text or ''):
@@ -185,7 +206,7 @@ _RATIO_OPTION = re.compile(r'(?<![A-Za-z])([A-D])\s*[.．、)）]\s*(\d{1,2})\s*
 _RATIO_ASK = re.compile(r'アスペクト比|縦横比|比例|画面比|aspect ratio|which ratio|どちら|哪个|哪一个|选择|選んで|choose|select', re.I)
 _OTHER_OPTION = re.compile(r'(?<![A-Za-z])([A-D])\s*[.．、)）]\s*(?:その他|それ以外|其他|其它|other)', re.I)
 _PORTRAIT_WORDS = re.compile(r'竖幅|竖屏|竖版|竖构图|縦長|縦型|portrait|vertical', re.I)
-_LANDSCAPE_WORDS = re.compile(r'横幅|横屏|横版|横构图|横長|横型|landscape|horizontal', re.I)
+_LANDSCAPE_WORDS = re.compile(r'横幅(?!\s*(?:通知|提示|消息))|横屏|横版|横构图|横長|横型|landscape|horizontal', re.I)
 
 
 def prompt_ratio(prompt):

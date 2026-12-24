@@ -27,6 +27,9 @@ def normalize(value):
     if not isinstance(value, dict):
         return {}
     out = {}
+    reply_code = _number(value.get("reply_error_code"))
+    if reply_code and int(reply_code):
+        out["reply_error_code"] = reply_code
     code = _number(value.get("ai_creation_res_code"))
     if code is not None:
         out["ai_creation_res_code"] = code
@@ -65,7 +68,7 @@ def attach(error, diagnostic):
     """Enrich an existing exception without changing type or retry semantics."""
     diagnostic = normalize(diagnostic)
     if diagnostic:
-        error.upstream_error = diagnostic
+        error.upstream_error = {**diagnostic, **normalize(getattr(error, "upstream_error", None))}
     return error
 
 

@@ -119,6 +119,8 @@ def fake_pool():
     pool._locks = {}
     pool.semaphore = asyncio.Semaphore(1)
     pool.site_of = lambda _: "doubao"
+    pool._meta = lambda _: None
+    pool.egress_throttle_remaining = lambda _: 0
     pool.execution_mode_for = lambda *args: "auto"
     pool._duration_cost = lambda *args: 1
     pool._use_account = idle_account

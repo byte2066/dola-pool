@@ -170,7 +170,7 @@ def no_ai(monkeypatch):
     monkeypatch.setattr(dola_responder.DialogueResponder, "decide", never)
 
 
-@pytest.mark.parametrize("text", [AUTH_TEXT, "我将为你生成一条 15 秒、16:9 横屏的视频。\n" + AUTH_TEXT])
+@pytest.mark.parametrize("text", [AUTH_TEXT, "我将为你生成一条 5 秒、16:9 横屏的视频。\n" + AUTH_TEXT])
 def test_authorization_card_is_confirmed_like_the_web_button(monkeypatch, tmp_path, text):
     no_ai(monkeypatch)
     monkeypatch.setattr(doubao_gen.config, "DOUBAO_CONFIRM_MATERIAL_AUTH", True)
@@ -182,6 +182,17 @@ def test_authorization_card_is_confirmed_like_the_web_button(monkeypatch, tmp_pa
     assert all(m["message_status"] == 1 for m in sent["messages"])          # 隐藏消息，和网页按钮一致
     assert sent["ext"]["creation_btn_rely_info"] == RELY and sent["chat_ability"] == RAW_ABILITY
     assert "creation_btn_rely_info" not in dp.reply_payloads[0].get("ext", {})
+
+
+@pytest.mark.parametrize("prefix", ["我将为你生成一条 15 秒、16:9 横屏的视频。", "使用 Seedance 2.0 Fast"])
+def test_authorization_never_confirms_changed_parameters(monkeypatch, tmp_path, prefix):
+    from dola_pool.dialogue.generation_errors import UpstreamReplyError
+    no_ai(monkeypatch)
+    monkeypatch.setattr(doubao_gen.config, "DOUBAO_CONFIRM_MATERIAL_AUTH", True)
+    dp = with_raw_request(_FakeDP([(0, prefix + AUTH_TEXT, [CARD_BUTTON], AUTH_EXT)]))
+    with pytest.raises(UpstreamReplyError, match="参数不符") as error:
+        _gen(monkeypatch, tmp_path, dp)
+    assert not dp.replies and not error.value.allow_account_retry
 
 
 def authorization_failure(monkeypatch, tmp_path, script, *, enabled=True):

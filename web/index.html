@@ -3324,6 +3324,23 @@ function openTestGen(name){
       ${testGenDurationOptions(defaultModel,defaultDuration,workOnly?'work':'auto')}
     </select>
     <div id="tg_hint" class="tiny" style="margin-top:6px">${testGenHint(isDoubao?'doubao-seedance-2.0-mini':'seedance-2.0-fast',workOnly?'work':'auto')}</div>
+    ${noCount?`<div id="tg_trial" hidden>
+      <label>Fast 多图对照（仅本次）</label>
+      <select id="tg_strategy" style="width:100%" onchange="syncTestGenTrial()">
+        <option value="default" selected>关闭 · 沿用现有流程</option>
+        <option value="baseline">A · 分条，直接生成</option>
+        <option value="plan">B · 分条，先核对方案</option>
+        <option value="inline">C · 图文同条，先核对方案</option>
+        <option value="dialogue">D · 普通对话，图文同条</option>
+        <option value="dialogue_specs">D+ · 普通对话，确认时复述规格</option>
+      </select>
+      <div id="tg_materials" hidden>
+        <label>按分镜顺序选择至少两张原图</label>
+        <input type="file" id="tg_images" multiple accept="image/png,image/jpeg,image/webp" onchange="showTestGenImages()">
+        <div class="tiny" id="tg_order" style="overflow-wrap:anywhere"></div>
+        <div class="tiny" style="line-height:1.6;color:var(--sub)">每次只跑一组，消耗真实额度。仅在账号支持普通对话生成视频时选 D 或 D+。请核对图片顺序和素材使用权，按实际来源填写分镜。收到有效方案最多确认一次。</div>
+      </div>
+    </div>`:''}
     ${noCount?'':`<label>本次任务的视频条数</label>
     <select id="tg_count" disabled style="width:100%;padding:8px 12px;border:1px solid var(--line);border-radius:8px;font-size:13px">
       <option value="1">1 条</option>
@@ -3354,7 +3371,8 @@ function openTestGen(name){
 /** 测试生成的时长档位：seedance-2.0-fast 由后端下发（开了工作模式才有 15 秒）；其它模型保持原有选项。 */
 const TEST_GEN_DURATIONS={'seedance-2.0-fast':[5,10]};
 function testGenDurationOptions(model,current,mode='auto'){
-  const list=model.startsWith('doubao-')?(model.endsWith('2.5')?[5,10,15,30]:[5,10,15])
+  const list=model==='doubao-seedance-2.0-fast'&&mode==='chat'?Array.from({length:12},(_,i)=>i+4)
+    :model.startsWith('doubao-')?(model.endsWith('2.5')?[5,10,15,30]:[5,10,15])
     :mode==='work'?[5,10,15,30]
     :(TEST_GEN_DURATIONS[model]||[5,10,15,30]).filter(d=>!(mode==='chat'&&model==='seedance-2.0-fast'&&d===15));
   const pick=list.includes(Number(current))?Number(current):list[0];
@@ -3380,6 +3398,28 @@ function syncTestGenDurations(){
   sel.innerHTML=testGenDurationOptions(model,sel.value,mode?mode.value:modeValue);
   q('#tg_hint').innerHTML=testGenHint(model,mode?mode.value:modeValue);
   syncTestGenCount();
+  syncTestGenTrial();
+}
+function syncTestGenTrial(){
+  const area=q('#tg_trial');if(!area)return;
+  const strategy=q('#tg_strategy');
+  area.hidden=q('#tg_model').value!=='doubao-seedance-2.0-fast'||q('#tg_mode').value!=='chat';
+  if(area.hidden)strategy.value='default';
+  const box=q('#tg_materials');
+  box.hidden=strategy.value==='default';
+  if(box.hidden){q('#tg_images').value='';showTestGenImages();}
+}
+function showTestGenImages(){
+  const files=Array.from(q('#tg_images').files||[]);
+  q('#tg_order').textContent=files.map((file,i)=>'图'+(i+1)+' · '+file.name).join('　');
+}
+function readTestGenImage(file){
+  return new Promise((resolve,reject)=>{
+    const reader=new FileReader();
+    reader.onload=()=>resolve(reader.result);
+    reader.onerror=reader.onabort=()=>reject(new Error('原图读取失败，请重新选择'));
+    reader.readAsDataURL(file);
+  });
 }
 function syncTestGenCount(){
   const sel=q('#tg_count');if(!sel)return;
@@ -3387,6 +3427,9 @@ function syncTestGenCount(){
   if(sel.disabled)sel.value='1';
 }
 async function submitTestGen(name,force){
+  const btn=q('#tg_btn'),epoch=typeof dialogEpoch==='number'?dialogEpoch:null;
+  if(!btn||btn.disabled)return;
+  const current=()=>q('#tg_btn')===btn&&(epoch===null||dialogEpoch===epoch);
   const prompt=q('#tg_prompt').value.trim();
   if(!prompt){q('#tg_status').textContent='提示词必填';q('#tg_status').style.color='var(--red)';return;}
   const account=allAccounts.find(a=>a.name===name)||{};
@@ -3394,19 +3437,34 @@ async function submitTestGen(name,force){
   const mode=q('#tg_mode'),count=q('#tg_count'),dlv=q('#tg_delivery'),unwm=q('#tg_unwm');
   const body={prompt,model:q('#tg_model').value,duration:Number(q('#tg_duration').value),ratio:q('#tg_ratio').value,force:!!force,execution_mode:workOnly?'work':(mode?mode.value:'auto'),video_count:Number(count?count.value:1)};
   if(dlv&&dlv.value){body.delivery_policy=dlv.value;if(dlv.value==='link_only'&&unwm)body.require_unwatermarked=!!unwm.checked;}
-  q('#tg_btn').disabled=true;
+  btn.disabled=true;
   try{
+    const group=q('#tg_strategy')?.value;
+    if(group&&group!=='default'&&body.model==='doubao-seedance-2.0-fast'&&body.execution_mode==='chat'){
+      const images=Array.from(q('#tg_images').files||[]);
+      if(images.length<2)throw new Error('对照测试需要至少两张不同的参考图');
+      body.doubao_strategy=group;
+      btn.trialId ||= Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('');
+      body.trial_id=btn.trialId;
+      q('#tg_status').textContent='正在读取参考图…';
+      body.reference_images=await Promise.all(images.map(readTestGenImage));
+      if(!current())return;
+    }
     const r=await api('/api/admin/accounts/'+encodeURIComponent(name)+'/test-generate',{method:'POST',body});
-    q('#tg_status').textContent='已提交 '+r.task_id.slice(0,12)+'…，开始生成（可能需等待）';
+    if(!current())return;
+    q('#tg_status').textContent='已提交 '+r.task_id.slice(-12)+'…，等待创作回执（可能需等待）';
     q('#tg_status').style.color='var(--accent)';
     pollTestGen(r.task_id,name);
   }catch(e){
-    q('#tg_btn').disabled=false;
+    if(!current())return;
+    btn.disabled=false;
     // 服务端判定这个号现在测试大概率白撞（风控/限流暂停/出口被限流/没绑代理/额度不够）：确认后再强制发
     if(String(e.message).startsWith('TEST_GEN_WARN:')){
       const reasons=String(e.message).slice('TEST_GEN_WARN:'.length).split('\n').filter(Boolean);
       const msg=dialogText`测试生成会用 ${name} 真实出片、消耗真实额度。这个号现在：\n\n${reasons.map(r=>'• '+r).join('\n')}\n\n仍然要测试吗？`;
-      if(await confirm(msg))return submitTestGen(name,true);
+      const accepted=await confirm(msg);
+      if(!current())return;
+      if(accepted)return submitTestGen(name,true);
       q('#tg_status').textContent='已取消：'+reasons.join('；');q('#tg_status').style.color='var(--sub)';
       return;
     }
@@ -3415,6 +3473,14 @@ async function submitTestGen(name,force){
 }
 async function pollTestGen(taskId,name){
   stopTestGenPoll();
+  const btn=q('#tg_btn'),epoch=dialogEpoch;
+  const current=()=>epoch===dialogEpoch&&q('#tg_btn')===btn;
+  const finish=()=>{
+    if(taskId.startsWith('test_plan_')){
+      btn.textContent='本组已提交，另测请重新打开';
+    }else btn.disabled=false;
+    stopTestGenPoll();
+  };
   const apply=(j)=>{
     const box=q('#tg_status'); 
     if(!box)return;
@@ -3430,26 +3496,25 @@ async function pollTestGen(taskId,name){
         box.textContent='❌ 生成失败：'+(j.error||(j.result&&j.result.error)||'未知错误');
         box.style.color='var(--red)';
       }
-      q('#tg_btn').disabled=false;
-      stopTestGenPoll();
+      finish();
       refresh();
       return;
     }
     if(j.status==='failed'){
       box.textContent='❌ 任务失败：'+(j.error||'');
       box.style.color='var(--red)';
-      q('#tg_btn').disabled=false;
-      stopTestGenPoll();
+      finish();
       return;
     }
-    box.textContent='生成中…（账号 '+name+'）每 6s 刷新';
+    box.textContent=(j.doubao_strategy?'等待创作回执或成片':'生成中')+'…（账号 '+name+'）每 6s 刷新';
     box.style.color='var(--orange)';
   };
   const tick=async()=>{
-    try{const j=await api('/api/admin/test-gen/'+taskId);apply(j);}catch(e){ /* keep polling */ }
+    if(!current()){if(testGenPollTimer===timer)stopTestGenPoll();return;}
+    try{const j=await api('/api/admin/test-gen/'+taskId);if(current()&&testGenPollTimer===timer)apply(j);}catch(e){ /* keep polling */ }
   };
+  const timer=testGenPollTimer=setInterval(tick,6000);
   await tick();
-  testGenPollTimer=setInterval(tick,6000);
 }
 
 function openRenameAccount(name){
@@ -5080,6 +5145,28 @@ function upstreamNote(t){
   }
   return html;
 }
+function doubaoReceipt(t){
+  const r=t.doubao_receipt;
+  if(!r||!Object.keys(r).length)return '';
+  const n=Number(r.expected)||0,m=Number(r.matched)||0;
+  const labels={none:'无参考图',pending:'待回执 · '+n+' 张',
+    unknown:t.status==='completed'?'已出片 · 未提供逐图绑定明细，请核对画面':r.has_video?'已出片 · 原图绑定待核验，请勿重提':'待核验 · 未披露完整绑定',
+    verified:'已绑定 '+m+'/'+n,mismatch:'绑定不符 · 匹配 '+m+'/'+n,search:'检测到联网搜图'};
+  const bad=['search','mismatch'].includes(r.binding)
+    ||(String(t.model||'').endsWith('-fast')&&String(r.model||'').includes('Mini'));
+  const color=bad?'var(--red)':r.binding==='unknown'?'var(--warning)':'inherit';
+  const a=t.doubao_route_stats;
+  const title=a&&a.samples?'该账号近期 Fast 带图会话 '+a.samples+' 次，创作智能体接管 '+a.creator+
+    ' 次，image_to_video '+a.image+' 次，video_generation '+a.general_video+' 次，出片 '+a.videos+
+    ' 次，创作智能体原图核验通过 '+a.verified_creator+' 次':'仅显示本次上游回执，不用请求参数推断实际模型';
+  return '<div class="tiny note-line" translate="no" style="overflow-wrap:anywhere" title="'+esc(title)+'">'
+    +(r.trial?'<div>首轮　'+esc(r.trial.first_role||'待识别')+' · '
+      +(r.trial.reply_ack_at?'确认有回执':r.trial.intent_at?'确认结果待核对':'未发确认')+'</div>':'')
+    +'<div>智能体　'+esc(r.agent||'待回执')+(r.delegated?' · 后台委派':'')+'</div>'
+    +'<div>工具　'+esc(r.tool||'未见视频调用')+'</div>'
+    +'<div style="color:'+color+'">实际模型　'+esc(r.model||'未核实')+'</div>'
+    +'<div style="color:'+color+'">原图　'+esc(labels[r.binding]||'未知')+'</div></div>';
+}
 function attemptHistory(t){
   let rows=[];try{rows=JSON.parse(t.attempt_history||'[]');}catch(e){}
   if(!Array.isArray(rows)||!rows.length)return '';
@@ -5088,6 +5175,8 @@ function attemptHistory(t){
     +'<summary>尝试记录（'+rows.length+'）</summary>'
     +rows.map(r=>'<div style="margin:8px 0">'+noTr(r.account||'')+' · '+esc(r.stage||'准备生成')
       +' · '+fmtDur(Math.max(0,(r.finished_at||Date.now()/1000)-(r.started_at||Date.now()/1000)))
+      +(r.doubao_strategy?'<div>Fast 对照 '+esc(({baseline:'A',plan:'B',inline:'C',dialogue:'D',dialogue_specs:'D+'})[r.doubao_strategy]||'?')+' · v'+esc(r.strategy_version)+'</div>':'')
+      +doubaoReceipt({model:t.model,status:t.status,doubao_receipt:r.doubao_receipt})
       +(r.error?'<div style="color:var(--red)">'+noTr(r.error)+'</div>':'')
       +(r.stages||[]).map(s=>'<div>'+fmt(s.at)+' · '+esc(s.stage)+'</div>').join('')+'</div>').join('')+'</details>';
 }
@@ -5256,7 +5345,7 @@ async function loadTasks(){
     taskVideoCell(t),
     // 报错原文完整展示（含换行）：不再 slice(0,30)，上游「内容审核不合规 / 肖像保护 / 侵权」
     // 这类话术要能一眼看全。
-    retryOfNote(t)+queueNote(t)+recoverNote(t)+upstreamNote(t)+attemptHistory(t)+(t.error
+    retryOfNote(t)+queueNote(t)+recoverNote(t)+doubaoReceipt(t)+upstreamNote(t)+attemptHistory(t)+(t.error
       ?errBlock(t)
       :((t.recover_state||t.upstream_note||queueNote(t)||t.retry_of)?'':'<span class="tiny">—</span>'))
   ]);
