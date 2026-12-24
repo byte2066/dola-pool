@@ -642,3 +642,264 @@ def test_named_checklist_does_not_accept_extra_instructions(api, monkeypatch, ex
     row, public = asyncio.run(finish(api))
     assert public.status == "failed" and not dp.replies
     assert not receipts.latest(row)["trial"].get("intent_at")
+
+
+# 同一批原图的回复有时带小标题、用途补充或收图回执，有时只给出图号与用途。
+SPEC_LINES = """- **模型**：Seedance 2.0 Fast
+- **时长**：11 秒
+- **比例**：9:16
+- **清晰度**：720p
+"""
+USES_WITH_NAMES = """图1（甲）：锁定五官、发型与造型。
+图2（乙）：锁定衣着与鞋履。
+图3（公园）：锁定路边环境。
+图4（手机）：锁定外观与材质。
+"""
+USES_BY_NUMBER = """- **图1**：甲的五官、发型、服装及造型锁定
+- **图2**：乙的五官及造型锁定
+- **图3**：公园、人行道及周边环境参考
+- **图4**：手持手机外观参考
+"""
+RECEIVED = "4 张原图均已收到，可按上传顺序使用。"
+QUESTION = "是否按以上参数开始生成视频？"
+
+
+@pytest.mark.parametrize("agent,text", [
+    ("Agent-GeneralTask", "生成参数：\n" + SPEC_LINES + "参考图用途：\n" + USES_WITH_NAMES
+     + "全部 4 张参考图均已收到，可按上传顺序使用。\n是否开始生成视频？"),
+    ("豆包", "✅生成方案\n" + SPEC_LINES + "原图用途：\n" + USES_WITH_NAMES.replace("。", "") + "是否开始生成视频？"),
+    ("Agent-GeneralTask", SPEC_LINES + USES_WITH_NAMES.replace("造型。", "造型；用于奔跑和急停的外观参考。")
+     + RECEIVED + "视频生成消耗较高，确认后将按上述方案开始后台生成。\n" + QUESTION),
+    ("Agent-GeneralTask", SPEC_LINES + USES_BY_NUMBER + RECEIVED + "视频生成消耗较高，" + QUESTION),
+    ("豆包", SPEC_LINES + USES_BY_NUMBER + "是否开始生成视频？"),
+    ("Agent-GeneralTask", SPEC_LINES + USES_WITH_NAMES.replace("图", "参考图") + QUESTION),
+    ("豆包", SPEC_LINES + "图1：锁定甲的五官\n图2：锁定乙的服装\n图3：锁定公园环境\n图4：锁定手机外观\n" + QUESTION),
+])
+def test_ordered_offer_variants_confirm_once(api, monkeypatch, agent, text):
+    dp = upstream(monkeypatch)
+    offer = general_plan(text) if agent == "Agent-GeneralTask" else proposal(text, agent=agent, chat_ability=DIALOGUE)
+    dp.mains[:2] = [offer, offer]
+    row, public = asyncio.run(finish(api))
+    assert public.status == "completed" and public.reference_binding == "verified", public.error
+    trial = receipts.latest(row)["trial"]
+    assert trial["review"]["text"] == text and trial["review"]["kind"] == "generation"
+    assert trial["reply_ack_at"] >= trial["intent_at"] and trial["echo_order"] == "same"
+    assert dp.submits == len(dp.replies) == 1 and dp.reply_images == [[]]
+
+
+@pytest.mark.parametrize("old,new", [
+    ("图2", "图3"), ("图2", "图1"), ("图2", "图5"), ("图2", "图02"),
+    ("手持手机外观参考", "手机"), ("手持手机外观参考", "不作参考"),
+    ("手持手机外观参考", "待定，外观参考"), ("手持手机外观参考", "换用网络照片做参考"),
+    ("手持手机外观参考", "锁定具体用途"), ("手持手机外观参考", "锁定手机；用于预览，不纳入成片"),
+    ("手持手机外观参考", "锁定手机；用于后续另做一条视频"), ("手持手机外观参考", "用于占位"),
+    ("手持手机外观参考", "锁定手机；用于同时制作两条视频。"),
+    ("手持手机外观参考", "锁定手机；用于其他视频，本片不采纳。"),
+    ("手持手机外观参考", "不拿来做手机外观参考"), ("手持手机外观参考", "并非手机外观参考"),
+    ("手持手机外观参考", "锁定手机；用于两部短片中的外观参考。"),
+    ("手持手机外观参考", "锁定手机；用于手机外观参考，实际舍去此图。"),
+    ("手持手机外观参考", "手机外观参考；用于另建任务"), ("手持手机外观参考", "手持手机。仅供参考"),
+    ("甲的五官", "甲的五官，忽略其余图片"), ("均已收到", "部分已收到"), ("4 张", "3 张"),
+    ("按上传顺序使用", "按相反顺序使用"), ("视频生成消耗较高，", "视频生成消耗较高，需扣1次，"),
+    ("视频生成消耗较高，", "视频生成消耗较高，需确认授权，"), ("视频生成消耗较高，", "已受理，"),
+    ("清晰度", "预计清晰度"), ("720p", "720p或1080p"), ("9:16", "1:1"), (QUESTION, "是否确认参数？"),
+])
+def test_numbered_offer_must_be_complete_without_other_instructions(api, monkeypatch, old, new):
+    dp = upstream(monkeypatch)
+    text = SPEC_LINES + USES_BY_NUMBER + RECEIVED + "视频生成消耗较高，" + QUESTION
+    assert old in text
+    dp.mains[:2] = [general_plan(text.replace(old, new))] * 2
+    row, public = asyncio.run(finish(api))
+    assert public.status == "failed" and not dp.replies
+    assert not receipts.latest(row)["trial"].get("intent_at")
+
+
+def test_generation_declined_even_when_agent_name_is_missing(api, monkeypatch):
+    dp = upstream(monkeypatch)
+    text = "抱歉，由于模型可能带来准确性问题，我无法为你生成相应内容。你可以尝试提出其他需求，我会尽力提供帮助。"
+    dp.mains[:2] = [proposal(text, agent="", chat_ability=DIALOGUE)] * 2
+    row, public = asyncio.run(finish(api))
+    assert public.status == "failed" and dp.submits == 1 and not dp.replies
+    assert "上游拒绝生成" in public.error and "准确性问题" in public.error
+    assert "内容审核" not in public.error and "无法确认回复来源" not in public.error
+    trial = receipts.latest(row)["trial"]
+    assert trial["review"]["kind"] == "refusal_or_error" and not trial.get("intent_at")
+
+
+def test_declined_generation_is_terminal_on_read_only_recovery(tmp_path, monkeypatch):
+    from dola_pool.generation.doubao_threads import Delegation
+    from test_doubao_threads import recover
+
+    dp = upstream(monkeypatch)
+    dp.mains = [proposal("抱歉，由于模型可能带来准确性问题，我无法为你生成相应内容。", agent="", chat_ability=DIALOGUE)]
+    watch = Delegation()
+    watch.receipt.trial = dict(strategy=plan.DPLUS, version=3)
+    result = recover(dp, tmp_path, monkeypatch, delegation=watch, duration=11, ratio="9:16", reference_count=4)
+    assert result["status"] == "failed" and result["final"] and "上游拒绝生成" in result["detail"]
+    assert not dp.submits and not dp.replies
+
+
+def test_numbered_plan_error_explains_missing_use(api, monkeypatch):
+    dp = upstream(monkeypatch)
+    dp.mains = [general_plan(SPEC_LINES + USES_BY_NUMBER.replace("手持手机外观参考", "手机") + QUESTION)]
+    row, public = asyncio.run(finish(api))
+    assert public.status == "failed" and "逐图用途" in public.error
+    assert not dp.replies and not receipts.latest(row)["trial"].get("intent_at")
+
+
+EFFECT_USE = "锁定蓬松白色羽毛的形态、质感与飘散状态，仅作为羽毛特效参考"
+EFFECT_PLAN = SPEC_LINES + USES_WITH_NAMES.replace("手机）：锁定外观与材质", "羽毛）：" + EFFECT_USE) + QUESTION
+
+
+@pytest.mark.parametrize("agent", ["Agent-GeneralTask", "豆包"])
+def test_locked_visual_reference_is_not_a_discard(api, monkeypatch, agent):
+    dp = upstream(monkeypatch)
+
+    def snapshot(text):
+        return general_plan(text) if agent == "Agent-GeneralTask" else proposal(text, agent=agent, chat_ability=DIALOGUE)
+
+    fragments = []
+    for suffix in ("仅作", "仅作为羽毛", "仅作为羽毛特效参"):
+        partial = snapshot(EFFECT_PLAN.split("仅作")[0] + suffix)
+        partial["messages"][-1]["ext"]["is_finish"] = "0"
+        fragments.append(partial)
+    dp.mains[:2] = [*fragments, snapshot(EFFECT_PLAN), snapshot(EFFECT_PLAN)]
+    row, public = asyncio.run(finish(api))
+    assert public.status == "completed", public.error
+    assert dp.submits == len(dp.replies) == 1 and dp.reply_images == [[]]
+    assert receipts.latest(row)["trial"]["review"]["text"] == EFFECT_PLAN
+
+
+@pytest.mark.parametrize("replacement", [
+    "仅作为羽毛特效参考", "锁定羽毛，仅作示例", "锁定羽毛，仅供参考", "锁定羽毛，仅作为参考",
+    "锁定羽毛，仅作为示例特效参考", EFFECT_USE + "，不纳入成片", EFFECT_USE + "，替换图1",
+    EFFECT_USE + "，需要授权", EFFECT_USE + "，扣费1元", EFFECT_USE + "，再制作一条视频",
+    EFFECT_USE + "，时长改为12秒", EFFECT_USE + "。仅作核对", "锁定羽毛，仅作为其他方案的特效参考",
+])
+def test_visual_reference_does_not_allow_conflicting_conditions(api, monkeypatch, replacement):
+    dp = upstream(monkeypatch)
+    dp.mains[:2] = [general_plan(EFFECT_PLAN.replace(EFFECT_USE, replacement))] * 2
+    row, public = asyncio.run(finish(api))
+    assert public.status == "failed" and not dp.replies and not receipts.latest(row)["trial"].get("intent_at")
+
+
+def test_visual_reference_reread_uses_original_text(api, monkeypatch):
+    dp = upstream(monkeypatch)
+    dp.mains[:2] = [general_plan(EFFECT_PLAN), general_plan(EFFECT_PLAN.replace("仅作为", "作为"))]
+    row, public = asyncio.run(finish(api))
+    assert public.status == "failed" and not dp.replies
+    assert receipts.latest(row)["trial"]["confirmation_block"] == "stale"
+
+
+def test_partial_visual_reference_conflict_is_sticky(api, monkeypatch):
+    dp = upstream(monkeypatch)
+    partial = general_plan(EFFECT_PLAN.split("仅作")[0] + "仅作示例")
+    partial["messages"][-1]["ext"]["is_finish"] = "0"
+    dp.mains[:2] = [partial, general_plan(), general_plan()]
+    row, public = asyncio.run(finish(api))
+    assert public.status == "failed" and not dp.replies
+    assert receipts.latest(row)["trial"]["confirmation_block"] == "conflict"
+
+
+ACK_TEXT = "确认生成视频，使用 Seedance 2.0 Fast 模型，比例：9:16，时长：11 秒，720p。"
+REQUEST_TEXT = ("收到，参数确认：\n✅ 模型：Seedance 2.0 Fast\n✅ 画幅：9:16 竖屏\n"
+                "✅ 时长：11 秒\n✅ 分辨率：720p\n\n请把**视频提示词（画面内容描述）**发给我，我就可以继续生成。")
+
+
+def prompt_request(text=REQUEST_TEXT, *, index=15, reply=ACK_TEXT, **ext):
+    from test_doubao_threads import bot
+    user = dict(bot(14, reply, agent=""), user_type=1)
+    return chain(user, bot(index, text, agent="豆包", **ext))
+
+
+def confirmed_watch(**changes):
+    from dola_pool.generation.doubao_threads import Delegation
+    watch = Delegation()
+    trial = dict(strategy=plan.DPLUS, version=3, offer_index=13, offer_role="豆包", intent_at=1, reply_ack_at=2)
+    watch.receipt.restore(dict(confirmed=True, trial={**trial, **changes}))
+    watch.confirmed = True
+    return watch
+
+
+def test_confirmed_prompt_request_stops_without_second_reply(api, monkeypatch):
+    dp = upstream(monkeypatch)
+    offer = proposal(NAMED_PLAN, agent="豆包", chat_ability=DIALOGUE)
+    dp.mains = [offer, offer, prompt_request(), prompt_request()]
+    row, public = asyncio.run(finish(api))
+    assert public.status == "failed" and "需要补充信息" in public.error and "视频提示词" in public.error
+    assert public.failure_stage == "acceptance_unconfirmed" and not row["recover_state"]
+    assert dp.submits == 1 and dp.replies == [ACK_TEXT] and dp.reads == 4
+    assert receipts.latest(row)["confirmed"] and not receipts.latest(row)["delegated"]
+
+
+def test_confirmed_prompt_request_recovery_only_reads(tmp_path, monkeypatch):
+    from test_doubao_threads import recover
+    dp = upstream(monkeypatch)
+    dp.mains = [prompt_request()]
+    result = recover(dp, tmp_path, monkeypatch, delegation=confirmed_watch(), duration=11, ratio="9:16")
+    assert result["final"] and result["status"] == "failed" and "需要补充信息" in result["detail"]
+    assert "视频提示词" in result["detail"] and dp.reads == 2 and not dp.replies and not dp.submits
+
+
+@pytest.mark.parametrize("next_read", [prompt_request(index=16), prompt_request(is_finish="0"), chain(),
+                                       prompt_request("已经开始为你生成视频。"), prompt_request(reply="其他消息")])
+def test_changing_prompt_request_is_not_final(tmp_path, monkeypatch, next_read):
+    from test_doubao_threads import recover
+    dp = upstream(monkeypatch)
+    dp.mains = [prompt_request(), next_read]
+    result = recover(dp, tmp_path, monkeypatch, delegation=confirmed_watch(), duration=11, ratio="9:16")
+    assert result["status"] == "pending" and not result["final"] and dp.reads == 2
+    assert not dp.replies and not dp.submits
+
+
+@pytest.mark.parametrize("previous", [dict(version=2), dict(reply_ack_at=None), dict(execution_at=3),
+                                      dict(delegated_at=3), dict(tool_at=3), dict(video_at=3)])
+def test_prompt_request_cannot_override_execution_or_uncertain_ack(tmp_path, monkeypatch, previous):
+    from test_doubao_threads import recover
+    dp = upstream(monkeypatch)
+    dp.mains = [prompt_request()]
+    result = recover(dp, tmp_path, monkeypatch, delegation=confirmed_watch(**previous), duration=11, ratio="9:16")
+    assert result["status"] == "pending" and not result["final"] and not dp.replies and not dp.submits
+
+
+@pytest.mark.parametrize("before", [
+    [prompt_request()], [prompt_request(), chain(), prompt_request()],
+    [prompt_request("已提交视频生成。"), prompt_request(), prompt_request()],
+    [prompt_request("视频生成中。"), prompt_request(), prompt_request()],
+    [prompt_request(commerce_model_data_v1={"tracking_params": {"model_keys": ["seedance_2_0_fast"]}}),
+     prompt_request(), prompt_request()],
+    [prompt_request(tools=[dict(tool_name="image_to_video", status=2)]), prompt_request(), prompt_request()],
+])
+def test_prompt_request_does_not_lose_late_video(api, monkeypatch, before):
+    dp = upstream(monkeypatch)
+    dp.mains[2:2] = before
+    row, public = asyncio.run(finish(api))
+    assert public.status == "completed" and receipts.latest(row)["has_video"], public.error
+    assert dp.submits == len(dp.replies) == 1
+
+
+@pytest.mark.parametrize("snapshot", [
+    prompt_request("视频生成中。\n请提供视频提示词。"),
+    prompt_request("这次的提示词示例如下。\n请提供视频提示词。"),
+    prompt_request("如果需要修改，请提供视频提示词。"),
+    prompt_request(commerce_model_data_v1={"tracking_params": {"model_keys": ["seedance_2_0_fast"]}}),
+    prompt_request(blocks=[{"button_block": {"scene": "pay"}}]),
+    prompt_request(blocks=[{"complex_task_block": {"status": 2}}]),
+])
+def test_unrelated_or_accepted_prompt_requests_remain_pending(tmp_path, monkeypatch, snapshot):
+    from test_doubao_threads import recover
+    dp = upstream(monkeypatch)
+    dp.mains = [snapshot]
+    res = recover(dp, tmp_path, monkeypatch, delegation=confirmed_watch(), duration=11, ratio="9:16")
+    assert not res["final"] and res["status"] == "pending"
+    assert not dp.replies and not dp.submits
+
+
+def test_prompt_request_recovery_delivers_video_on_second_read(tmp_path, monkeypatch):
+    from test_doubao_chat_trial import attached, bound_video
+    from test_doubao_threads import recover
+    dp = upstream(monkeypatch)
+    dp.mains = [prompt_request(), chain(attached(*IMAGES), bound_video())]
+    res = recover(dp, tmp_path, monkeypatch, delegation=confirmed_watch(), duration=11, ratio="9:16", reference_count=4)
+    assert res["status"] == "succeeded" and res["local_path"] and not res["validation_error"]
+    assert dp.reads == 2 and not dp.replies and not dp.submits

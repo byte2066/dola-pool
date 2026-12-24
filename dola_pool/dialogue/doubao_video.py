@@ -271,31 +271,82 @@ _NAMED_USE_CONFLICT = re.compile(
     r"互换|倒序|逆序|反序|对调|颠倒|调序|重排|换序|反转顺序|顺序|倒着|反着|省略|不参与|不纳入|"
     r"弃图|仅作|仅供|只用|改成|改作|改做|改用|减至|增加至|绑定|首图|尾图|参考图|原图|素材|"
     r"纯文本|纯文字|文生|确认|提交|创建|启动|发起|执行|生成|任务|后台|排队|受理|渲染|模型|"
-    r"分辨率|清晰度|时长|比例|画幅|另需|额外|扣费|支付|购买|开通|授权|同意|许可|请先")
+    r"分辨率|清晰度|时长|比例|画幅|另需|额外|扣费|支付|购买|开通|授权|同意|许可|请先|"
+    r"待定|待选|可选|占位|预览|示例|具体用途|如果|需要|新增|另|仅|舍去|"
+    r"视频|影片|短片|成片|本片|作品|制作|创作|输出|[二两三四五六七八九十多\d]+(?:部|条|份)|"
+    r"不(?!锈钢)|未|无(?!袖)|并非|非用于|没|勿|别用|拒绝|禁止")
+
+_SPEC_TITLE = re.compile(r"✅?(?:视频)?(?:生成)?(?:方案|参数)[：:]?")
+_USAGE_TITLE = re.compile(r"(?:全部)?(?:原图|参考图)用途(?:（按上传顺序）)?[：:]?")
+_USAGE_LINE = re.compile(
+    r"图([1-9]\d?)(?:（[^（）()：:。！？?!；;]{1,40}）|\([^（）()：:。！？?!；;]{1,40}\))?[：:]"
+    r"([^。！？?!；;：:]{1,160})(?:[；;]用于([^。！？?!；;：:]{1,160}))?。?")
+_USAGE_DESCRIPTION = re.compile(
+    r"锁定.+|.+(?:造型|衣着|服饰|环境|场景|外观|材质|形态|效果)(?:锁定|参考)")
+_VISUAL_USES = ("特效参考", "外观参考", "造型参考", "材质参考", "形态参考", "环境参考")
+# 补充用途只接受镜头说明或并列的动作短语，不能跟随其他请求或独立分句。
+_SHOT_USE = re.compile(
+    r"[\u4e00-\u9fff0-9、·]{1,80}(?:外观参考|造型参考|环境参考|出镜|镜头|动作|姿态|特写|画面|表演)"
+    r"|(?:[\u4e00-\u9fff]{2,12}、){1,6}[\u4e00-\u9fff]{2,12}")
+
+
+def visual_use_for_review(line, *, partial=False):
+    """仅在独立图号已锁定具体对象时，区分该对象的视觉用途和弃图条件。"""
+    compact = re.sub(r"[\s*]+", "", line).lstrip("-•").removeprefix("参考")
+    row = _USAGE_LINE.fullmatch(compact)
+    if not row or row[3] or compact.count("仅") != 1:
+        return line
+    use = re.fullmatch(r"锁定(.+)[，,]仅作([\u4e00-\u9fff]{0,20})", row[2])
+    if not use or _USAGE_CONFLICT.search(compact) or _NAMED_USE_CONFLICT.search(compact.replace("仅", "")):
+        return line
+    locked, tail = use.groups()
+    # 对象可省略或复述已锁定的特征。未完成的行只允许这类短语的前缀。
+    partial = partial and not compact.endswith("。")
+    if tail.startswith("为"):
+        description = tail[1:]
+        for i in range(min(12, len(description)) + 1):
+            if description[:i] not in locked:
+                continue
+            suffix = description[i:]
+            if suffix in _VISUAL_USES or (partial and any(u.startswith(suffix) for u in _VISUAL_USES)):
+                return line.replace("仅", " ")
+    elif partial and not tail:
+        return line.replace("仅", " ")
+    return line
+
+
+def _ordered_use(line, number):
+    """图号必须独立且有可识别的用途。名称、句号和补充用途可选，整行仍须检查冲突。"""
+    line = line.removeprefix("参考")
+    row = _USAGE_LINE.fullmatch(line)
+    return (row is not None and row[1] == str(number) and _USAGE_DESCRIPTION.fullmatch(row[2]) is not None
+            and (row[3] is None or _SHOT_USE.fullmatch(row[3]) is not None)
+            and not _USAGE_CONFLICT.search(line) and not _NAMED_USE_CONFLICT.search(line))
 
 
 def named_checklist_issue(message, *, duration, ratio, attachments):
     """通用或普通助手的逐图清单。参数、用途和最后的启动询问各自独立核对。"""
     lines = [re.sub(r"[\s*]+", "", line).lstrip("-•") for line in message["text"].splitlines() if line.strip()]
-    if lines and lines[0] in ("✅方案", "生成参数", f"已核对，{attachments}张参考图均可用。"):
+    if lines and lines[0] == f"已核对，{attachments}张参考图均可用。":
+        lines.pop(0)
+    if lines and _SPEC_TITLE.fullmatch(lines[0]):
         lines.pop(0)
     fields = (r"模型[：:]Seedance2\.0Fast", rf"时长[：:]{duration}秒",
-              rf"(?:比例|画幅)[：:]{ratio}", r"(?:清晰度|输出规格)[：:]720p")
+              rf"(?:比例|画幅)[：:]{ratio}(?:竖屏|横屏)?", r"(?:清晰度|输出规格)[：:]720p")
     if not all(any(re.fullmatch(field, line, re.I) for line in lines[:4]) for field in fields):
         return "缺少本次视频的独立参数声明"
     lines = lines[4:]
-    if lines and lines[0] in ("全部原图用途（按上传顺序）", "原图用途："):
+    if lines and _USAGE_TITLE.fullmatch(lines[0]):
         lines.pop(0)
     if not attachments or len(lines) <= attachments:
         return "逐图用途或确认请求缺失"
     for i, line in enumerate(lines[:attachments], 1):
-        if (not re.fullmatch(rf"图{i}[（(][^（）()：:]{{1,40}}[）)][：:]锁定[^。！？?!；;]{{1,160}}", line)
-                or _USAGE_CONFLICT.search(line) or _NAMED_USE_CONFLICT.search(line)):
+        if not _ordered_use(line, i):
             return "逐图用途缺失、顺序错误或存在附加条件"
     # 不允许在图号清单前后夹入另一个任务、换图或改参指令。
     if not re.fullmatch(
-            rf"(?:{attachments}张原图均已收到(?:，可按顺序绑定|并可使用)。)?"
-            r"(?:视频生成消耗较高(?:，确认后将按上述方案开始后台生成)?。)?"
+            rf"(?:(?:全部)?{attachments}张(?:原图|参考图)均已收到(?:，可按(?:上传)?顺序(?:绑定|使用)|并可使用)。)?"
+            r"(?:视频生成消耗较高(?:[，,。]|，确认后将按上述方案开始后台生成。))?"
             r"是否(?:按(?:以上|上述)参数)?开始生成视频[？?]", "".join(lines[attachments:])):
         return "末句未明确请求本次生成，或存在额外条件"
     return _checklist_issue(message, duration=duration, ratio=ratio, attachments=attachments)
@@ -331,6 +382,9 @@ def _checklist_issue(message, *, duration, ratio, attachments):
     # 只接受独立的末句。单靠标题、开头的“请先确认”或含糊的“是否无误”不能启动。
     last = re.split(r"[。！？!?；;\n]+", text.rstrip("。！？!? \r\n"))[-1]
     last = re.sub(r"\s+", "", last).lstrip("-•")
+    if message["agent_name"] in ("Agent-GeneralTask", "豆包"):
+        # 清单末段已完整校验，普通消耗提示可能和启动询问在同一句中。
+        last = re.sub(r"^视频生成消耗较高[，,]", "", last)
     if _GENERATE_END.fullmatch(last):
         return ""
     if (_REVIEW_END.fullmatch(last)

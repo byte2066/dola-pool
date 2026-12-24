@@ -1550,7 +1550,7 @@ class BrowserPool:
     THROTTLE_REASON_PREFIX = "上游限流"
 
     def note_account_throttle(self, name: str, reason: str = "") -> int:
-        """该号吃到 710022002：放进【异常】组暂停派发（到期自动恢复），返回暂停秒数。
+        """上游限流后将该号放进【异常】组暂停派发（到期自动恢复），返回暂停秒数。
 
         出口级退避只管「同一 IP 别连着撞」；但线上见过直连和代理两个出口一起被拒，
         退避一结束又换同出口的下一个号去撞，任务一直循环。按号暂停后，被拒过的号
@@ -1577,7 +1577,7 @@ class BrowserPool:
             "UPDATE accounts_meta SET throttle_streak=?, throttle_last=? WHERE name=?",
             (streak, now, name))
         self._conn.commit()
-        until = time.strftime("%H:%M", time.localtime(now + seconds))
+        doubao = self.site_of(name) == sites.DOUBAO
         # 暂时不可用和 HTTP 错误也会进入退避，不给它们补写业务码。
         if re.search(r"(?<!\d)710022002(?!\d)", reason or ""):
             detail = "710022002 当前服务访问频繁"
@@ -1585,9 +1585,15 @@ class BrowserPool:
             detail = "HTTP 429"
         elif re.search(r"(?<!\d)710022004(?!\d)", reason or ""):
             detail = "710022004 上游拒绝提交"
+            # 豆包连续两次明确拒绝后，常规退避一小时仍有再次拒绝的记录。
+            # 多等一级，不增加实际失败计数，不改变其他错误和已配置的上限。
+            if (doubao and streak > 1 and m
+                    and str(m["abnormal_reason"] or "").startswith(f"{self.THROTTLE_REASON_PREFIX} 710022004 ")):
+                seconds = min(seconds * 2, cap)
         else:
             detail = "临时退避，未确认业务码"
-        recovery = "到期后重新检查" if self.site_of(name) == sites.DOUBAO else "探测通过可提前恢复"
+        until = time.strftime("%H:%M", time.localtime(now + seconds))
+        recovery = "到期后重新检查" if doubao else "探测通过可提前恢复"
         self._mark_abnormal(
             name, f"{self.THROTTLE_REASON_PREFIX} {detail}（连续第 {streak} 次）："
                   f"暂停 {_human_secs(seconds)}，{until} 自动恢复，{recovery}",

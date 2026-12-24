@@ -43,8 +43,11 @@ def prompt_for_plan(prompt, duration, ratio, count, *, v3=False):
         return (f"帮我生成一段视频：{prompt}\n\n"
                 f"生成参数：模型 {video.FAST}，尺寸 {ratio}，时长 {duration} 秒，720p。"
                 f"按上传顺序使用全部 {count} 张原参考图，逐图对应原分镜。\n\n"
-                "先给我一个方案，只需用简短文字列出模型、时长、比例、清晰度和全部原图的用途。"
-                "每个图号按顺序只列一次，省略表格和分镜复述。最后问我是否开始生成视频，等我确认后再生成。"
+                "请由视频创作智能体先给我一个方案，简短纯文字，每项独占一行。"
+                "前四行依次写模型、时长、比例、清晰度，字段名后加冒号。"
+                "接着逐图说明用途，每行以图号、冒号和“锁定”开头，写出该图对应的具体人物、场景或道具特征。"
+                "每个图号按顺序只列一次，省略表格和分镜复述。"
+                "最后单独问“是否开始生成视频？”，等我确认后再生成。"
                 "无法使用全部原图时，请说明缺哪张并停止。")
     return (f"请按下面的原分镜制作一条视频。\n{prompt}\n"
             f"使用 {video.FAST}，画幅 {ratio}，时长 {duration} 秒，720p。"
@@ -231,9 +234,16 @@ def checklist_for_review(message, duration):
     if message["agent_name"] in ("豆包", "Agent-GeneralTask"):
         # 数字串也会被画幅解析器当作比例。只对检查用副本做等长替换。
         text = message["text"]
-        if not (message["finished"] and message.get("confirmed_finish")):
+        streaming = not (message["finished"] and message.get("confirmed_finish"))
+        if streaming:
             # 流式文字可能恰好停在“镜头1/2/”。尾部尚未完成，完整消息仍须严格核对。
             text = re.sub(r"镜头[1-9]\d?(?:/[1-9]\d?)+(?:/|出)?\Z", "镜头", text)
+        if "仅" in text and message["resCode"] in ("", "0"):
+            lines = text.split("\n")
+            for i, line in enumerate(lines):
+                if "仅" in line:
+                    lines[i] = video.visual_use_for_review(line, partial=streaming and i == len(lines) - 1)
+            text = "\n".join(lines)
         result = {**message, "text": _shot_numbers(text)}
         if message.get("general_display") and message["text"]:
             result.update(text_only=True, other_block=False)
@@ -305,6 +315,13 @@ def direct_start(text):
         re.sub(r"[^\S\n]+|\*", "", text))
 
 
+def generation_declined(text):
+    """豆包可能未标明助手名称就直接拒绝。仅凭这句话不能判为内容审核或额度不足。"""
+    return bool(re.match(
+        r"^(?:抱歉[，,。])?(?:由于模型可能带来准确性问题[，,])?我无法为[你您]生成(?:相应内容|该视频|视频)(?:[。！!]|$)",
+        re.sub(r"[\s*]+", "", text)))
+
+
 def safety_kind(message):
     """仅用于 D+ v3。分型以明确证据为准，未知交互一律停下。"""
     text = re.sub(r"[\s*]+", "", message["text"])
@@ -349,6 +366,8 @@ def offer_issue(message, strategy, duration, ratio, count, version=None):
     v3 = dplus and version == 3
     if v3:
         message = checklist_for_review(message, duration)
+        if generation_declined(message["text"]):
+            return "上游拒绝生成"
     text = re.sub(r"[\s*]+", "", message["text"])
     if message["agent_name"] not in ("Agent-GeneralTask", "Agent-Creation", "豆包") or message["index"] <= 0:
         return "无法核实回复来源或序号"
@@ -369,7 +388,7 @@ def offer_issue(message, strategy, duration, ratio, count, version=None):
     uses_refs = re.search(r"(?:使用|采用|绑定|依据|按)[^。！？；]{0,18}(?:参考图|图片|原图|图1)", text)
     if (v3 and message["agent_name"] in ("Agent-GeneralTask", "豆包")
             and message["resCode"] in ("", "0")
-            and (message.get("general_display") or re.search(r"图\d+[（(]", text))):
+            and (message.get("general_display") or re.search(r"图\d+[（(：:]", text))):
         return video.named_checklist_issue(message, duration=duration, ratio=ratio, attachments=count)
     if dplus and message["resCode"] == CREATION_PREFLIGHT:
         locked = re.findall(r"图(\d+)[：:]?(?:用于|用作|作为|锁定|提供|确定)", text)

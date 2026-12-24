@@ -76,6 +76,51 @@ def test_initial_throttle_does_not_retry_or_disappear_on_login(tmp_path, monkeyp
     assert pool.egress_throttle_remaining("db1") > 0
 
 
+def test_repeated_submit_rejection_still_paused_after_one_hour_and_restart(tmp_path, monkeypatch):
+    b, pool = _pool(tmp_path, monkeypatch, dola=(), doubao=("db1",))
+    now = [g.time.time()]
+    monkeypatch.setattr(b.time, "time", lambda: now[0])
+    monkeypatch.setattr(g.config, "THROTTLE_ACCOUNT_COOLDOWN_SECONDS", 1800)
+    monkeypatch.setattr(g.config, "THROTTLE_ACCOUNT_COOLDOWN_MAX_SECONDS", 28800)
+    reason = str(g._submit_throttle("710022004"))
+    assert pool.note_account_throttle("db1", reason) == 1800
+    now[0] += 45 * 60
+    pool = b.BrowserPool(accounts_dir=pool.accounts_dir, db_path=g.config.POOL_DB_PATH)
+    assert pool.note_account_throttle("db1", reason) == 7200
+    now[0] += 68 * 60
+    pool._persist_probe("db1", {"ok": True, "status": "ok", "reason": "豆包登录有效"})
+    assert pool.list_accounts()[0]["group"] in pool.BLOCKED_GROUPS
+    pool._generate_effective = lambda *a, **kw: pytest.fail("连续拒绝后的暂停期内不应再提交")
+    result = _run(pool.test_generate("db1", "p", "9:16", 10, FAST))
+    assert not result["ok"] and "上游限流" in result["error"] and not pool.used_today("db1")
+    assert pool.note_account_throttle("db1", reason) == 52 * 60
+    assert pool._meta("db1")["throttle_streak"] == 2
+    now[0] += 53 * 60
+    assert pool.list_accounts()[0]["group"] not in pool.BLOCKED_GROUPS
+    for seconds in (14400, 28800, 28800):
+        assert pool.note_account_throttle("db1", reason) == seconds
+        now[0] += seconds + 1
+    now[0] += g.config.THROTTLE_ACCOUNT_STREAK_RESET_SECONDS
+    assert pool.note_account_throttle("db1", reason) == 1800
+
+
+@pytest.mark.parametrize("name,first,second,expected", [
+    ("db1", "710022004", "710022004", 3000),
+    ("db1", "HTTP 429", "710022004", 2000),
+    ("db1", "710022004", "710022002", 2000),
+    ("db1", "710022004", "17100220040", 2000),
+    ("acc1", "710022004", "710022004", 2000),
+])
+def test_extra_backoff_requires_consecutive_doubao_rejections(tmp_path, monkeypatch, name, first, second, expected):
+    b, pool = _pool(tmp_path, monkeypatch)
+    now = g.time.time()
+    monkeypatch.setattr(g.config, "THROTTLE_ACCOUNT_COOLDOWN_SECONDS", 1000)
+    monkeypatch.setattr(g.config, "THROTTLE_ACCOUNT_COOLDOWN_MAX_SECONDS", 3000)
+    assert pool.note_account_throttle(name, first) == 1000
+    monkeypatch.setattr(b.time, "time", lambda: now + 1100)
+    assert pool.note_account_throttle(name, second) == expected
+
+
 def test_classify_rejection_and_notification():
     from dola_pool.scheduling.browser_pool import classify_upstream_failure as classify
     assert classify("2191 提交失败: 710022004: rate limited") == "transient"
