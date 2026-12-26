@@ -64,12 +64,12 @@ def test_panel_session_is_private_and_logout_survives_restart(client, monkeypatc
     assert login.headers["x-frame-options"] == "DENY"
     headers = {"X-Admin-Key": login.json()["token"]}
     other = {"X-Admin-Key": client.post(path, json=body).json()["token"]}
-    assert client.get("/api/admin/users", headers=headers).json()["current_username"] == body["username"]
+    assert client.get("/api/admin/me", headers=headers).json()["role"] == "owner"
     assert client.post("/api/admin/logout", headers=headers).status_code == 200
-    assert client.get("/api/admin/users", headers=headers).status_code == 401
+    assert client.get("/api/admin/me", headers=headers).status_code == 401
     server.ADMIN_SESSIONS.clear()
-    assert client.get("/api/admin/users", headers=headers).status_code == 401
-    assert client.get("/api/admin/users", headers=other).status_code == 200
+    assert client.get("/api/admin/me", headers=headers).status_code == 401
+    assert client.get("/api/admin/me", headers=other).status_code == 200
 
 
 def test_previous_session_format_requires_new_login(client, monkeypatch):
@@ -78,7 +78,7 @@ def test_previous_session_format_requires_new_login(client, monkeypatch):
     with sqlite3.connect(user_store.DB_PATH) as conn:
         conn.execute("INSERT INTO admin_sessions VALUES (?, 'admin', 'owner', ?)",
                      (hashlib.sha256(old.encode()).hexdigest(), time.time() + 3600))
-    assert client.get("/api/admin/users", headers={"X-Admin-Key": old}).status_code == 401
+    assert client.get("/api/admin/me", headers={"X-Admin-Key": old}).status_code == 401
 
 
 def test_login_cooldown_is_scoped_and_expires(client, monkeypatch):

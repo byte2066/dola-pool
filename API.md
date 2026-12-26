@@ -723,10 +723,25 @@ dola 自 2026-10-12 起对 30 秒请求回「只支持 4～15 秒，按 15 秒�
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | POST | `/api/admin/login` | 登录取令牌 |
-| GET | `/api/admin/users` | 管理员列表 |
-| POST | `/api/admin/users` | 新建管理员（`username`/`password`/`role`） |
-| PATCH | `/api/admin/users/{username}` | 改密码/启停 |
-| DELETE | `/api/admin/users/{username}` | 删除管理员（`owner` 不可删） |
+| GET | `/api/admin/me` | 当前用户名、角色和员工权限 |
+| GET | `/api/admin/users` | 主管理员查看登录用户，子管理员仅查看本人 |
+| POST | `/api/admin/users` | 主管理员创建登录用户，员工传 `role=employee` 和可选的 `permissions` |
+| PATCH | `/api/admin/users/{username}` | 主管理员可修改用户名、密码、启停状态或员工权限。子管理员只能修改本人密码。员工调用返回 403 |
+| DELETE | `/api/admin/users/{username}` | 主管理员删除登录用户，不能删除主管理员 |
+
+#### 员工接口
+
+员工只能处理本人添加的豆包账号，不能调用常规后台管理接口。`permissions` 是完整的开关集合，`view` 和 `verify` 默认开启，`add`、`edit`、`delete` 默认关闭。所有操作均要求 `view`。权限变更后重新检查正在进行的登录。
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/api/admin/employee/accounts` | 返回本人的账号、进行中的登录任务及权限 |
+| PATCH | `/api/admin/employee/accounts/{name}` | 要求 `edit`，提交 `name` 和 `note` |
+| DELETE | `/api/admin/employee/accounts/{name}` | 要求 `delete`，提交与路径一致的 `confirm_name` |
+| POST | `/api/admin/employee/accounts/{name}/verify` | 要求 `verify`，返回的 `verified` 为真、假或无法确认时的 `null` |
+| POST | `/api/admin/employee/login` | 要求 `add`。提交 `name` 和 `method`（`phone` 或 `qr`），手机号方式还要提交 `phone` 和本人确认的 `terms_accepted`。重登原账号传 `relogin=true`，改为要求 `verify`。受理返回 202 和 `job_id`，无空位返回 409 |
+| GET | `/api/admin/employee/login/{job_id}` | 仅本人按对应权限读取进度、二维码或验证要求 |
+| POST | `/api/admin/employee/login/{job_id}` | 提交 `action`，取消用 `cancel`，刷新二维码用 `refresh`，回答验证用 `answer` 并传 `challenge_id` 和 `code` |
 
 ### A.2 账号管理
 
@@ -770,6 +785,8 @@ dola 自 2026-10-12 起对 30 秒请求回「只支持 4～15 秒，按 15 秒�
 管理任务的 `attempt_history` 增加实验组别、版本、输入关联标识、会话时间。尝试中的 `doubao_receipt.trial` 记录首个可识别角色、至多 32 项轮次及角色、确认意图和回执、委派、首次工具状态与原片观察时间。确认回执仅代表聊天请求得到应答。原图集合核验、实际模型和成片规格仍沿用既有校验。`echo_order` 对应用户附件回显，`listed_order` 只比较成片卡明确列出的原图标识顺序。可能为 `same`、`reordered`、`duplicate`、`different` 或 `unknown`，未披露时也可缺失。集合一致不能证明顺序或最终画面正确。
 
 ### A.3 代理管理
+
+豆包国内静态代理可通过 PATCH 设置 `auto_assign` 参与员工自动分配。列表返回 `account_count`、`reserved_count`、`remaining_slots` 和 `account_limit`。统一上限由运行参数 `DOUBAO_PROXY_ACCOUNT_LIMIT` 控制，默认每条记录 3 个账号。
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
@@ -819,6 +836,8 @@ dola 自 2026-10-12 起对 30 秒请求回「只支持 4～15 秒，按 15 秒�
 
 ### 账号 Cookie 导出与初始代理选择
 
+`POST /api/admin/accounts` 的 `name` 须为 1～32 个字符，支持汉字、英文字母、数字、下划线、短横线和中英文括号。例如 `13800000000(工作)` 和 `13800000000（工作）` 是两个不同的账号名。账号名会保存并用于目录和文件名。将它用作路径参数时请按 UTF-8 进行 URL 编码。单账号导出时，含中文的下载文件名通过 `Content-Disposition` 的 `filename*` 传递。
+
 `POST /api/admin/accounts/export-cookies`，请求头 `X-Admin-Key` 使用管理面板登录 token；客户 API Key 不可代替。请求体 `{"names":["acc1","acc2"]}`（1～500 项，去重后导出）。单账号返回 JSON 附件，多账号返回 ZIP，每账号一个 `<name>.json`，另含 `_export/manifest.json` 成功/失败清单。响应带 `Cache-Control: no-store, private`、`X-Exported-Accounts`、`X-Failed-Accounts`。账号不存在返回 404，全部不可导出返回 409；超过 32 MB 返回 409。Cookie 仅来自已保存快照，不是实时有效性检测，不含完整浏览器存储。
 
 `POST /api/admin/accounts` 新增可选 `proxy_id`，选择已有启用代理，在 Google 登录或 Cookie 验证前绑定。`POST /api/admin/accounts/import-cookies` 和 `/api/admin/accounts/import-accounts` 新增可选 `proxy_ids` 数组，去重后轮流分配给非重复的新账号。无选择时保持原行为；不存在/停用的代理在受理时拒绝，执行前也会复核。
@@ -829,7 +848,7 @@ dola 自 2026-10-12 起对 30 秒请求回「只支持 4～15 秒，按 15 秒�
 
 1. 向 `POST /api/admin/accounts` 提交 `name`、`site: "doubao"`、`login_method: "phone"`、字符串 `phone`（中国大陆 11 位手机号，可带 `+86`）及布尔值 `terms_accepted: true`。本人同意豆包用户协议、隐私政策和账号服务须知后才可申请短信。可选 `proxy_id` 须为国内静态代理。不接受密码、Cookie 或跳过验证。HTTP 202 表示已排队，短信是否送达以手机为准。
 2. 轮询 `GET /api/admin/jobs`。当该账号出现 `challenge.kind: "code"`，将 `challenge.id` 作为 `challenge_id`，连同字符串 `code` 提交至 `POST /api/admin/jobs/{name}/login-answer`。保留前导零。`challenge.code_length` 缺省时为 6，值为 `null` 时以短信中的 4 至 6 位数字为准。过期、重复或不匹配的回答返回 409。
-3. 继续查询任务直到结束。官网登录成功后，按豆包扫码登录的方式保存登录态并在线验证，账号来源为 `cookie`，登录环境记录为 `phone`。若 `verified` 为 `false`，请到账号列表重新验证。手机号和验证码不写入任务记录或凭据库。
+3. 继续查询任务直到结束。官网登录成功后，按豆包扫码登录的方式保存登录态并在线验证，账号来源为 `cookie`，登录环境记录为 `phone`。若 `verified` 为 `false`，请到账号列表重新验证。`phone` 和验证码字段不写入任务记录或凭据库。主动填入 `name` 的手机号会随账号名保存。
 
 登录窗口等待上限为 5 分钟。任务可取消时调用 `POST /api/admin/jobs/{name}/login-cancel`。系统不会自动重发短信，失败后需重新添加。
 

@@ -479,26 +479,28 @@ async def _wait_for_login(context, page=None, stage=None, *, on_qr=None, refresh
 
 
 async def doubao_login_flow(name: str, stage, *, on_qr=None, refresh_requested=None,
-                            diagnostics=None, invalidate_qr=None) -> list[dict]:
+                            diagnostics=None, invalidate_qr=None, relogin=False) -> list[dict]:
     qr_state: dict = {}
 
     def attach(page):
         _attach_qr_network_hooks(page, qr_state, diagnostics, invalidate_qr)
 
-    async with doubao_page(name, stage, method="扫码", on_page=attach) as (context, page):
+    async with doubao_page(name, stage, method="扫码", on_page=attach, **({"relogin": True} if relogin else {})) as (context, page):
         return await _wait_for_login(context, page, stage, on_qr=on_qr,
                                      refresh_requested=refresh_requested, qr_state=qr_state,
                                      invalidate_qr=invalidate_qr)
 
 
 @asynccontextmanager
-async def doubao_page(name: str, stage, *, method: str, on_page=None):
+async def doubao_page(name: str, stage, *, method: str, on_page=None, relogin=False):
     """复用独立窗口和代理，仅扫码登录监听二维码。浏览器错误不透传给面板。"""
-    if (Path("accounts") / name).exists():
+    if not relogin and (Path("accounts") / name).exists():
         raise DoubaoLoginError("账号资料目录已存在，请使用新的账号名")
     failure = "无法获取豆包登录代理，请检查账号代理配置和可用节点"
     try:
         proxy = await asyncio.to_thread(proxy_kwargs_for, name)
+        if relogin and not proxy:
+            raise DoubaoLoginError("原代理不可用，请联系管理员")
         failure = f"无法启动豆包{method}登录浏览器，请检查服务主机的 Chromium 安装及运行库"
         window_kwargs = {}
         try:

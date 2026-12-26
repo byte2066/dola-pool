@@ -3,6 +3,7 @@ import asyncio
 import json
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from fastapi import HTTPException
 
@@ -55,6 +56,38 @@ def test_reject_invalid_phone_requests_before_start(srv, bad):
     assert error.value.status_code == 400
     assert not srv.JOBS and not srv.LOGIN_TASKS
     srv.bind_selected_proxy.assert_not_called()
+
+
+@pytest.mark.parametrize("name", ["13800000000(验证码)", "13800000000（工作）", "中" * 32])
+def test_phone_account_name_survives_job_and_cleanup(srv, monkeypatch, name):
+    login = AsyncMock(side_effect=LoginTimeout("测试结束"))
+    monkeypatch.setattr(srv, "doubao_phone_flow", login)
+    monkeypatch.setattr(srv.cred_store, "delete", Mock())
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=srv.app),
+                                     base_url="http://test", headers={"X-Admin-Key": "test"}) as client:
+            response = await client.post("/api/admin/accounts", json=request(srv, name=name).model_dump())
+            assert response.status_code == 202
+            async with asyncio.timeout(3):
+                while name in srv.LOGIN_TASKS:
+                    await asyncio.sleep(0.005)
+            assert login.await_args.args[:2] == (name, "13800000000")
+            jobs = (await client.get("/api/admin/jobs")).json()["jobs"]
+            assert jobs[name]["status"] == "failed"
+            assert (await client.delete(f"/api/admin/jobs/{name}")).status_code == 200
+            srv.pool.delete_account.assert_called_once_with(name)
+            assert name not in srv.JOBS
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("name", ["", "中" * 33, "../备注", "号\\码", "名字\n", "号'码", "号 码"])
+def test_invalid_account_name_rejected_before_login(srv, name):
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(srv.admin_account_add(request(srv, name=name), "test"))
+    assert exc.value.status_code == 400 and "账号名" in exc.value.detail
+    assert not srv.JOBS and not srv.LOGIN_TASKS
 
 
 def test_phone_needs_admin_and_uses_same_display_requirements_as_qr(srv, monkeypatch):

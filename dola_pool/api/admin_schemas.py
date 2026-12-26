@@ -120,13 +120,23 @@ class AdminLogin(BaseModel):
     password: str
 
 
+class EmployeePermissions(BaseModel, extra="forbid", strict=True):
+    view: bool = True
+    add: bool = False
+    edit: bool = False
+    verify: bool = True
+    delete: bool = False
+
+
 class AdminUserCreate(BaseModel):
     username: str
     password: str
-    role: str = "admin"
+    role: Literal["owner", "admin", "employee"] = "admin"
+    permissions: EmployeePermissions | None = None
 
 
 class AdminUserUpdate(BaseModel):
+    permissions: EmployeePermissions | None = None
     username: str | None = None
     password: str | None = None
     enabled: bool | None = None
@@ -159,6 +169,7 @@ class ProxyCreate(BaseModel):
 
 
 class ProxyUpdate(BaseModel):
+    auto_assign: bool | None = None
     site_scope: Literal["dola", "doubao"] | None = None
     kdl: KdlPreset | None = None
     name: str | None = None

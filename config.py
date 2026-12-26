@@ -464,6 +464,7 @@ EGRESS_THROTTLE_ROTATE = os.getenv(
 # 没有任务总时限（deadline）的调用方，等出口恢复最多等多久（秒）。
 EGRESS_THROTTLE_MAX_WAIT_SECONDS = int(os.getenv("DOLA_EGRESS_THROTTLE_MAX_WAIT_SECONDS", "600"))
 # 面板提示：同一出口 IP 上的号超过这个数就标黄提醒（0 = 不提示）。
+DOUBAO_PROXY_ACCOUNT_LIMIT = 3  # 面板全局设置，每条国内静态代理的绑定上限
 EGRESS_SHARE_WARN = int(os.getenv("DOLA_EGRESS_SHARE_WARN", "3"))
 
 # 【异常】组的自动恢复时长（秒）：5 分钟无回执 / 连续失败 3 次 / profile 缺失时进组，

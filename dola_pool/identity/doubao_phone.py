@@ -172,10 +172,10 @@ async def _wait_for_result(context, page, control: LoginControl, interrupted: st
     raise DoubaoLoginError("豆包未确认登录，请重新添加或改用扫码登录")
 
 
-async def doubao_phone_flow(name: str, phone: str, control: LoginControl) -> list[dict]:
+async def doubao_phone_flow(name: str, phone: str, control: LoginControl, *, relogin=False) -> list[dict]:
     from patchright.async_api import Error as BrowserError, TimeoutError as BrowserTimeout
 
-    async with official.doubao_page(name, control.stage, method="手机号") as (context, page):
+    async with official.doubao_page(name, control.stage, method="手机号", **({"relogin": True} if relogin else {})) as (context, page):
         deadline = time.monotonic() + official.LOGIN_SECONDS
         await _request_sms(page, phone, control)
         length = await _wait_for_sms(page)

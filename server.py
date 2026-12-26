@@ -23,6 +23,8 @@ import uuid
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Literal
+from urllib.parse import quote
 
 import aiohttp
 from fastapi import FastAPI, Header, HTTPException, Request, Response
@@ -35,6 +37,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import config
 from dola_pool.identity import cred_store, user_store
+from dola_pool.identity.account_name import NAME_ERROR, NAME_RE
 from dola_pool.identity.add_account import add_account_flow
 from dola_pool.identity.apple_login import apple_login_flow
 from dola_pool.identity.login.interaction import LoginControl
@@ -53,6 +56,7 @@ from dola_pool.identity.user_store import list_users as user_list
 from dola_pool.identity.user_store import update_user as user_update
 from dola_pool.identity.user_store import verify_login as user_verify
 from dola_pool.api import openapi_docs
+from dola_pool.api.employee import employee_router
 from dola_pool.api.admin_schemas import (
     AccountAdd,
     AccountPatch,
@@ -60,6 +64,7 @@ from dola_pool.api.admin_schemas import (
     AdminLogin,
     AdminUserCreate,
     AdminUserUpdate,
+    EmployeePermissions,
     LoginAnswer,
     BatchAccountsBody,
     BatchIds,
@@ -269,7 +274,6 @@ ADMIN_SESSION_TTL = 12 * 3600
 LOGIN_FAILURES = LoginFailures()
 
 VIDEO_MAX_ATTEMPTS = config.VIDEO_MAX_ATTEMPTS  # 0 = 不限次数，在 TASK_DEADLINE 内持续换号
-NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 
 key_limiter = KeyConcurrencyLimiter()
@@ -324,7 +328,7 @@ def _auth(authorization):
     }
 
 
-def _admin_auth(x_admin_key: str | None):
+def _session_user(x_admin_key: str | None):
     if not x_admin_key:
         raise HTTPException(401, "请先登录")
     session = ADMIN_SESSIONS.get(x_admin_key)
@@ -337,9 +341,33 @@ def _admin_auth(x_admin_key: str | None):
         ADMIN_SESSIONS.pop(x_admin_key, None)
         raise HTTPException(401, "登录已过期，请重新登录")
     user = user_get(session.get("username", ""))
-    if not user or not user.get("enabled"):
+    if (not user or not user.get("enabled")
+            or (user.get("role") and user["role"] != session.get("role"))
+            or (user.get("role") == "employee" and not user_store.load_session(x_admin_key))):
         ADMIN_SESSIONS.pop(x_admin_key, None)
         raise HTTPException(401, "账号不可用，请重新登录")
+    return user
+
+
+def _admin_auth(x_admin_key: str | None):
+    # 旧管理接口默认拒绝员工，员工仅能使用明确开放的专用接口。
+    user = _session_user(x_admin_key)
+    if user.get("role") == "employee":
+        raise HTTPException(403, "无管理权限")
+    return user
+
+
+def _owner_auth(key):
+    user = _admin_auth(key)
+    if user["role"] != "owner":
+        raise HTTPException(403, "仅主管理员可以管理员工")
+    return user
+
+
+@app.get("/api/admin/me")
+async def panel_me(x_admin_key: str | None = Header(default=None)):
+    user = _session_user(x_admin_key)
+    return {k: user[k] for k in ("username", "role", "permissions") if k in user}
 
 
 # ===== 客户 API =====
@@ -1421,6 +1449,7 @@ async def resume_incomplete_tasks():
         print(f"[startup] 标记 {stale_claims} 条中断中的记账为待对账", flush=True)
     for problem in runtime_settings.apply_saved(store.get_setting(runtime_settings.STORE_KEY)):
         print(f"[startup] 面板运行参数有误，已用默认值：{problem}", flush=True)
+    proxy_store.recover_reservations(Path("accounts"))
     # 15 秒额度锁在号池库里；按任务记录补齐，升级前用过的号不必各撞一次上限
     work_since = time.time() - work_reply.WORK_QUOTA_SECONDS
     restored = pool.restore_work_quota(store.work_videos_since(work_since))
@@ -3676,7 +3705,7 @@ async def admin_login(body: AdminLogin, request: Request = None):
 
 @app.post("/api/admin/logout")
 async def admin_logout(x_admin_key: str | None = Header(default=None)):
-    _admin_auth(x_admin_key)
+    _session_user(x_admin_key)
     user_store.drop_session(x_admin_key)
     ADMIN_SESSIONS.pop(x_admin_key, None)
     return {"ok": True}
@@ -3867,6 +3896,8 @@ async def admin_account_rename(name: str, body: RenameAccount,
     _admin_auth(x_admin_key)
     if name not in pool.accounts:
         raise HTTPException(404, "account not found")
+    if any(JOBS.get(n, {}).get("status") == "running" for n in (name, body.new_name.strip())):
+        raise HTTPException(409, "账号正在登录，请稍后再改名")
     try:
         result = pool.rename_account(name, body.new_name)
     except FileNotFoundError as exc:
@@ -4868,7 +4899,7 @@ async def admin_export_cookies(body: CookieExportBody,
     _admin_auth(x_admin_key)
     names = list(dict.fromkeys(body.names))
     if any(not NAME_RE.fullmatch(name) for name in names):
-        raise HTTPException(400, "账号名不合法")
+        raise HTTPException(400, NAME_ERROR)
     if any(name not in pool.accounts for name in names):
         raise HTTPException(404, "所选账号不存在，请刷新列表")
     try:
@@ -4876,8 +4907,12 @@ async def admin_export_cookies(body: CookieExportBody,
             build_export, pool.accounts_dir, names, config.COOKIE_PROFILE_SUBDIR)
     except CookieExportError as exc:
         raise HTTPException(409, str(exc)) from None
+    # HTTP 头保留 ASCII。带中文的原文件名通过 UTF-8 的 filename* 传递。
+    disposition = f'attachment; filename="{filename}"' if filename.isascii() else (
+        "attachment; filename=\"account.json\"; filename*=UTF-8''" + quote(filename, safe="")
+    )
     return Response(content=content, media_type=media_type, headers={
-        "Content-Disposition": f'attachment; filename="{filename}"',
+        "Content-Disposition": disposition,
         "Cache-Control": "no-store, private", "Pragma": "no-cache",
         "X-Content-Type-Options": "nosniff",
         "X-Exported-Accounts": str(exported), "X-Failed-Accounts": str(failed),
@@ -5141,10 +5176,10 @@ async def admin_proxy_rotate_all(proxy_id: str,
 
 @app.get("/api/admin/users")
 async def admin_users(x_admin_key: str | None = Header(default=None)):
-    _admin_auth(x_admin_key)
+    user = _admin_auth(x_admin_key)
     session = ADMIN_SESSIONS.get(x_admin_key or "", {})
     return {
-        "users": user_list(),
+        "users": user_list() if user["role"] == "owner" else [user],
         "current_username": session.get("username"),
     }
 
@@ -5152,24 +5187,59 @@ async def admin_users(x_admin_key: str | None = Header(default=None)):
 @app.post("/api/admin/users")
 async def admin_user_create(body: AdminUserCreate,
                             x_admin_key: str | None = Header(default=None)):
-    _admin_auth(x_admin_key)
+    _owner_auth(x_admin_key)
+    permissions = None
+    if body.role == "employee":
+        if not NAME_RE.fullmatch(body.username):
+            raise HTTPException(422, NAME_ERROR)
+        permissions = (body.permissions or EmployeePermissions()).model_dump()
+    elif body.permissions is not None:
+        raise HTTPException(422, "仅员工账号可以配置员工权限")
     try:
         created = user_create(
-            body.username, body.password, role=body.role,
+            body.username, body.password, role=body.role, permissions=permissions,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"created": created}
 
 
+async def _revoke_employee_jobs(user, *, invalidate=False):
+    """收回权限后关闭交互中的登录，并阻止已在核验的结果被发布。"""
+    uid = user.get("employee_id")
+    if not uid:
+        return
+    permissions = user["permissions"]
+    service = _login_service()
+    for name, job in list(service.jobs.items()):
+        if (job.get("employee_id") != uid or job.get("status") != "running"
+                or service.jobs.get(name) is not job):
+            continue
+        action = "verify" if job["kind"] == "relogin" else "add"
+        if not invalidate and permissions.get("view") and permissions.get(action):
+            continue
+        job["revoked"] = True
+        if job.get("cancellable") and job.get("phase") != "initializing":
+            try:
+                await service.cancel(name)
+            except ValueError:
+                pass  # 结束或进入保存阶段时由登录流程再次检查权限。
+
+
 @app.patch("/api/admin/users/{username}")
 async def admin_user_update(username: str, body: AdminUserUpdate,
                             x_admin_key: str | None = Header(default=None)):
-    _admin_auth(x_admin_key)
+    actor = _admin_auth(x_admin_key)
+    if actor["role"] != "owner" and (
+            actor["username"] != username or body.model_fields_set != {"password"} or not body.password):
+        raise HTTPException(403, "仅允许修改本人密码")
+    if body.username is not None and not NAME_RE.fullmatch(body.username):
+        raise HTTPException(422, NAME_ERROR)
     try:
         updated = user_update(
             username,
             new_username=body.username,
+            permissions=body.permissions.model_dump() if body.permissions is not None else None,
             password=body.password,
             enabled=body.enabled,
         )
@@ -5183,6 +5253,8 @@ async def admin_user_update(username: str, body: AdminUserUpdate,
         for token, session in list(ADMIN_SESSIONS.items()):
             if session.get("username") == username and token != keep:
                 ADMIN_SESSIONS.pop(token, None)
+    await _revoke_employee_jobs(updated, invalidate=not updated.get("enabled") or updated.get("username") != username
+                                or bool(body.password and actor["username"] != username))
     return {"updated": updated}
 
 
@@ -5197,10 +5269,18 @@ async def admin_user_delete_batch(body: BatchUsers, x_admin_key: str | None = He
             skipped.append(f"{username}（当前登录）")
             continue
         try:
-            if not user_get(username):
+            target = user_get(username)
+            if not target:
                 skipped.append(f"{username}（不存在）")
                 continue
+            if target["role"] == "employee" and user_get(me)["role"] != "owner":
+                skipped.append("无员工管理权限")
+                continue
             user_delete(username)
+            await _revoke_employee_jobs(target, invalidate=True)
+            for key, session in list(ADMIN_SESSIONS.items()):
+                if session.get("username") == username:
+                    ADMIN_SESSIONS.pop(key, None)
             deleted.append(username)
         except ValueError as exc:
             skipped.append(f"{username}（{exc}）")
@@ -5210,15 +5290,20 @@ async def admin_user_delete_batch(body: BatchUsers, x_admin_key: str | None = He
 @app.delete("/api/admin/users/{username}")
 async def admin_user_delete(username: str,
                             x_admin_key: str | None = Header(default=None)):
-    _admin_auth(x_admin_key)
+    _owner_auth(x_admin_key)
     session = ADMIN_SESSIONS.get(x_admin_key or "", {})
     if session.get("username") == username:
         raise HTTPException(400, "不能删除当前登录的账号")
+    target = user_get(username)
     try:
         user_delete(username)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    user_store.drop_sessions(username)
+    if target:
+        await _revoke_employee_jobs(target, invalidate=True)
+    for key, active in list(ADMIN_SESSIONS.items()):
+        if active.get("username") == username:
+            ADMIN_SESSIONS.pop(key, None)
     return {"ok": True}
 
 
@@ -5290,8 +5375,8 @@ async def _cred_refresher_loop() -> None:
 @app.post("/api/admin/accounts", status_code=202)
 async def admin_account_add(body: AccountAdd, x_admin_key: str | None = Header(default=None)):
     _admin_auth(x_admin_key)
-    if not NAME_RE.match(body.name):
-        raise HTTPException(400, "invalid account name")
+    if not NAME_RE.fullmatch(body.name):
+        raise HTTPException(400, NAME_ERROR)
     if body.name in pool.accounts:
         raise HTTPException(409, "账号名已存在：" + body.name)
     if JOBS.get(body.name, {}).get("status") == "running":
@@ -5446,8 +5531,8 @@ async def admin_add_job_delete(name: str, x_admin_key: str | None = Header(defau
     """删除加号失败的记录，并清掉它留下的浏览器 profile、代理绑定、额度记录和保存的凭据。"""
     _admin_auth(x_admin_key)
     _failed_add_job(name)
-    if not NAME_RE.match(name):
-        raise HTTPException(400, "invalid account name")
+    if not NAME_RE.fullmatch(name):
+        raise HTTPException(400, NAME_ERROR)
     try:
         pool.delete_account(name)
     except RuntimeError as exc:
@@ -5741,6 +5826,9 @@ async def admin_key_delete(key: str, x_admin_key: str | None = Header(default=No
     store.delete_key(key)
     return {"ok": True}
 
+
+app.include_router(employee_router(_session_user, _login_service, _doubao_desktop_notice,
+                                   lambda: store.busy_account_ids()))
 
 # /docs 与 /openapi.json 只列调用接口（管理接口照常可用，只是不进文档）
 openapi_docs.install(app, APP_VERSION, request_models=(VideoGenRequest, ImageGenRequest))

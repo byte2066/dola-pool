@@ -5,9 +5,11 @@
 """
 import hashlib
 import hmac
+import json
 import os
 import sqlite3
 import time
+import uuid
 
 import config
 
@@ -18,6 +20,7 @@ DEFAULT_ADMIN_USER = "admin"
 def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS admin_users (
@@ -31,6 +34,15 @@ def _connect() -> sqlite3.Connection:
         )
         """
     )
+    # 独立编号随登录用户改名保留，删除后重建同名用户不会继承旧号。
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS employee_access (
+            employee_id TEXT PRIMARY KEY,
+            username TEXT NOT NULL UNIQUE REFERENCES admin_users(username)
+                ON UPDATE CASCADE ON DELETE CASCADE,
+            permissions TEXT NOT NULL
+        )
+    """)
     # 登录会话：只存令牌的 SHA-256。服务重启（比如面板一键更新）后登录不掉。
     conn.execute(
         """
@@ -106,11 +118,15 @@ def _hash_password(password: str, salt_hex: str) -> str:
     ).hex()
 
 
-def _safe(row: sqlite3.Row) -> dict:
+def _safe(row: sqlite3.Row, conn: sqlite3.Connection) -> dict:
     d = dict(row)
     d.pop("password_hash", None)
     d.pop("salt", None)
     d["enabled"] = bool(d.get("enabled"))
+    if d["role"] == "employee":
+        access = conn.execute("SELECT * FROM employee_access WHERE username=?", (d["username"],)).fetchone()
+        d["employee_id"] = access["employee_id"] if access else None
+        d["permissions"] = json.loads(access["permissions"]) if access else {}
     return d
 
 
@@ -152,7 +168,7 @@ def get_user(username: str) -> dict | None:
         row = conn.execute(
             "SELECT * FROM admin_users WHERE username=?", (username,)
         ).fetchone()
-        return _safe(row) if row else None
+        return _safe(row, conn) if row else None
     finally:
         conn.close()
 
@@ -172,7 +188,7 @@ def verify_login(username: str, password: str) -> dict | None:
         expected = _hash_password(password, row["salt"])
         if not hmac.compare_digest(expected, row["password_hash"]):
             return None
-        return _safe(row)
+        return _safe(row, conn)
     finally:
         conn.close()
 
@@ -183,18 +199,20 @@ def list_users() -> list[dict]:
         rows = conn.execute(
             "SELECT * FROM admin_users ORDER BY role DESC, username ASC"
         ).fetchall()
-        return [_safe(r) for r in rows]
+        return [_safe(r, conn) for r in rows]
     finally:
         conn.close()
 
 
-def create_user(username: str, password: str, role: str = "admin") -> dict:
+def create_user(username: str, password: str, role: str = "admin", *, permissions: dict | None = None) -> dict:
     username = (username or "").strip()
     if not username or not password:
         raise ValueError("用户名和密码不能为空")
     validate_password(password)
-    if role not in ("owner", "admin"):
-        role = "admin"
+    if role not in ("owner", "admin", "employee"):
+        raise ValueError("不支持的用户角色")
+    if role == "employee" and permissions is None:
+        raise ValueError("请配置员工权限")
     conn = _connect()
     try:
         if conn.execute(
@@ -209,6 +227,9 @@ def create_user(username: str, password: str, role: str = "admin") -> dict:
                VALUES (?,?,?,?,1,?,?)""",
             (username, _hash_password(password, salt), salt, role, now, now),
         )
+        if role == "employee":
+            conn.execute("INSERT INTO employee_access VALUES (?, ?, ?)",
+                         (uuid.uuid4().hex, username, json.dumps(permissions)))
         conn.commit()
     finally:
         conn.close()
@@ -217,7 +238,7 @@ def create_user(username: str, password: str, role: str = "admin") -> dict:
 
 def update_user(username: str, *, new_username: str | None = None,
                 password: str | None = None,
-                enabled: bool | None = None) -> dict:
+                enabled: bool | None = None, permissions: dict | None = None) -> dict:
     user = get_user(username)
     if not user:
         raise ValueError("用户不存在")
@@ -235,6 +256,11 @@ def update_user(username: str, *, new_username: str | None = None,
 
     conn = _connect()
     try:
+        if permissions is not None:
+            if user["role"] != "employee":
+                raise ValueError("仅员工账号可以配置员工权限")
+            conn.execute("UPDATE employee_access SET permissions=? WHERE username=?",
+                         (json.dumps(permissions), username))
         if new_username is not None and new_username.strip() != username:
             conn.execute(
                 "UPDATE admin_users SET username=? WHERE username=?",
@@ -266,6 +292,7 @@ def delete_user(username: str):
         raise ValueError("主管理员不允许删除")
     conn = _connect()
     try:
+        conn.execute("DELETE FROM admin_sessions WHERE username=?", (username,))
         conn.execute("DELETE FROM admin_users WHERE username=?", (username,))
         conn.commit()
     finally:

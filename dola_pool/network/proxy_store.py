@@ -35,6 +35,7 @@ from dola_pool.network.proxy_1024 import parse_white_api
 
 DB_PATH = Path(config.POOL_DB_PATH if hasattr(config, "POOL_DB_PATH") else "pool_usage.db")
 
+PUBLISH_MARKER = ".employee-publication"
 PROXY_MODES = ("static", "dynamic", "extract")
 # username 的拼装模板；{user} = 记录里的基础用户名，{session} = 本次 sticky session
 DEFAULT_SESSION_TEMPLATE = "{user}-{session}"
@@ -170,6 +171,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
     """给已有库补上动态代理需要的列（幂等）。"""
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(proxies)")}
     wanted = {
+        "auto_assign": "INTEGER NOT NULL DEFAULT 0",
         "site_scope": "TEXT NOT NULL DEFAULT 'dola'",
         "mode": "TEXT NOT NULL DEFAULT 'static'",
         "session_template": "TEXT DEFAULT ''",
@@ -186,6 +188,12 @@ def _migrate(conn: sqlite3.Connection) -> None:
     for name, ddl in wanted.items():
         if name not in cols:
             conn.execute(f"ALTER TABLE proxies ADD COLUMN {name} {ddl}")
+    bindings = {row["name"] for row in conn.execute("PRAGMA table_info(account_proxy)")}
+    if "reservation" not in bindings:
+        conn.execute("ALTER TABLE account_proxy ADD COLUMN reservation TEXT")
+    if "reservation_owner" not in bindings:
+        conn.execute("ALTER TABLE account_proxy ADD COLUMN reservation_owner TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_binding_proxy ON account_proxy(proxy_id)")
     scols = {row["name"] for row in conn.execute("PRAGMA table_info(proxy_sessions)")}
     if "node_id" not in scols:
         conn.execute("ALTER TABLE proxy_sessions ADD COLUMN node_id INTEGER DEFAULT 0")
@@ -230,11 +238,15 @@ def list_proxies() -> list[dict]:
         out = []
         for row in rows:
             item = _safe_dict(row)
-            used = conn.execute(
-                "SELECT COUNT(*) AS c FROM account_proxy WHERE proxy_id=?",
+            bound, reserved = conn.execute(
+                "SELECT COUNT(*) - COUNT(reservation), COUNT(reservation) FROM account_proxy WHERE proxy_id=?",
                 (row["id"],),
-            ).fetchone()["c"]
-            item["account_count"] = used
+            ).fetchone()
+            item["account_count"] = bound
+            item["reserved_count"] = reserved
+            if row["site_scope"] == "doubao":
+                item["account_limit"] = config.DOUBAO_PROXY_ACCOUNT_LIMIT
+                item["remaining_slots"] = max(0, item["account_limit"] - bound - reserved)
             out.append(item)
         return out
     finally:
@@ -343,9 +355,12 @@ def update_proxy(proxy_id: str, *, name=None, protocol=None, host=None,
                  sticky_ttl=None, rotate_on_risk=None,
                  rotate_min_interval=None, extract_url=None,
                  extract_interval=None, kdl: proxy_kdl.KdlPreset | None = None,
-                 site_scope=None) -> dict:
+                 site_scope=None, auto_assign=None) -> dict:
     fields = []
     values = []
+    if auto_assign is not None:
+        fields.append("auto_assign=?")
+        values.append(int(auto_assign))
     if site_scope is not None:
         fields.append("site_scope=?")
         values.append(site_scope)
@@ -422,6 +437,10 @@ def update_proxy(proxy_id: str, *, name=None, protocol=None, host=None,
             raise ValueError("代理不存在")
         scope = old["site_scope"] if site_scope is None else site_scope
         _check_scope(scope, mode or old["mode"])
+        if auto_assign and scope != "doubao":
+            raise ValueError("只有豆包国内静态代理可参与自动分配")
+        if scope != "doubao" and old["auto_assign"] and auto_assign is None:
+            fields.append("auto_assign=0")
         if conn.execute("SELECT 1 FROM account_proxy WHERE proxy_id=?", (proxy_id,)).fetchone():
             if scope != old["site_scope"]:
                 raise ValueError("已绑定账号的代理不能切换平台")
@@ -514,10 +533,108 @@ def rename_account(old: str, new: str) -> None:
         conn.close()
 
 
+def reserve_employee_proxy(account: str, employee_id: str) -> tuple[str, str]:
+    """预留即临时绑定，使浏览器从第一步就走同一节点。预留标识防止旧任务释放新名额。"""
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM account_proxy WHERE account=?", (account,)).fetchone():
+            raise ValueError("账号名不可用，请换一个名称")
+        row = conn.execute("""
+            SELECT p.id, COUNT(b.account) AS occupied
+            FROM proxies p LEFT JOIN account_proxy b ON b.proxy_id=p.id
+            WHERE p.enabled=1 AND p.auto_assign=1 AND p.site_scope='doubao' AND p.mode='static'
+            GROUP BY p.id HAVING COUNT(b.account) < ?
+            ORDER BY occupied, p.created_at, p.id LIMIT 1
+        """, (config.DOUBAO_PROXY_ACCOUNT_LIMIT,)).fetchone()
+        if not row:
+            raise ValueError("暂无可用代理节点，请联系管理员补充节点")
+        token = f"{os.getpid()}-{uuid.uuid4().hex}"
+        conn.execute("INSERT INTO account_proxy(account,proxy_id,reservation,reservation_owner) VALUES(?,?,?,?)",
+                     (account, row["id"], token, employee_id))
+        conn.commit()
+        return row["id"], token
+    finally:
+        conn.close()
+
+
+def release_reservation(account: str, token: str) -> None:
+    conn = _connect()
+    try:
+        conn.execute("DELETE FROM account_proxy WHERE account=? AND reservation=?", (account, token))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def finalize_employee_binding(conn, account, proxy_id, token, owner, timestamp):
+    """调用方持有写事务。启动扫描可能已经补出同一目录的空白元数据行。"""
+    updated = conn.execute("""
+        UPDATE account_proxy SET reservation=NULL, reservation_owner=NULL
+        WHERE account=? AND proxy_id=? AND reservation=? AND reservation_owner=?""",
+        (account, proxy_id, token, owner))
+    if updated.rowcount != 1:
+        raise ValueError("账号或代理状态已变化")
+    created = conn.execute("""
+        INSERT INTO accounts_meta(name,employee_id,source,created_at,activated_at,login_ok,login_checked_at)
+        VALUES(?,?,'cookie',?,?,1,?)
+        ON CONFLICT(name) DO UPDATE SET employee_id=excluded.employee_id, source=excluded.source,
+            created_at=excluded.created_at, activated_at=excluded.activated_at, login_ok=1,
+            login_checked_at=excluded.login_checked_at
+        WHERE accounts_meta.employee_id IS NULL OR accounts_meta.employee_id=excluded.employee_id""",
+        (account, owner, timestamp, timestamp, timestamp))
+    if created.rowcount != 1:
+        raise ValueError("账号归属已变化")
+
+
+def clear_publish_marker(marker: Path) -> None:
+    try:
+        marker.unlink(missing_ok=True)
+    except OSError:
+        # 提交后标识不再有效，清理失败不能把已入池的账号报成失败。
+        pass
+
+
+def recover_reservations(accounts_dir: Path) -> None:
+    """重启时回收预留，目录和预留标识一致才恢复已发布账号的归属与绑定。"""
+    conn = _connect()
+    published = []
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for account, proxy_id, token, owner in conn.execute(
+                "SELECT account,proxy_id,reservation,reservation_owner FROM account_proxy "
+                "WHERE reservation IS NOT NULL").fetchall():
+            pid = int(token.split("-", 1)[0])
+            if pid != os.getpid() and os.name == "posix":
+                try:
+                    os.kill(pid, 0)
+                    continue
+                except PermissionError:
+                    continue
+                except ProcessLookupError:
+                    pass
+            marker = accounts_dir / account / PUBLISH_MARKER
+            state = accounts_dir / account / "cookie_state.json"
+            if owner and state.is_file() and marker.is_file() and marker.read_bytes() == token.encode():
+                finalize_employee_binding(conn, account, proxy_id, token, owner, state.stat().st_mtime)
+                published.append(marker)
+            else:
+                conn.execute("DELETE FROM account_proxy WHERE account=? AND reservation=?", (account, token))
+        conn.commit()
+    finally:
+        conn.close()
+    for marker in published:
+        clear_publish_marker(marker)
+
+
 def set_account_proxy(account: str, proxy_id: str | None, *, site: str | None = None):
     conn = _connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        old = conn.execute("SELECT proxy_id,reservation FROM account_proxy WHERE account=?",
+                           (account,)).fetchone()
+        if old and old["reservation"]:
+            raise ValueError("账号正在登录，请稍后再更改代理")
         if proxy_id:
             row = conn.execute(
                 "SELECT site_scope, enabled FROM proxies WHERE id=?", (proxy_id,)
@@ -526,6 +643,11 @@ def set_account_proxy(account: str, proxy_id: str | None, *, site: str | None = 
                 raise ValueError("代理不存在或已停用")
             if site and row["site_scope"] != site:
                 raise ValueError("代理与账号平台不匹配")
+            if row["site_scope"] == "doubao" and (not old or old["proxy_id"] != proxy_id):
+                used = conn.execute("SELECT COUNT(*) FROM account_proxy WHERE proxy_id=?",
+                                    (proxy_id,)).fetchone()[0]
+                if used >= config.DOUBAO_PROXY_ACCOUNT_LIMIT:
+                    raise ValueError("该豆包代理的账号名额已满")
             conn.execute(
                 """INSERT INTO account_proxy(account, proxy_id) VALUES (?,?)
                    ON CONFLICT(account) DO UPDATE SET proxy_id=excluded.proxy_id""",

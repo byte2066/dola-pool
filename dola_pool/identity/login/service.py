@@ -32,7 +32,7 @@ class LoginService:
             raise ValueError(f"{provider.label}需要选择一个已启用的账号代理")
         return req, provider
 
-    def start(self, req: LoginRequest, provider: Provider) -> asyncio.Task:
+    def start(self, req: LoginRequest, provider: Provider, *, employee=None) -> asyncio.Task:
         if self.jobs.get(req.name, {}).get("status") == "running":
             raise ValueError("账号已经在添加中")
         self.jobs[req.name] = {
@@ -44,7 +44,15 @@ class LoginService:
             "error": "", "started_at": time.time(),
         }
 
-        task = asyncio.create_task(self.run(req, provider))
+        if employee:
+            self.jobs[req.name].update(employee.summary())
+            run = self.run(req, provider, employee=employee)
+        else:
+            run = self.run(req, provider)
+        task = asyncio.create_task(run)
+        if employee and employee.reservation:
+            # 当任务尚未运行便被取消，协程内部的 finally 不会执行。
+            task.add_done_callback(lambda _: employee.release())
         self.tasks[req.name] = task
         return task
 
@@ -95,7 +103,7 @@ class LoginService:
         self.pool.set_login_status(name, result.verified)
         return result
 
-    async def run(self, req: LoginRequest, provider: Provider):
+    async def run(self, req: LoginRequest, provider: Provider, *, employee=None):
         name = req.name
         job = self.jobs[name]
         trace = QrDiagnostics() if req.site == "doubao" and provider.key == "qr" else None
@@ -119,7 +127,10 @@ class LoginService:
                 self.holder["what"] = f"{name} 加号"
                 try:
                     control.stage("准备登录环境", "initializing")
-                    result = await self.execute(req, provider, control)
+                    if employee:
+                        result = await employee.execute(req, provider, control, self.actions)
+                    else:
+                        result = await self.execute(req, provider, control)
                 finally:
                     self.holder["what"] = ""
             job.update(status="success", phase="success", verified=result.verified)
@@ -135,8 +146,12 @@ class LoginService:
             for secret in (req.password, req.totp, req.cookies, req.phone):
                 if secret:
                     message = message.replace(secret, "[REDACTED]")
+            if employee:
+                message = employee.public_error(exc)
             job.update(status="failed", phase="failed", error=message[:300])
         finally:
+            if employee:
+                employee.release()
             control.clear()
             job.update(cancellable=False, stage="", finished_at=time.time())
             if trace:

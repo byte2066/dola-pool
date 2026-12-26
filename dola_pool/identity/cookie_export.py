@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import io
 import json
-import re
 import zipfile
 from pathlib import Path
+
+from .account_name import NAME_ERROR, NAME_RE
 
 
 class CookieExportError(ValueError):
@@ -29,8 +30,8 @@ def _read_snapshot(path: Path, root: Path):
 
 
 def account_bundle(accounts_dir: Path, name: str, profile_subdir: str) -> dict:
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
-        raise CookieExportError("账号名不合法")
+    if not NAME_RE.fullmatch(name):
+        raise CookieExportError(NAME_ERROR)
     root = Path(accounts_dir).resolve()
     account = root / name
     if not account.resolve().is_relative_to(root):

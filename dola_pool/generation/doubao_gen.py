@@ -1653,6 +1653,25 @@ def _check_login(dp, session, ctx) -> tuple[bool, str]:
 
 # ---------------------------------------------------------------- 对外入口
 
+def probe_employee_login(state_file, proxy: str) -> bool | None:
+    """只检查登录，代理/请求异常时保留上次状态。重登核对期间不修改上游偏好。"""
+    if not proxy:
+        return None
+    session = None
+    try:
+        dp = _site()
+        session, ctx, _ = _session(dp, state_file, proxy)
+        ok, _ = _check_login(dp, session, ctx)
+        return ok
+    except PureLoginExpired:
+        return False
+    except Exception:
+        return None
+    finally:
+        if session is not None:
+            session.close()
+
+
 def probe_login(state_file, proxy: str = "") -> tuple[bool, str]:
     """导入 / 面板「验证」用：核实登录后初始化新号的素材合规承诺，不提交生成。"""
     dp = _site()

@@ -358,6 +358,7 @@ class BrowserPool:
             # ---- 2.7.4：工作模式（2.0 的 15 秒）单独的额度：每号 7 天 1 条 ----
             ("work_blocked_until", "REAL DEFAULT 0"),
             ("work_block_reason", "TEXT DEFAULT ''"),
+            ("employee_id", "TEXT"),
             ("doubao_account_type", "TEXT DEFAULT ''"),
         ):
             try:
@@ -415,6 +416,14 @@ class BrowserPool:
     def _meta(self, name: str):
         return self._conn.execute(
             "SELECT * FROM accounts_meta WHERE name=?", (name,)).fetchone()
+
+    def list_employee_accounts(self, employee_id: str) -> list[dict]:
+        """按创建人读取员工页需要的字段，不触发全池目录扫描或元数据写入。"""
+        rows = self._conn.execute(
+            "SELECT name, note, login_ok, login_checked_at, created_at FROM accounts_meta "
+            "WHERE employee_id=? ORDER BY name", (employee_id,)).fetchall()
+        return [dict(row) for row in rows
+                if (self.accounts_dir / row["name"]).is_dir() and self.site_of(row["name"]) == sites.DOUBAO]
 
     def find_accounts_by_email(self, email: str) -> list:
         """按邮箱（忽略大小写与首尾空格）反查已有账号名，用于添加账号时去重。"""
@@ -1294,6 +1303,11 @@ class BrowserPool:
                                (new_name, name))
             self._conn.execute("UPDATE usage SET account=? WHERE account=?",
                                (new_name, name))
+            # 滚动用量按任务扣减窗口外的记录，旧同名账号的账本仍归原账号。
+            self._conn.execute(
+                "UPDATE quota_claims SET account=? WHERE account=? AND claimed_at >= "
+                "(SELECT COALESCE(created_at,0) FROM accounts_meta WHERE name=?)",
+                (new_name, name, new_name))
             self._conn.commit()
             proxy_store.rename_account(name, new_name)
         except Exception:
