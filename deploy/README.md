@@ -1,7 +1,44 @@
-# 部署手册（CentOS 7 / glibc 2.17 / 宝塔面板）
+# 公网部署
 
-这是线上实际在用的部署方式，模板都在本目录。老机器（glibc 2.17）
-踩过的坑都写在下面，照着走能一次到位。
+目标为同一 HTTPS 域名上的客户 API、成片和管理后台。优先使用仍有安全维护的系统，推荐 Ubuntu 22.04+ 或 Debian 12+。下方旧版宝塔章节只供已有环境参考。
+
+## 升级前
+
+- 在旧版的私有访问环境中，为每个面板账号设置独立的 15 至 256 位密码，去掉首尾空格后至少 15 位。禁止与环境变量 API Key 共用。旧版短密码在升级后不能登录。升级会让旧会话失效，已有密码不会自动更改。
+- 备份配置、账号目录、密钥、SQLite 数据和媒体，限制备份访问权限。只将已核对的代码带到目标机器。先确认原有服务用户和数据权限，特别是已有 Xvfb、更新器和自定义安装目录。已有非 root 服务账号可通过 `DOLA_USER` 继续使用。
+- 在服务器防火墙和云安全组仅对外开放本服务的 80、443 端口。独立使用一个域名。不要把项目目录配置为网站静态根目录。管理后台涉及账号和密钥，建议在入口为管理页面、`/api/admin/`、`/thumbs/` 和 `/preview/` 增加支持 MFA 的身份网关，保留程序化客户 API 的 Bearer 鉴权。
+- 如原来在运行特权更新器，须另行确认是否保留。新安装默认不启动，已有服务不会自动卸载。不要通过远程旧版镜像或面板更新覆盖本地修改。
+
+## 部署与访问
+
+从已核对的源码目录安装，域名需提前解析至目标机器。新安装自动生成独立的管理员密码和 API Key，写入权限为 600 的 `/opt/dola-pool/dola.env`。已有配置需先将 `DOLA_PUBLIC_BASE` 改为同一域名的 HTTPS 来源，不带末尾斜杠。安装脚本只监听回环，未指定域名时不配置公网入口。
+
+```bash
+sudo DOLA_DOMAIN=video.example.com bash deploy/install.sh
+```
+
+Docker 部署在源码目录执行 `docker compose up -d --build`，确认 `docker compose config --images` 显示 `dola-pool-local:source`。使用 28 或更新版本的 Docker Engine。只在初次安装时创建权限为 600 的 `dola.env`，以 `deploy/dola.env.example` 为模板。在宿主机配置下面的 Nginx，端口填 8000。隔离浏览器镜像沿用单独的 Cloak 构建步骤。限制 `data/` 访问权限，不将数据卷挂载给无关容器。
+
+| 配置 | 公网要求 |
+|---|---|
+| `DOLA_PUBLIC_BASE` | 例 `https://video.example.com`，与面板和成片所用域名一致 |
+| `DOLA_ADMIN_KEY` | 只在首次创建 admin 时生效，留空不创建。可用密码管理器或 `openssl rand -hex 24` 独立生成。登录后修改初始密码，在安全保管恢复资料后移除初始化变量 |
+| `DOLA_API_KEYS` | 可留空，仅接受面板签发的有效密钥。环境变量 Key 无额度限制，建议给每个客户单独发有额度和有效期的 Key |
+| `DOLA_CORS_ORIGINS` | 默认留空。跨站画布需列出完整可信来源，如 `https://canvas.example.com`。不允许通配符，面板只支持同源 |
+| `DOLA_HOST` | 源码服务固定监听 `127.0.0.1`。Docker 在容器内监听，宿主机只发布到回环地址 |
+
+### Nginx 和验收
+
+[站点模板](nginx-site.conf.example) 放在 `http` 上下文内。手动配置时替换 `YOUR_DOMAIN`、`YOUR_PORT` 和唯一的 `YOUR_ZONE`（仅字母数字和下划线）。先启用 `# HTTPS` 之前的部分，用 `/var/www/dola-acme` 作为证书验证目录。取得证书后启用完整模板，按实际情况修改证书和日志路径。检查 `nginx -t` 后再加载。模板按公网直连 Nginx 设计，前置 CDN 时需按提供方说明仅信任实际代理节点，并实测限速所用的客户端地址。
+
+- HTTP 仅用于证书验证和跳转，客户端从第一次请求就使用 HTTPS。确认证书链、域名和自动续签均正常。验证外部无法直接连接应用端口。
+- 匿名 `GET /health` 只应返回 `ok` 和 `version`。带有效 API Key 时返回队列及容量汇总。匿名任务请求应为 401。登录面板后刷新，再点注销，确认回到登录页。
+- 每 IP 普通请求平均每秒 30 次，额外突发 60 次，同时处理上限 40。登录平均每分钟 10 次，允许额外突发 5 次。超限返回 429。大量客户共用同一网关时，按实际轮询量和带宽调整。请求体上限 64 MiB，登录 4 KiB。
+- 成片地址仍按完整链接交付，持有链接者可访问。不要把链接、令牌或带权限的 URL 写入共享日志。检查外围代理、CDN 和运维平台的日志及缓存规则。限制服务和代理的出站访问，禁止访问云元数据及无关内网服务。
+
+配置参考 [OWASP REST 安全指南](https://cheatsheetseries.owasp.org/cheatsheets/REST_Security_Cheat_Sheet.html)、[NIST 密码要求](https://pages.nist.gov/800-63-4/sp800-63b.html)、[Nginx 请求限速](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html)及 [Docker 端口发布](https://docs.docker.com/engine/network/port-publishing/)。
+
+# 旧版部署手册（CentOS 7 / glibc 2.17 / 宝塔面板）
 
 ## 0. 目录约定
 
@@ -55,7 +92,7 @@ echo '{"url":"https://www.dola.com/api/samantha/chat/completion?aid=1","method":
 ## 3. systemd 托管（本目录的模板）
 
 ```bash
-cp deploy/run.sh.example /www/wwwroot/stable-dola-pool/run.sh     # 改域名/Key 等
+cp deploy/run.sh.example /www/wwwroot/stable-dola-pool/run.sh     # 改域名，密码与 Key 放同目录 dola.env
 cp deploy/service.sh          /www/wwwroot/stable-dola-pool/
 cp deploy/healthcheck.sh      /www/wwwroot/stable-dola-pool/
 chmod 750 /www/wwwroot/stable-dola-pool/{run.sh,service.sh,healthcheck.sh}
@@ -73,17 +110,11 @@ systemctl enable --now stable-dola-pool stable-dola-pool-health.timer
 - `stable-dola-pool-health.timer` + `healthcheck.sh`：每 2 分钟探 `/health`，
   连续 3 次不通自动重启服务。
 
-## 4. nginx 反代（模板见 `nginx-site.conf.example`）
+## 4. nginx 反代
 
-- 站点 `server_name` 指向你的域名，`proxy_pass http://127.0.0.1:8000;`（8000 不对外）；
-- **必须** `client_max_body_size 64m;`（画布会 multipart 传参考图，默认 1m 会 413）；
-- 保留 `location ~ \.well-known { allow all; }`，否则宝塔申请/续签证书会失败；
-- `proxy_read_timeout 1800s;`（30 秒档出片要 6～20 分钟，别用默认 60s 掐断）。
+按上方公网章节配置 HTTPS，端口填 8000。宝塔维护的证书路径、验证目录与日志路径按站点设置调整。限速区、日志格式及 map 需要放在 http 上下文。
 
-宝塔面板里就是：**网站 → 你的域名 → 反向代理 → 目标 `http://127.0.0.1:8000`**，
-SSL 用面板一键申请（Let's Encrypt），续签计划任务面板自带。
-
-## 5. 环境变量（`run.sh` 是唯一事实来源）
+## 5. 环境变量（systemd 加载 dola.env，run.sh 显式赋值优先）
 
 | 变量 | 建议值 | 说明 |
 |---|---|---|
@@ -101,7 +132,7 @@ SSL 用面板一键申请（Let's Encrypt），续签计划任务面板自带。
 | `DOLA_MIN_SUBMIT_INTERVAL_SECONDS` | `20` | 同号两次提交最小间隔，缓解上游 `710022002` 限流 |
 | `DOLA_NATIVE_DURATION_MAX` | `15` | 任意时长上限（0 = 只放原生 5/10/15/30） |
 | `DOLA_ALLOW_30S_PAIR` | `1` | 上游要拆段时本地生成 2×15 秒 + ffmpeg 拼接 |
-| `DOLA_CORS_ORIGINS` | `*` 或前端域名 | 浏览器直连（画布）需要 |
+| `DOLA_CORS_ORIGINS` | 空或完整前端来源 | 浏览器直连（画布）需要 |
 | `DOLA_REFERENCE_FILE_DIR` / `DOLA_REFERENCE_TOTAL_MAX_BYTES` | `refs` / `67108864` | 参考图落盘目录与单请求总量上限 |
 | `DOLA_MAX_PROMPT_CHARS` | `20000` | 单条 prompt 上限（超出 422） |
 | `DOLA_TASK_RETENTION_DAYS` / `DOLA_DOWNLOAD_MAX_BYTES` | `14` / `21474836480` | 任务保留期、出片目录体积上限（超限自动清旧） |
@@ -111,7 +142,7 @@ SSL 用面板一键申请（Let's Encrypt），续签计划任务面板自带。
 ## 6. 排障小抄
 
 ```bash
-curl -s http://127.0.0.1:8000/health | python -m json.tool \
+curl -s -H "Authorization: Bearer $KEY" http://127.0.0.1:8000/health | python -m json.tool \
   | grep -A8 -E 'storage|queue'          # 库/磁盘体积、排队与 ETA
 ls -la /www/wwwroot/stable-dola-pool/tasks.db      # 正常 100KB~几 MB 量级
 tail -f /www/wwwlogs/python/stable-dola-pool/access.log   # stdout：[maint]/[watchdog]/[resume]/[pool]

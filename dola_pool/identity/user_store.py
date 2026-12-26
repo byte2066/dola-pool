@@ -1,6 +1,6 @@
 """管理员用户存储：登录、增删改子管理员、改密码。
 
-初始账号：admin / admin123（role=owner，不允许删除/禁用/改名）。
+首次创建 admin 需独立的 DOLA_ADMIN_KEY（role=owner，不允许删除/禁用/改名）。
 密码使用 PBKDF2-SHA256 + 随机盐存储，绝不明文入库。
 """
 import hashlib
@@ -13,7 +13,6 @@ import config
 
 DB_PATH = getattr(config, "POOL_DB_PATH", "pool_usage.db")
 DEFAULT_ADMIN_USER = "admin"
-DEFAULT_ADMIN_PASSWORD = "admin123"
 
 
 def _connect() -> sqlite3.Connection:
@@ -48,7 +47,8 @@ def _connect() -> sqlite3.Connection:
 
 
 def _token_hash(token: str) -> str:
-    return hashlib.sha256((token or "").encode("utf-8")).hexdigest()
+    # 新登录策略启用时旧会话统一失效，不修改旧库，之后正常跨重启恢复。
+    return hashlib.sha256(b"panel-v2:" + (token or "").encode("utf-8")).hexdigest()
 
 
 def save_session(token: str, username: str, role: str, expires_at: float) -> None:
@@ -73,6 +73,15 @@ def load_session(token: str) -> dict | None:
         if not row or row["expires_at"] < time.time():
             return None
         return dict(row)
+    finally:
+        conn.close()
+
+
+def drop_session(token: str) -> None:
+    conn = _connect()
+    try:
+        conn.execute("DELETE FROM admin_sessions WHERE token_hash=?", (_token_hash(token),))
+        conn.commit()
     finally:
         conn.close()
 
@@ -105,6 +114,13 @@ def _safe(row: sqlite3.Row) -> dict:
     return d
 
 
+def validate_password(password: str) -> None:
+    if len(password.strip()) < config.ADMIN_PASSWORD_MIN or len(password) > 256:
+        raise ValueError(f"面板密码需 {config.ADMIN_PASSWORD_MIN} 至 256 位")
+    if password.strip() in config.API_KEYS or password.strip() == "sk-dola-REPLACE_ME":
+        raise ValueError("面板密码必须独立设置")
+
+
 def _seed():
     conn = _connect()
     try:
@@ -112,13 +128,17 @@ def _seed():
             "SELECT username FROM admin_users WHERE role='owner'"
         ).fetchone()
         if not row:
+            if not config.ADMIN_KEY:
+                # 允许只配置客户 API 的服务启动，不创建带预设密码的账号。
+                return
+            validate_password(config.ADMIN_KEY)
             salt = os.urandom(16).hex()
             now = time.time()
             conn.execute(
                 """INSERT OR IGNORE INTO admin_users
                    (username, password_hash, salt, role, enabled, created_at, updated_at)
                    VALUES (?,?,?,?,1,?,?)""",
-                (DEFAULT_ADMIN_USER, _hash_password(DEFAULT_ADMIN_PASSWORD, salt),
+                (DEFAULT_ADMIN_USER, _hash_password(config.ADMIN_KEY, salt),
                  salt, "owner", now, now),
             )
             conn.commit()
@@ -138,6 +158,10 @@ def get_user(username: str) -> dict | None:
 
 
 def verify_login(username: str, password: str) -> dict | None:
+    try:
+        validate_password(password)
+    except ValueError:
+        return None
     conn = _connect()
     try:
         row = conn.execute(
@@ -168,6 +192,7 @@ def create_user(username: str, password: str, role: str = "admin") -> dict:
     username = (username or "").strip()
     if not username or not password:
         raise ValueError("用户名和密码不能为空")
+    validate_password(password)
     if role not in ("owner", "admin"):
         role = "admin"
     conn = _connect()
@@ -205,6 +230,8 @@ def update_user(username: str, *, new_username: str | None = None,
             raise ValueError(f"用户名已存在: {new_username}")
     if enabled is False and owner:
         raise ValueError("主管理员不允许禁用")
+    if password is not None:
+        validate_password(password)
 
     conn = _connect()
     try:

@@ -20,8 +20,8 @@ RUN apt-get update \
 COPY deploy-cloak-requirements.txt /app/deploy-cloak-requirements.txt
 RUN pip install -r /app/deploy-cloak-requirements.txt
 
-# 新的启动脚本会先起 Xvfb；基础镜像是旧版本时也用这一份
-COPY docker/entrypoint.sh /app/docker/entrypoint.sh
+# 对齐本次构建的服务代码和启动脚本，基础镜像只用来提供运行环境。
+COPY . /app/
 RUN chmod +x /app/docker/entrypoint.sh
 
 # 内核下载到数据卷，重建容器不用重新下载；DISPLAY 由 entrypoint 启动的 Xvfb 提供。

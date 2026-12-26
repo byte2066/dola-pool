@@ -16,6 +16,11 @@ downloads/
 refs/
 thumbs/
 debug/
+qr_diagnostics/
+*.pem
+*.pfx
+*.env
+*.sqlite*
 update/
 *.db
 *.db-*

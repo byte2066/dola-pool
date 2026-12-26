@@ -30,35 +30,23 @@
 
 ### One-command install (Linux, recommended)
 
-Ubuntu 20.04+ / Debian 11+. One command installs it and registers a system service:
+Use the reviewed source tree on Ubuntu 22.04+ or Debian 12+. Point your DNS record at the host first.
 
 ```bash
-# Reach it at IP:8002
-curl -fsSL https://github.com/Roins-hub/dola-pool/releases/latest/download/install.sh | sudo bash
-
-# With a domain and automatic HTTPS (point the domain at this server first)
-curl -fsSL https://github.com/Roins-hub/dola-pool/releases/latest/download/install.sh | sudo DOLA_DOMAIN=video.example.com bash
+sudo DOLA_DOMAIN=video.example.com bash deploy/install.sh
 ```
 
-When it finishes, the installer prints:
-- the panel address;
-- the default login `admin` / `admin123` (change it right away);
-- a randomly generated API key.
-
-After that, update from the panel's **Version** button. Optional settings are documented at the top of [`deploy/install.sh`](deploy/install.sh).
+Without a domain the installer only binds to loopback. A fresh install generates separate API and admin secrets in `dola.env`. Sign in as `admin` with the initial `DOLA_ADMIN_KEY`. Before upgrading, change all panel passwords shorter than 15 characters on the existing private instance. The upgrade expires old sessions. See [deployment instructions](deploy/README.md).
 
 ### Docker
 
+Run from the source tree. Create `dola.env` from the template only on a fresh install. Set a unique random `DOLA_ADMIN_KEY` and the external HTTPS origin in `DOLA_PUBLIC_BASE`. Issue client keys from the panel or set `DOLA_API_KEYS`.
+
 ```bash
-mkdir dola-pool && cd dola-pool
-curl -fsSLO https://raw.githubusercontent.com/Roins-hub/dola-pool/main/docker-compose.yml
-curl -fsSL https://raw.githubusercontent.com/Roins-hub/dola-pool/main/deploy/dola.env.example -o dola.env
-# Edit dola.env: at least DOLA_ADMIN_KEY and DOLA_PUBLIC_BASE (public address, e.g. http://your-ip:8000)
-docker compose up -d
+docker compose up -d --build
 ```
 
-- The panel is at `http://server-ip:8000/`. All data lives in `./data` and survives upgrades.
-- The image `ghcr.io/roins-hub/dola-pool` runs the **pure API** path only. It supports cookie-imported accounts and ships without a browser.
+The source override builds the local code. Put the [HTTPS reverse proxy](deploy/nginx-site.conf.example) in front of `127.0.0.1:8000`. Data lives in `./data`. The privileged updater is off by default.
 
 ### On your own computer
 
@@ -79,11 +67,11 @@ python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\a
 pip install -r requirements.txt
 patchright install chromium                           # needed by the browser fallback
 
-export DOLA_API_KEYS=sk-your-key                      # public API keys, comma-separated
-export DOLA_ADMIN_KEY=change-me                       # admin panel key
+export DOLA_API_KEYS="$(openssl rand -hex 32)"                      # public API keys, comma-separated
+export DOLA_ADMIN_KEY="$(openssl rand -hex 24)"                       # initial admin password for new databases
 export DOLA_PROXY=http://user:pass@jp-proxy:port
 export DOLA_PUBLIC_BASE=https://your-domain           # public address used in video_url
-uvicorn server:app --host 127.0.0.1 --port 8002       # listen locally, expose through nginx
+uvicorn server:app --host 127.0.0.1 --port 8002 --no-access-log --no-server-header       # listen locally, expose through nginx
 ```
 
 To keep it running with systemd, put the variables in `/opt/dola-pool/dola.env` and create `/etc/systemd/system/dola-pool.service`:
@@ -97,7 +85,7 @@ After=network.target
 User=ubuntu
 WorkingDirectory=/opt/dola-pool
 EnvironmentFile=/opt/dola-pool/dola.env
-ExecStart=/opt/dola-pool/.venv/bin/uvicorn server:app --host 127.0.0.1 --port 8002
+ExecStart=/opt/dola-pool/.venv/bin/uvicorn server:app --host 127.0.0.1 --port 8002 --no-access-log --no-server-header
 Restart=always
 RestartSec=5
 
@@ -231,7 +219,7 @@ Set these in `dola.env` (one-command install), `.env`, or the environment. The f
 | Variable | Default | Meaning |
 |---|---|---|
 | `DOLA_API_KEYS` | empty | Public API keys, comma-separated; keys with quotas can also be created in the panel |
-| `DOLA_ADMIN_KEY` | empty | Admin API key |
+| `DOLA_ADMIN_KEY` | empty | Initial admin password for new databases only |
 | `DOLA_PROXY` | `http://127.0.0.1:7890` | Default proxy for dola.com; empty = direct. Accounts can have their own proxy |
 | `DOLA_PUBLIC_BASE` | `http://127.0.0.1:8000` | Public address used to build `video_url` |
 | `DOLA_DAILY_LIMIT` | `4` | Daily quota points per dola account |

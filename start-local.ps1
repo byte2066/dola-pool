@@ -62,13 +62,16 @@ if (-not (Test-Path (Join-Path $Root ".browsers"))) {
 $envFile = Join-Path $Root "dola.env"
 if (-not (Test-Path $envFile)) {
   $key = "sk-dola-" + ([guid]::NewGuid().ToString("N"))
+  $adminPassword = & $venvPy -c "import secrets; print(secrets.token_hex(24))"
+  if ($LASTEXITCODE -ne 0) { Fail "生成管理密码失败" }
   $lines = Get-Content (Join-Path $Root "deploy\dola.env.example") -Encoding UTF8 | ForEach-Object {
     if ($_ -match '^DOLA_API_KEYS=') { "DOLA_API_KEYS=$key" }
+    elseif ($_ -match '^DOLA_ADMIN_KEY=') { "DOLA_ADMIN_KEY=$adminPassword" }
     elseif ($_ -match '^PLAYWRIGHT_BROWSERS_PATH=') { "PLAYWRIGHT_BROWSERS_PATH=$($env:PLAYWRIGHT_BROWSERS_PATH)" }
     else { $_ }
   }
   [System.IO.File]::WriteAllLines($envFile, $lines, (New-Object System.Text.UTF8Encoding($false)))
-  Ok "已生成配置 dola.env（API Key: $key）"
+  Ok "已生成配置 dola.env"
 }
 
 # 读取 dola.env 到当前进程环境变量
@@ -96,8 +99,7 @@ $port = if ($cfg["DOLA_PORT"]) { $cfg["DOLA_PORT"] } else { "8002" }
 Write-Host ""
 Write-Host "==============================================================" -ForegroundColor Green
 Write-Host "  管理面板   http://127.0.0.1:$port/"
-Write-Host "  默认账号   admin / admin123（登录后到「用户管理」改密码）"
-Write-Host "  API Key    $($cfg['DOLA_API_KEYS'])"
+Write-Host "  管理账号   admin（新库初始密码见配置文件 DOLA_ADMIN_KEY）"
 Write-Host "  配置文件   $envFile"
 Write-Host "  dola.com 只允许日本/韩国 IP：本机不在日韩时，请在面板「代理管理」配代理，"
 Write-Host "  或在 dola.env 里设置 DOLA_PROXY（例如本机 Clash：http://127.0.0.1:7890）"
@@ -105,4 +107,4 @@ Write-Host "  按 Ctrl+C 停止服务"
 Write-Host "==============================================================" -ForegroundColor Green
 Write-Host ""
 
-& (Join-Path $Root ".venv\Scripts\uvicorn.exe") server:app --host $hostAddr --port $port --workers 1
+& (Join-Path $Root ".venv\Scripts\uvicorn.exe") server:app --host $hostAddr --port $port --workers 1 --no-access-log --no-server-header

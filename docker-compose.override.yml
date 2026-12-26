@@ -1,0 +1,7 @@
+# 源码目录直接执行 docker compose 时使用本地版本，避免旧的远程镜像覆盖本次修改。
+# 此模式需手动更新。仅用正式镜像时显式指定 -f docker-compose.yml。
+services:
+  dola-pool:
+    image: dola-pool-local:source
+    build: .
+    pull_policy: build

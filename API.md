@@ -50,7 +50,7 @@ curl -s "$BASE/v1/videos/video_xxx/content" -H "Authorization: Bearer $KEY" -o o
 | new-api / OpenAI 兼容网关 | Base URL 填服务地址，提交用 `POST /v1/videos/generations` 或 `POST /v1/videos`，查询用 `GET /v1/videos/{id}`，取文件用 `GET /v1/videos/{id}/content`，详见 [6.3](#63-接进-new-api--openai-兼容网关) |
 | 画布工具（Sora 风格 multipart） | 直接调用 `POST /v1/videos/generations`，表单字段见 [3.1](#31-创建视频任务openai-风格) |
 | 火山 Ark 任务式工具 | 使用 [3.7](#37-火山-ark-任务式协议画布工具兼容) 的任一路径前缀 |
-| 浏览器前端直连 | 已默认开启 CORS，来源可用 `DOLA_CORS_ORIGINS` 收紧 |
+| 浏览器前端直连 | 默认同源，跨站画布需在 `DOLA_CORS_ORIGINS` 配置精确来源 |
 
 ### 指定执行方式（chat / work / auto）
 
@@ -122,7 +122,7 @@ Dola 工作模式的单个任务可传 `"video_count": 2`、`"duration": 15`，�
   `processing`。所以不限并发时也可能短暂出现 `queued` —— 那是号被占满，不是服务端在限流；
 - 生成大文件（30 秒档）时预计耗时较长（实测 6～10 分钟），客户端**不要**用几分钟的超时把任务判失败；
   画布前端已按这个字段在视频节点上显示「排队中，预计 N 分钟」。
-- `GET /health` 也带一份队列概况：`queue: {queued, running, workers, typical_seconds, eta_text}`。
+- 携带有效 Bearer Key 请求 `GET /health` 也带一份队列概况：`queue: {queued, running, workers, typical_seconds, eta_text}`。
 
 ---
 
@@ -153,7 +153,9 @@ Key 有两个来源，**先查环境变量、再查数据库**（`server.py::_au
 | `allowed_durations` | 该 Key 允许的时长列表，如 `[5,10]` | 默认全允许 |
 | `expires_at` | 过期时间（Unix 秒） | 不填 = 永不过期 |
 
-> **开发模式**：当 `DOLA_API_KEYS` 为空**且**数据库里没有任何启用的 Key 时，服务**完全不鉴权**（任何调用都放行）。正式部署务必至少配置一个 Key。
+> 客户任务、查询和生图始终要求有效 Bearer Key。没有配置密钥或最后一个密钥停用、过期时返回 `401`。旧示例中的占位值不再可用。
+
+HTTP 请求体上限为 64 MiB，超限返回 `413`。参考图只接受公网 HTTP(S) 地址、data URL 或上传的文件。已签发的成片地址仍可凭完整链接访问，请按私密信息保管。
 
 鉴权失败（`401`）：
 
@@ -177,13 +179,15 @@ Content-Type: application/json
 {"ok":true,"auth_required":true,"token":"<SESSION_TOKEN>","username":"admin","role":"owner"}
 ```
 
-之后所有管理请求带 `X-Admin-Key: <SESSION_TOKEN>`。
+之后所有管理请求带 `X-Admin-Key: <SESSION_TOKEN>`。使用该头调用 `POST /api/admin/logout` 可撤销当前会话。升级后旧会话失效。浏览器只能从面板同源调用管理接口，客户 API 的 CORS 配置不适用于管理接口。
+
+新库用 `DOLA_ADMIN_KEY` 初始化 `admin`，留空不创建。面板密码要求 15 至 256 位，不能与环境变量 API Key 相同。登录请求体上限为 4 KiB。同一客户端和用户名在 60 秒窗口内失败 5 次后，余下时间返回 `429` 和 `Retry-After`。反向代理可独立限速。
 
 | 响应体 | 触发条件 |
 |---|---|
 | `{"detail":"用户名或密码错误"}` | 账号或密码不对 |
 | `{"detail":"请先登录"}` | 没带 `X-Admin-Key` |
-| `{"detail":"登录已过期，请重新登录"}` | 令牌失效（有效期 7 天） |
+| `{"detail":"登录已过期，请重新登录"}` | 令牌失效（有效期 12 小时） |
 
 > 会话保存在数据库中，服务重启或面板一键更新后无需重新登录。
 
@@ -284,7 +288,7 @@ Dola 原片是 720p。创建任务时可以带 `resolution`：`720p`（或不传
 
 | 项 | 值 | 说明 |
 |---|---|---|
-| 号池账号数 | 见 `GET /health` | 空池直接 `503` |
+| 号池账号数 | 见带密钥的 `GET /health` | 空池直接 `503` |
 | 服务端全局并发 | `5`（`DOLA_MAX_CONCURRENCY`） | 满额后任务保持 `queued`，有空位再派发。面板保存的值优先，显式设为 `0` 时不限 |
 | 排队等待上限 | `1800` 秒（`DOLA_MAX_QUEUE_WAIT_SECONDS`） | 超时未派发的任务会标为失败。排队不占用生成时限 |
 | 待处理任务上限 | `100`（`DOLA_MAX_PENDING_TASKS`） | 满了返回 `429` |
@@ -438,14 +442,14 @@ GET /v1/models        # 无需鉴权
 ### 3.6 健康检查 / 容量探测
 
 ```http
-GET /health           # 无需鉴权
+GET /health           # 匿名仅返回 ok 和 version
+Authorization: Bearer <API_KEY>   # 查看以下容量汇总时必填
 ```
 
 ```json
 {
   "ok": true,
   "version": "2.8.9",
-  "accounts": [{"account":"acc1","used_today":0,"limit":4,"rate_limited":false,"quota_blocked":false,"…":"…"}],
   "pool": {"account_count": 1, "healthy_count": 1, "inflight": 0, "…":"…"},
   "queue": {"queued": 0, "running": 0, "workers": 0, "typical_seconds": 260, "eta_text": "约 4 分钟"},
   "available": true,
@@ -685,7 +689,7 @@ open("out.mp4", "wb").write(requests.get(url, timeout=120).content)
 不会。地址由 `DOLA_PUBLIC_BASE` 拼接：服务端下载交付时是 `/videos/xxx.mp4`，直链交付时是 `/v/<任务ID>.mp4`，后者每次访问都会换成刷新后的上游直链。任务记录按 `DOLA_TASK_RETENTION_DAYS`（默认 14 天）保留，管理端删除任务时文件一并删除。
 
 **Q：为什么提交后一直是 `queued`？**
-`queued` 表示还没分到空闲账号或并发名额。账号每日额度有限，任务会排队；只要 `progress.position` 在减少就是正常的。用 `GET /health` 的 `queue` 观察积压。
+`queued` 表示还没分到空闲账号或并发名额。账号每日额度有限，任务会排队；只要 `progress.position` 在减少就是正常的。携带密钥查看 `GET /health` 的 `queue` 观察积压。
 
 **Q：为什么同样的请求有时 429？**
 三种情况：号池当天额度全用尽、号池积分不足、队列满。前两种等 UTC 0 点（北京时间 8 点）恢复或加号；第三种过一会儿重试。文案会明确告诉你是哪一种。
@@ -920,7 +924,7 @@ v3 用一条普通对话消息发送原图、原分镜和单列的生成参数�
 | `DOLA_PORT` | `8000` | 监听端口，建议只对反向代理开放 |
 | `DOLA_PUBLIC_BASE` | `http://127.0.0.1:8000` | `video_url` 的拼接基址，必须是调用方可访问的地址 |
 | `DOLA_API_KEYS` | 空 | 环境变量 Key，逗号分隔；**不受额度限制** |
-| `DOLA_CORS_ORIGINS` | `*` | 允许的跨域来源，逗号分隔 |
+| `DOLA_CORS_ORIGINS` | 空 | 精确列出可信前端来源，逗号分隔，通配符无效 |
 | `DOLA_VIDEO_DELIVERY` | `download` | `download` = 服务端下载后交付 `/videos/…`；`link` = 直链优先、失败回退下载；`link_only` = 严格仅直链（仅支持豆包官方直链，禁止下载/中继/转存/超分） |
 | `DOLA_DOUBAO_VIDEO_DELIVERY` | 空 | 豆包专属交付策略覆盖：留空继承 `DOLA_VIDEO_DELIVERY`；支持 `download` / `link` / `link_only`（混合号池推荐全局保持 `download`/`link`，仅豆包设 `link_only`） |
 | `DOLA_DOUBAO_REQUIRE_UNWATERMARKED` | `1` | 豆包 `link_only` 模式是否强制要求官方返回可验证的无水印凭证；`0` 允许交付水印状态为 `unknown` 的官方直链并诚实标注 |
@@ -984,7 +988,7 @@ v3 用一条普通对话消息发送原图、原分镜和单列的生成参数�
 
 ## 附录 D：排障顺序
 
-1. `GET /health` → `accounts` 中各账号的额度与限流状态，`queue` 中的积压。
+1. 带有效密钥调用 `GET /health` 查看 `pool` 汇总和 `queue` 积压。账号明细仅在管理后台提供。
 2. `POST /api/admin/accounts/{name}/probe-ip` → 出口是否为绑定的代理。
 3. `POST /api/admin/accounts/{name}/verify` → 登录态；失败时检查服务器是否安装了 Node.js（纯 API 签名依赖）。
 4. `GET /api/admin/proxies/{id}/nodes` → 动态代理节点池是否为空、节点是否被判死。

@@ -4,6 +4,7 @@
 # 首次运行会自动：创建虚拟环境 → 安装依赖 → 下载 Chromium → 生成 dola.env，然后在前台启动服务。
 # 部署到服务器长期运行请用 deploy/install.sh（会注册 systemd 服务、可配域名 HTTPS）。
 set -euo pipefail
+umask 077
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
@@ -41,11 +42,13 @@ fi
 
 if [ ! -f dola.env ]; then
   KEY="sk-dola-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-  sed -e "s#^DOLA_API_KEYS=.*#DOLA_API_KEYS=${KEY}#" \
+  ADMIN_PASSWORD="$(.venv/bin/python -c 'import secrets; print(secrets.token_hex(24))')"
+  sed -e "s#^DOLA_ADMIN_KEY=.*#DOLA_ADMIN_KEY=${ADMIN_PASSWORD}#" \
+      -e "s#^DOLA_API_KEYS=.*#DOLA_API_KEYS=${KEY}#" \
       -e "s#^PLAYWRIGHT_BROWSERS_PATH=.*#PLAYWRIGHT_BROWSERS_PATH=${PLAYWRIGHT_BROWSERS_PATH}#" \
       deploy/dola.env.example > dola.env
   chmod 600 dola.env
-  ok "已生成配置 dola.env（API Key: $KEY）"
+  ok "已生成配置 dola.env"
 fi
 
 # 严格 Cookie 隔离模式的可选依赖；默认纯 API 模式不安装。
@@ -66,8 +69,7 @@ cat <<EOF
 
 ==============================================================
   管理面板   http://127.0.0.1:${PORT}/
-  默认账号   admin / admin123（登录后到「用户管理」改密码）
-  API Key    ${DOLA_API_KEYS:-}
+  管理账号   admin（新库初始密码见配置文件 DOLA_ADMIN_KEY）
   配置文件   $ROOT/dola.env
   dola.com 只允许日本/韩国 IP：本机不在日韩时，请在面板「代理管理」配代理，
   或在 dola.env 里设置 DOLA_PROXY（例如本机 Clash：http://127.0.0.1:7890）
@@ -75,4 +77,4 @@ cat <<EOF
 ==============================================================
 
 EOF
-exec .venv/bin/uvicorn server:app --host "$HOST" --port "$PORT" --workers 1
+exec .venv/bin/uvicorn server:app --host "$HOST" --port "$PORT" --workers 1 --no-access-log --no-server-header

@@ -29,7 +29,7 @@ TAGS = [
         "`/api/v3/contents/generations/tasks`、`/v1/contents/generations/tasks`、"
         "`/v1/video/contents/generations/tasks`、`/seedance/v3/contents/generations/tasks`。")},
     {"name": "视频文件", "description": "成片地址，无需鉴权。"},
-    {"name": "模型与状态", "description": "模型列表与服务健康状态，无需鉴权。"},
+    {"name": "模型与状态", "description": "模型列表和基础健康状态无需鉴权，容量探测需要有效密钥。"},
 ]
 
 ARK_PATH = "/api/v3/contents/generations/tasks"
@@ -70,7 +70,7 @@ PUBLIC_OPERATIONS = {
         "模型与状态", "模型列表", "返回可用的视频与图片模型。"),
     ("GET", "/health"): (
         "模型与状态", "健康检查",
-        "返回服务版本、账号额度概况与队列积压，可用于提交前的容量探测。"),
+        "匿名仅返回 ok 和 version。携带有效 Bearer Key 可获取容量与队列汇总。"),
 }
 
 NO_AUTH_PATHS = {"/v1/models", "/health", "/v/{name}"}
@@ -227,9 +227,7 @@ RESPONSES = {
         {"id": "seedance-2.0-fast", "object": "model", "owned_by": "dola-pool", "created": 0},
         {"id": "doubao-seedance-2.0-fast", "object": "model", "owned_by": "dola-pool-doubao", "created": 0},
         {"id": "doubao-seedream-5.0-flash", "object": "model", "owned_by": "dola-pool-doubao", "created": 0}]})},
-    ("GET", "/health"): {"200": _json("服务状态", {
-        "ok": True, "version": "2.8.9", "available": True, "pending_tasks": 0, "max_pending_tasks": 100,
-        "queue": {"queued": 0, "running": 0, "workers": 0, "typical_seconds": 260, "eta_text": "约 4 分钟"}})},
+    ("GET", "/health"): {"200": _json("基础健康状态", {"ok": True, "version": "2.12.2"})},
 }
 
 

@@ -904,7 +904,7 @@ input[type=checkbox]:active{transform:scale(.88)}
       <button class="btn top-btn" id="refreshBtn" onclick="manualRefresh(this)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4.5V11h-6.5"/></svg>刷新</button>
       <button class="ver-chip" id="verBtn" onclick="openUpdate()">版本</button>
       <span class="top-sep" aria-hidden="true"></span>
-      <button class="btn top-btn top-logout" onclick="logout()" title="清除面板密码"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l-5-5 5-5M5 12h11"/></svg>注销</button>
+      <button class="btn top-btn top-logout" onclick="logout()" title="退出当前登录"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l-5-5 5-5M5 12h11"/></svg>注销</button>
     </div>
   </div>
 </aside>
@@ -1081,7 +1081,9 @@ input[type=checkbox]:active{transform:scale(.88)}
 
 <script>
 const LS_KEY='dola_admin_key';
-let adminKey=localStorage.getItem(LS_KEY)||'';
+let adminKey='';
+try{localStorage.removeItem(LS_KEY);}catch(e){}
+try{adminKey=sessionStorage.getItem(LS_KEY)||'';}catch(e){}
 let autoRefresh=true, curTab='dash', timer=null;
 
 function q(s){return document.querySelector(s);}
@@ -1228,7 +1230,8 @@ const Pool=(()=>{
     flood(){if(!cv||still())return;hzTarget=-.55;ripple(0,2.4,.4);},
   };
 })();
-function loginWrong(){
+function loginWrong(message){
+  q('#loginErr').textContent=message||'用户名或密码错误';
   q('#loginErr').style.display='block';
   replayClass(q('.login-form'),'is-wrong',420);
   Pool.error();
@@ -1251,14 +1254,21 @@ async function submitLogin(){
   if(btn&&btn.setAttribute)btn.setAttribute('aria-busy','true');
   let r;
   try{r=await api('/api/admin/login',{method:'POST',body:{username,password}});}
-  catch(e){loginWrong();return;}
+  catch(e){loginWrong(e.message==='unauthorized'?'':'登录未完成，请稍后重试');return;}
   finally{if(btn&&btn.setAttribute)btn.setAttribute('aria-busy','false');}
-  adminKey=r.token;localStorage.setItem(LS_KEY,r.token);
+  adminKey=r.token;try{sessionStorage.setItem(LS_KEY,r.token);}catch(e){}
+  q('#loginPassword').value='';
   ENTER_PENDING.add(curTab);
   leaveLogin();refresh();setTimeout(shellEnter,700);
   checkUpdateBadge();        // 登录页开着时服务器换了版本：这里发现后自动刷新
 }
-function logout(){adminKey='';localStorage.removeItem(LS_KEY);showLogin();}
+async function logout(){
+  try{await api('/api/admin/logout',{method:'POST',quiet401:true});}
+  catch(e){if(e.message!=='unauthorized')await alert('服务器未确认注销，当前标签页会清除登录信息。');}
+  adminKey='';
+  try{sessionStorage.removeItem(LS_KEY);}catch(e){}
+  location.reload();
+}
 
 function switchTab(t){
   curTab=t;
@@ -5189,14 +5199,14 @@ async function openPassword(host){
   catch(e){if(e.message!=='unauthorized')alert(dialogText`${e.message}`);return;}
   showIn(host,`<h2>修改登录密码</h2>
     <p class="hint">当前账号：<span translate="no">${esc(me)}</span>。保存后本浏览器保持登录，其它地方的登录会失效。</p>
-    <label for="f_pw1">新密码</label><input id="f_pw1" type="password" autocomplete="new-password" placeholder="至少 6 位">
+    <label for="f_pw1">新密码</label><input id="f_pw1" type="password" autocomplete="new-password" placeholder="至少 15 位">
     <label for="f_pw2">再输一遍</label><input id="f_pw2" type="password" autocomplete="new-password">
     <div class="row"><button class="btn" onclick="hide('dlg')">取消</button>
       <button class="btn btn-p" onclick="submitPassword('${esc(me)}')">保存</button></div>`);
 }
 async function submitPassword(me){
   const a=q('#f_pw1').value,b=q('#f_pw2').value;
-  if(a.length<6)return alert('密码至少 6 位');
+  if([...a.trim()].length<15)return alert('密码至少 15 位');
   if(a!==b)return alert('两次输入的密码不一样');
   try{await api('/api/admin/users/'+encodeURIComponent(me),{method:'PATCH',body:{password:a}});}
   catch(e){if(e.message!=='unauthorized')alert(dialogText`${e.message}`);return;}

@@ -1,6 +1,5 @@
 """将 JSON、嵌套字段和 multipart 请求转换为统一的生成参数。"""
 import base64
-import json
 import re
 from pathlib import Path
 from typing import Any
@@ -137,22 +136,9 @@ def _log_request_fields(raw, endpoint: str, resolution: str | None, source: str)
 
 
 def _log_image_fields(raw, endpoint: str) -> None:
-    """把疑似带图的请求原始结构打日志，便于定位画布工具实际传图字段。"""
-    if not isinstance(raw, dict):
-        return
-    try:
-        sample = json.dumps(raw, ensure_ascii=False)
-    except Exception:
-        return
-    markers = ('"image', "image_url", '"url"', '"content"', '"input', 'data:image', 'reference')
-    if not any(m in sample for m in markers):
-        return
-    keys = sorted(str(k) for k in raw.keys())
-    print(
-        f"[imgreq] {endpoint} top_keys={json.dumps(keys, ensure_ascii=False)} "
-        f"sample={sample[:700]}",
-        flush=True,
-    )
+    """只记录数量，不将提示词或带签名的图片地址写入日志。"""
+    if isinstance(raw, dict) and isinstance(raw.get("content"), list):
+        print(f"[imgreq] {endpoint} content_items={len(raw['content'])}", flush=True)
 
 
 def _map_ark_ratio(ratio) -> str | None:

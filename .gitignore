@@ -1,5 +1,10 @@
 # --- secrets / local config ---
 .env.local
+/.env
+*.pem
+*.pfx
+/qr_diagnostics/
+/data/
 cookies.txt
 *.log
 
@@ -15,6 +20,7 @@ accounts/
 # --- generated media ---
 downloads/
 refs/
+/thumbs/
 
 # --- one-click update hand-off files (updater.py) ---
 update/
