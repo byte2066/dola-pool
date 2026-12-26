@@ -108,6 +108,16 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    # 保存排序位置，即使上次使用的节点被删除，仍能从它的下一条继续。
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS employee_proxy_cursor (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            proxy_created_at REAL NOT NULL,
+            proxy_id TEXT NOT NULL
+        )
+        """
+    )
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS account_login_environment (
@@ -540,18 +550,32 @@ def reserve_employee_proxy(account: str, employee_id: str) -> tuple[str, str]:
         conn.execute("BEGIN IMMEDIATE")
         if conn.execute("SELECT 1 FROM account_proxy WHERE account=?", (account,)).fetchone():
             raise ValueError("账号名不可用，请换一个名称")
+        # 每次优先选绑定和预留总数最少的节点，同等占用时从上次位置按创建顺序轮换。
+        # 预留和轮换位置一起提交。取消或超时只退名额，不回退位置。
         row = conn.execute("""
-            SELECT p.id, COUNT(b.account) AS occupied
-            FROM proxies p LEFT JOIN account_proxy b ON b.proxy_id=p.id
-            WHERE p.enabled=1 AND p.auto_assign=1 AND p.site_scope='doubao' AND p.mode='static'
-            GROUP BY p.id HAVING COUNT(b.account) < ?
-            ORDER BY occupied, p.created_at, p.id LIMIT 1
+            WITH available AS (
+                SELECT p.id, COALESCE(p.created_at, 0) AS created_at, COUNT(b.account) AS occupied
+                FROM proxies p LEFT JOIN account_proxy b ON b.proxy_id=p.id
+                WHERE p.enabled=1 AND p.auto_assign=1 AND p.site_scope='doubao' AND p.mode='static'
+                GROUP BY p.id HAVING COUNT(b.account) < ?
+            )
+            SELECT a.id, a.created_at
+            FROM available a LEFT JOIN employee_proxy_cursor c ON c.singleton=1
+            ORDER BY a.occupied, CASE
+                WHEN (a.created_at, a.id) > (c.proxy_created_at, c.proxy_id) THEN 0
+                ELSE 1 END, a.created_at, a.id
+            LIMIT 1
         """, (config.DOUBAO_PROXY_ACCOUNT_LIMIT,)).fetchone()
         if not row:
             raise ValueError("暂无可用代理节点，请联系管理员补充节点")
         token = f"{os.getpid()}-{uuid.uuid4().hex}"
         conn.execute("INSERT INTO account_proxy(account,proxy_id,reservation,reservation_owner) VALUES(?,?,?,?)",
                      (account, row["id"], token, employee_id))
+        conn.execute("""
+            INSERT INTO employee_proxy_cursor(singleton, proxy_created_at, proxy_id) VALUES(1, ?, ?)
+            ON CONFLICT(singleton) DO UPDATE SET
+                proxy_created_at=excluded.proxy_created_at, proxy_id=excluded.proxy_id
+        """, (row["created_at"], row["id"]))
         conn.commit()
         return row["id"], token
     finally:
