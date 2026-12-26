@@ -65,7 +65,14 @@ def test_docs_page_uses_panel_style_and_swagger_is_off():
     client = TestClient(server.app)
     page = client.get("/docs")
     assert page.status_code == 200 and "text/html" in page.headers["content-type"]
-    assert "swagger-ui" not in page.text and "--accent:#0e7a59" in page.text
+    assert "swagger-ui" not in page.text
+    panel = client.get("/")
+    for response in (panel, page):
+        assert '<link rel="stylesheet" href="orbit.css">' in response.text
+    style = client.get("/orbit.css")
+    assert style.status_code == 200 and "text/css" in style.headers["content-type"]
+    for asset in ("orbit.svg", "orbit.webp", "starlight.svg"):
+        assert client.get("/" + asset).headers["content-type"].startswith("image/")
     assert "openapi.json" in page.text
     assert client.get("/redoc").status_code != 200 or "redoc" not in client.get("/redoc").text.lower()
 

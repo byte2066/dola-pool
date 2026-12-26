@@ -230,14 +230,49 @@ const reply = (index,data,status=200) => requests[index].resolve({ok:status===20
   assert.equal(node('#loginAgeBox').hidden,true);
   const mobile=execute('openAddAccount()');
   reply(21,{proxies:[]});await mobile;
-  node('#f_name').value='sms_test';
-  node('#f_phone').value='+86 138-0000-0000';
+  assert.match(dialog(),/id="f_phone"[\s\S]*id="f_name" value=""/);
+  const nameField=node('#f_name'), phoneField=node('#f_phone');
+  const inputPhone=value=>{phoneField.value=value;phoneField.oninput();};
+  const inputName=value=>{nameField.value=value;nameField.oninput();};
+  // The harness doesn't create fresh input nodes when the dialog is replaced.
+  nameField.value='';
+  inputPhone('138');
+  assert.equal(nameField.value,'138');
+  inputPhone('+86 138-0000-0000');
+  assert.equal(nameField.value,'13800000000');
+  let selection=[0,11];
+  nameField.setSelectionRange=(start,end)=>{selection=[start,end];};
+  nameField.onfocus();
+  assert.deepStrictEqual(selection,[11,11]);
+  inputName(nameField.value+'（工作）');
+  inputPhone('13900000000');
+  assert.equal(nameField.value,'13900000000（工作）');
+  inputPhone('');
+  assert.equal(nameField.value,'（工作）');
+  inputPhone('13800000000');
+  assert.equal(nameField.value,'13800000000（工作）');
+  inputName('我的账号');
+  inputPhone('13700000000');
+  assert.equal(nameField.value,'我的账号');
+  const smsName='13800000000（验证码）';
+  assert.equal(execute("fileBaseName('13800000000（验证码）.json')"),smsName);
+  assert.equal(execute("fileBaseName('测试(备用).json')"),'测试(备用)');
   node('#f_phoneTerms').checked=true;
+  for(const invalid of ['备注/工作','中'.repeat(33)]){
+    inputName(invalid);
+    const rejected=execute('submitAddAccount()');
+    assert.equal(requests.length,22);
+    await rejected;
+  }
+  inputName('');
+  inputPhone('+86 138-0000-0000');
+  inputName(nameField.value+'（验证码）');
+  assert.equal(nameField.value,smsName);
   const requestSms=execute('submitAddAccount()');
   assert.deepStrictEqual(JSON.parse(requests[22].options.body),
-    {name:'sms_test',site:'doubao',login_method:'phone',phone:'13800000000',terms_accepted:true,proxy_id:null});
+    {name:smsName,site:'doubao',login_method:'phone',phone:'13800000000',terms_accepted:true,proxy_id:null});
   reply(22,{job:'running'});await requestSms;
-  reply(23,{jobs:{sms_test:{status:'running',method:'phone',site:'doubao',phase:'waiting_user',
+  reply(23,{jobs:{[smsName]:{status:'running',method:'phone',site:'doubao',phase:'waiting_user',
     challenge:{kind:'code',id:'sms',code_length:4}}}});
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(node('#loginCodeBox').hidden,false);
@@ -251,7 +286,7 @@ const reply = (index,data,status=200) => requests[index].resolve({ok:status===20
   const smsAnswer=execute('submitLoginAnswer()');
   await execute('submitLoginAnswer()');
   assert.equal(requests.length,25);
-  assert.equal(requests[24].path,'/api/admin/jobs/sms_test/login-answer');
+  assert.equal(requests[24].path,'/api/admin/jobs/'+encodeURIComponent(smsName)+'/login-answer');
   assert.deepStrictEqual(JSON.parse(requests[24].options.body),{challenge_id:'sms',code:'0123'});
   assert.equal(node('#loginCode').value,'');
   reply(24,{ok:true});await smsAnswer;
@@ -281,5 +316,32 @@ const reply = (index,data,status=200) => requests[index].resolve({ok:status===20
   assert.equal(list.dataset.side,'up');
   assert.equal(list.style.bottom,'88px');
   assert.equal(list.style.top,'auto');
+
+  // 登录时能切换密码可见性，提交时必须恢复隐藏，慢请求和退场期间不重复提交。
+  const mask=node('#loginMask'), password=node('#loginPassword'), button=node('#loginBtn');
+  const classes=new Set();
+  mask.classList={contains:k=>classes.has(k),add:k=>classes.add(k),remove:(...keys)=>keys.forEach(k=>classes.delete(k))};
+  button.getAttribute=key=>button[key];
+  button.setAttribute=(key,value)=>button[key]=value;
+  node('#loginReveal').setAttribute=(key,value)=>node('#loginReveal')[key]=value;
+  node('#loginUser').value=' demo ';
+  password.type='password';
+  password.value='example-password';
+  execute('toggleLoginPassword()');
+  assert.equal(password.type,'text');
+  const before=requests.length;
+  const submitting=execute('submitLogin()');
+  await execute('submitLogin()');
+  assert.equal(password.type,'password');
+  assert.equal(requests.length,before+1);
+  assert.equal(requests[before].path,'/api/admin/login');
+  assert.deepStrictEqual(JSON.parse(requests[before].options.body),{username:'demo',password:'example-password'});
+  reply(before,{},503);
+  await submitting;
+  assert.equal(button['aria-busy'],'false');
+  assert.equal(node('#loginErr').style.display,'block');
+  classes.add('is-filling');
+  await execute('submitLogin()');
+  assert.equal(requests.length,before+1);
   console.log('local controls, pending GET deduplication, immediate dialogs, input preservation, stale response and retry: passed');
 })().catch(e=>{console.error(e);process.exit(1)});

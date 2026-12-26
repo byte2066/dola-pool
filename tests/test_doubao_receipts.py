@@ -184,7 +184,7 @@ const esc=s=>String(s).replaceAll('<','&lt;'), assert=require('assert');
 assert.equal(doubaoReceipt({}), '');
 const r={agent:'Agent-GeneralTask',tool:'video_generation',model:'<script>',binding:'unknown',expected:4};
 const out=doubaoReceipt({doubao_receipt:r});
-assert(out.includes('待核验')&&out.includes('video_generation')&&!out.includes('<script>'));
+assert(out.includes('未提供完整的逐图绑定明细')&&out.includes('video_generation')&&!out.includes('<script>'));
 assert(doubaoReceipt({doubao_receipt:{...r,matched:4,binding:'verified'}}).includes('已绑定 4/4'));
 assert(doubaoReceipt({doubao_receipt:{...r,binding:'search'}}).includes('联网搜图'));
 """], check=True)

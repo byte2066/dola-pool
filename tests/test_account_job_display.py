@@ -272,8 +272,8 @@ def test_link_only_preview_uses_short_lived_stream_capability():
     start=html.index('async function playLinkOnlyTask(id,btn)')
     end=html.index('function videoRelayUrl(url)',start)
     code=html[start:end]
-    assert "playLinkOnlyTask(\\''+esc(t.id)+'\\',this)" in html
-    assert "playLinkOnlyTask(\\''+esc(v.id)+'\\',this)" in html
+    video_cell = html[html.index('function taskVideoCell('):html.index('async function previewRetainedTask(')]
+    video_actions = html[html.index('function videoActions('):html.index('function videoDimensions(')]
     script=r"""
 const assert=require('assert');
 let answer={playback_url:'/preview/abc_DEF-123.mp4?relay=1'};
@@ -282,17 +282,25 @@ const api=async(url,options)=>{calls.push([url,options]);return answer;};
 const playVideo=(url,noRelay)=>played.push([url,noRelay]);
 const alert=message=>alerts.push(String(message));
 const dialogText=(strings,...values)=>strings.reduce((out,s,i)=>out+s+(i<values.length?values[i]:''),'');
-"""+code+r"""
+const esc=String, blank=()=>'';
+const deliveryBadge=blank, watermarkBadge=blank, quotaClaimBadge=blank, sourceDetailLine=blank, upscaleCell=blank;
+"""+video_cell+video_actions+code+r"""
 (async()=>{
-  const btn={disabled:false,textContent:'预览'};
-  await playLinkOnlyTask('task/1',btn);
-  assert.deepStrictEqual(calls,[['/api/admin/tasks/task%2F1/playback-token',{method:'POST'}]]);
-  assert.deepStrictEqual(played,[['/preview/abc_DEF-123.mp4?relay=1',true]]);
-  assert.deepStrictEqual(alerts,[]);
-  assert.equal(btn.disabled,false);assert.equal(btn.textContent,'预览');
+  const video={id:'task/1',video_url:'/v/task.mp4',delivery_policy:'link_only'};
+  for(const markup of [taskVideoCell(video,true),taskVideoCell(video,false),videoActions(video)]){
+    const button=markup.match(/<button([^>]+)>预览<\/button>/)[1];
+    const btn={playLinkOnlyTask,disabled:false,textContent:'预览',dataset:{id:button.match(/data-id="([^"]+)"/)[1]}};
+    const click=button.match(/onclick="([^"]+)"/)[1];
+    await require('vm').runInNewContext(click,btn);
+    assert.deepStrictEqual(calls.splice(0),[['/api/admin/tasks/task%2F1/playback-token',{method:'POST'}]]);
+    assert.deepStrictEqual(played.splice(0),[['/preview/abc_DEF-123.mp4?relay=1',true]]);
+    assert.deepStrictEqual(alerts,[]);
+    assert.equal(btn.disabled,false);assert.equal(btn.textContent,'预览');
+  }
   answer={playback_url:'https://cdn.example/external.mp4'};
+  const btn={disabled:false,textContent:'预览'};
   await playLinkOnlyTask('task2',btn);
-  assert.equal(played.length,1);
+  assert.equal(played.length,0);
   assert.equal(alerts.length,1);assert(alerts[0].includes('有效的临时播放地址'));
   assert.equal(btn.disabled,false);assert.equal(btn.textContent,'预览');
 })().catch(error=>{console.error(error);process.exit(1)});

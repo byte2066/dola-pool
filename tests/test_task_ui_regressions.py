@@ -23,6 +23,366 @@ def run(coro):
         loop.close()
 
 
+def _run_list_script(checks):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node required")
+    html = (ROOT / "web/index.html").read_text(encoding="utf-8")
+    source = html.split("<script>", 1)[1].split("/* 启动：", 1)[0]
+    script = r"""
+const assert = require('node:assert/strict');
+const rows = {children:[]}, localStorage = {getItem:()=>''}, setInterval = () => {};
+const elements = {'#taskRows': rows};
+const document = {
+  querySelector: s => elements[s] || null,
+  querySelectorAll: () => [], getElementById: () => null
+};
+""" + source + checks
+    result = subprocess.run(
+        [node], input=script, text=True, encoding="utf-8", capture_output=True, timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_dashboard_trend_handles_empty_days_and_preserves_both_counts():
+    _run_list_script(r"""
+const week = Array.from({length:7}, (_,i)=>({day:'12-'+(20+i),completed:0,failed:0}));
+assert.match(trendPlot(week), /暂无/);
+week[0].completed = 1;
+week[6].failed = 109;
+const graph = trendPlot(week);
+const labels = [...graph.matchAll(/aria-label="([^"]+)"/g)].map(m=>m[1]);
+assert.equal(labels.length, 7);
+assert.equal(labels[0], '12-20，出片 1，失败 0');
+assert.equal(labels[1], '12-21，出片 0，失败 0');
+assert.equal(labels[6], '12-26，出片 0，失败 109');
+assert.doesNotMatch(graph, /NaN|Infinity/);
+const lines = [...graph.matchAll(/<polyline points="([^"]+)"/g)];
+assert.equal(lines.length, 2);
+for(const line of lines){
+  const values = line[1].split(' ').map(pair=>Number(pair.split(',')[1]));
+  assert.equal(values.length, 7);
+  assert.ok(values.every(y=>y>=0 && y<=100));
+}
+""")
+
+
+def test_task_list_keeps_full_records_in_details_and_limits_selection_to_visible_rows():
+    _run_list_script(r"""
+mountThumbnails = () => {};
+const failed = {
+  id:'video_failed', status:'failed', prompt:'开头'.repeat(500)+'<提示词末尾>',
+  error:'【提交受限】拒绝本次提交（710022004）'+'x'.repeat(2000)+'<原始错误末尾>',
+  reference_count:9, reference_thumbs:JSON.stringify(Array.from({length:8},(_,i)=>i+'.jpg')),
+  attempt_history:JSON.stringify([{account:'old',stage:'首次尝试'}]),
+  doubao_receipt:{agent:'测试智能体'}, retry_block:'禁止重复提交'
+};
+const row=taskRow(failed), detail=taskDetailContent(failed);
+assert.match(row,/提交受限.*710022004/);
+assert.match(row,/9 张/);
+assert.doesNotMatch(row,/测试智能体|首次尝试|提示词末尾|原始错误末尾/);
+assert.equal((detail.match(/data-thumb=/g)||[]).length,8);
+for(const text of ['&lt;原始错误末尾&gt;', '&lt;提示词末尾&gt;', '首次尝试', '测试智能体', '禁止重复提交']){
+  assert.ok(detail.includes(text),text);
+}
+assert.doesNotMatch(detail,/onclick="retryTask/);
+const done = {id:'img_done', task_type:'image', status:'completed',
+  work_video_results:JSON.stringify([{video_url:'/first.png'},{video_url:'/last.png'}])};
+assert.match(taskRow(done),/previewImage/);
+assert.doesNotMatch(taskRow(done),/last\.png/);
+assert.match(taskDetailContent(done),/last\.png/);
+const watching = {id:'video_watch', status:'failed', recover_state:'watching', execution_stage:'awaiting_confirmation'};
+const processing = {id:'video_run', status:'processing', execution_stage:'acknowledged'};
+TASK_MAP = {failed, done, watching, processing};
+SEL.tasks.add(failed.id);
+SEL.tasks.add(done.id);
+filterTasks('failed');
+assert.deepEqual([...SEL.tasks],[failed.id]);
+assert.doesNotMatch(rows.innerHTML,/video_watch|img_done/);
+filterTasks('active');
+assert.equal(SEL.tasks.size,0);
+assert.match(rows.innerHTML,/等待确认/);
+assert.match(rows.innerHTML,/等待接管/);
+assert.equal((rows.innerHTML.match(/disabled/g)||[]).length,2);
+assert.doesNotMatch(rows.innerHTML,/toggleTaskMenu/);
+watching.status='completed';
+filterTasks('completed');
+assert.match(rows.innerHTML,/video_watch/);
+assert.equal((rows.innerHTML.match(/disabled/g)||[]).length,1);
+""")
+
+
+def test_review_filter_only_contains_unconfirmed_plans():
+    _run_list_script(r"""
+mountThumbnails = () => {};
+const plan = {id:'video_plan', status:'failed', failure_stage:'plan_blocked',
+  error:'【上游·内容审核】【创作参数未确认】原始原因', doubao_receipt:{trial:{review:{reason:'核对<原图>'}}}};
+const clip = {id:'video_clip', status:'completed',doubao_receipt:{binding:'unknown',has_video:true}};
+const limited = {id:'video_limited', status:'failed', failure_stage:'rate_limited', error:'【确认请求受限】拒绝（710022002）'};
+const recovering = {...plan,id:'video_recovering',recover_state:'watching'};
+const done = {...clip,id:'video_done',status:'completed'};
+TASK_MAP = {plan,clip,limited,recovering,done};
+let totals;
+updateListTabs = (selector,filter,counts) => { totals=counts; };
+filterTasks('review');
+assert.deepEqual(totals, {all:5,active:1,completed:2,review:1,failed:1});
+assert.deepEqual(visibleTasks,[plan]);
+assert.match(rows.innerHTML,/人工核对/);
+assert.match(rows.innerHTML,/核对&lt;原图&gt;/);
+assert.doesNotMatch(rows.innerHTML,/上游·内容审核|<原图>/);
+assert.match(taskDetailContent(plan),/原始原因/);
+assert.match(taskStatus(clip),/已完成/);
+assert.doesNotMatch(taskDetailContent(clip),/确认交付原片|复查回执/);
+assert.match(taskResult({...plan,doubao_receipt:{trial:{clarification_blocked_at:1}}}),/追问未确认/);
+assert.match(taskStatus(plan,true),/toggleTaskMenu/);
+assert.equal(plan.status,'failed');
+filterTasks('failed');
+assert.deepEqual(visibleTasks,[limited]);
+assert.match(rows.innerHTML,/710022002/);
+assert.match(taskStatus(recovering),/后台取回/);
+assert.match(taskStatus(done),/已完成/);
+""")
+
+
+def test_task_tabs_default_to_video_and_ignore_late_responses():
+    _run_list_script(r"""
+mountThumbnails = () => {};
+for(const id of ['tasksCount','search_tasks','dplusStats','taskStatsToggle','tasksTable']){
+  elements['#'+id]={hidden:true, setAttribute(){}, querySelector:()=>({})};
+}
+const requests=[];
+api=url=>new Promise(resolve=>requests.push({url,resolve}));
+const video={id:'video_1',status:'failed'}, image={id:'img_2',task_type:'image',status:'completed'};
+(async()=>{
+  const first=loadTasks();
+  assert.equal(requests[0].url,'/api/admin/tasks?task_type=video');
+  requests[0].resolve({tasks:[video,image]});
+  await first;
+  assert.deepEqual(visibleTasks,[video]);
+  filterTasks('failed');
+  SEL.tasks.add(video.id);
+  const late=loadTasks();
+  const switching=switchTaskType({dataset:{type:'image'},id:'imageTaskTab'});
+  assert.equal(SEL.tasks.size,0);
+  assert.deepEqual(visibleTasks,[]);
+  assert.equal(requests[2].url,'/api/admin/tasks?task_type=image');
+  requests[2].resolve({tasks:[image]});
+  await switching;
+  requests[1].resolve({tasks:[video]});
+  await late;
+  assert.deepEqual(visibleTasks,[image]);
+  SEARCH.tasks='cat & dog';
+  const search=loadTasks();
+  assert.equal(requests[3].url,'/api/admin/tasks?task_type=image&q=cat%20%26%20dog');
+  requests[3].resolve({tasks:[]});
+  await search;
+  assert.match(rows.innerHTML,/没有匹配的任务/);
+})().catch(e=>{console.error(e);process.exit(1)});
+""")
+
+
+def test_admin_task_type_filters_before_limit_and_preserves_mixed_default(tmp_path, monkeypatch):
+    import server
+    from dola_pool.tasks.store import TaskStore
+
+    storage = TaskStore(str(tmp_path / "tasks.db"))
+    monkeypatch.setattr(server, "store", storage)
+    monkeypatch.setattr(server, "_admin_auth", lambda *_: None)
+    for i, kind in enumerate(("image", "video", "video")):
+        storage.create(f"t{i}", "seedance-2.0-fast", "cat" if i < 2 else "dog", "16:9", 5, task_type=kind)
+        storage.update(f"t{i}", created_at=100 + i)
+    storage.update("t1", task_type=None)
+
+    def ids(**kwargs):
+        return [row["id"] for row in run(server.admin_tasks(**kwargs))["tasks"]]
+
+    assert ids(limit=1, task_type="image") == ["t0"]
+    assert ids(limit=1, q="cat", task_type="image") == ["t0"]
+    assert ids(task_type="video") == ["t2", "t1"]
+    assert ids(q="cat") == ["t1", "t0"]
+    assert ids() == ["t2", "t1", "t0"]
+
+
+def test_all_lists_share_independent_page_sizes_and_clamp_after_refresh():
+    _run_list_script(r"""
+assert.deepEqual(PAGE_SIZES,[50,100,200]);
+const data=Array.from({length:205},(_,i)=>i);
+for(const kind of ['dash','accounts','proxies','nodes','tasks','videos','keys','staff','employee']){
+  const top=elements['#'+kind+'Pager']={scrollIntoView(){}},end=elements['#'+kind+'PagerEnd']={};
+  const click=(host,dataset)=>host.onclick({target:{closest:()=>({dataset})}});
+  let result,records=data;
+  function render(){result=pageRows(kind,records,render);}
+  render();
+  assert.deepEqual(result,data.slice(0,50));
+  assert.match(top.innerHTML,/1–50 \/ 205/);
+  assert.equal(top.innerHTML,end.innerHTML);
+  click(top,{page:'5'});
+  assert.deepEqual(result,[200,201,202,203,204]);
+  render();
+  assert.deepEqual(result,[200,201,202,203,204]);
+  click(end,{size:'100'});
+  assert.deepEqual(result,data.slice(0,100));
+  click(top,{page:'2'});
+  assert.deepEqual(result,data.slice(100,200));
+  click(top,{size:'200'});
+  assert.deepEqual(result,data.slice(0,200));
+  click(top,{size:'30'});
+  assert.equal(pageState(kind).size,200);
+  click(top,{page:'2'});
+  records=data.slice(0,1);
+  render();
+  assert.equal(pageState(kind).page,1);
+  assert.deepEqual(result,[0]);
+  assert.equal(end.innerHTML,'');
+  records=[];
+  render();
+  assert.deepEqual(result,[]);
+  assert.doesNotMatch(top.innerHTML,/NaN|1–0/);
+}
+""")
+
+
+def test_history_lists_expand_short_server_windows_and_select_only_current_page():
+    _run_list_script(r"""
+mountThumbnails=()=>{};
+for(const id of ['tasksPager','tasksCount','tasksMore','taskStatsToggle','dplusStats',
+    'videosPager','videosCount','videosMore','videoRows','videoStat','videoSelect','selAllV','btnDelVideos','btnStoreVideos']){
+  elements['#'+id]={children:[],style:{},hidden:true,textContent:'',querySelector:()=>({})};
+}
+const click=(kind,dataset)=>q('#'+kind+'Pager').onclick({target:{closest:()=>({dataset})}});
+const records=Array.from({length:261},(_,i)=>({id:'item_'+i,status:i%2?'failed':'completed',video_url:i%2?'':'/a.mp4'}));
+const requests=[];
+api=async url=>{
+  requests.push(url);
+  const kind=url.includes('tasks')?'tasks':'videos';
+  const limit=Number(new URL(url,'http://localhost').searchParams.get('limit'))||(kind==='tasks'?50:100);
+  return {limit,[kind]:records.slice(0,limit)};
+};
+(async()=>{
+  await loadTasks();
+  assert.equal(requests.length,2);
+  assert.equal(visibleTasks.length,50);
+  assert.equal(q('#tasksMore').hidden,false);
+  await q('#tasksMore').onclick();
+  assert.equal(q('#tasksMore').hidden,true);
+  assert.equal(Object.keys(TASK_MAP).length,261);
+  SEL.tasks.add('item_1');
+  click('tasks',{page:'6'});
+  assert.equal(SEL.tasks.size,0);
+  assert.deepEqual(visibleTasks,records.slice(250));
+  await loadTasks();
+  assert.deepEqual(visibleTasks,records.slice(250));
+  filterTasks('failed');
+  assert.deepEqual(visibleTasks,records.filter((_,i)=>i%2).slice(0,50));
+  click('tasks',{size:'100'});
+  assert.equal(visibleTasks.length,100);
+  await loadVideos();
+  assert.equal(visibleVideos.length,50);
+  toggleAllVideos(true);
+  assert.equal(selVideos.size,50);
+  click('videos',{page:'3'});
+  assert.deepEqual(visibleVideos,records.slice(100,150));
+  assert.equal(selVideos.size,0);
+  filterVideos('normal');
+  assert.deepEqual(visibleVideos,records.filter((_,i)=>!(i%2)).slice(0,50));
+  click('videos',{size:'200'});
+  assert.equal(visibleVideos.length,100);
+  assert.equal(pageState('tasks').size,100);
+})().catch(e=>{console.error(e);process.exit(1)});
+""")
+
+
+def test_account_list_keeps_pending_actions_and_limits_cross_page_selection():
+    _run_list_script(r"""
+for(const id of ['accountCount','accountRows','accountsPager','accountSortName','accountSortTime',
+                 'accountSortSmall','groupBar','accountPoints','batchCaption','batchScope','selAll']){
+  elements['#'+id]={children:[]};
+}
+const accounts=Array.from({length:51},(_,i)=>({
+  name:'user'+i,group:i?'满额':'异常',created_at:i+1,remaining:2,limit:4,
+  site:'doubao',login_ok:1,scheduling:true
+}));
+const first=accounts[0];
+first.note='备注<正文>';
+first.login_environment={login_recorded:true,method:'phone',browser:'测试浏览器'};
+first.same_login=['重复登录'];
+first.proxy_mode='dynamic';
+accountSnapshot={a:{accounts},j:{jobs:{pending:{
+  kind:'add',status:'failed',retryable:true,error:'<失败原因>'
+}}}};
+renderAccounts();
+assert.equal(accountRows.length,51);
+assert.match(q('#accountRows').innerHTML,/retryAddJob/);
+assert.doesNotMatch(q('#accountRows').innerHTML,/deleteAddJob|deleteSelectedAccounts|exportAccountCookies/);
+const pending=accountDetailContent(accountRows[0]);
+assert.match(pending,/&lt;失败原因&gt;/);
+assert.match(pending,/deleteAddJob/);
+selPage();
+assert.equal(selAccounts.size,50);
+assert.ok(!selAccounts.has('pending'));
+assert.equal(q('#selAll').indeterminate,true);
+accGo(2);
+assert.deepEqual(accountRows,[first]);
+toggleAll(true);
+assert.equal(selAccounts.size,accounts.length);
+setGroupFilter('异常');
+assert.deepEqual([...selAccounts],[first.name]);
+assert.equal(q('#selAll').checked,true);
+assert.doesNotMatch(accountRow(first),/测试浏览器|重复登录|rotateIp/);
+const detail=accountDetailContent(first);
+for(const part of ['测试浏览器','重复登录','rotateIp','备注&lt;正文&gt;','recoverAccount','exportAccountCookies']){
+  assert.ok(detail.includes(part),part);
+}
+setSearch('accounts','找不到的账号');
+assert.equal(selAccounts.size,0);
+assert.equal(q('#selAll').disabled,true);
+""")
+
+
+def test_video_filters_prune_selection_and_respect_storage_eligibility():
+    _run_list_script(r"""
+for(const id of ['videoRows','videosCount','videoStat','videoSelect','selAllV','btnDelVideos','btnStoreVideos']){
+  elements['#'+id]={children:[],style:{},textContent:''};
+}
+const original={id:'video_original',prompt:'a'.repeat(500)+'<完整提示>',video_url:'/a.mp4',video_duration:7};
+const link={...original,id:'video_link',delivery_policy:'link_only'};
+const stored={...original,id:'video_stored',storage_url:'/stored.mp4'};
+const missing={...original,id:'video_missing',file_exists:false};
+const deleted={id:'video_deleted',video_url:''};
+STORAGE_READY=true;
+videoRecords=[original,link,stored,missing,deleted];
+filterVideos('all');
+toggleAllVideos(true);
+assert.equal(q('#selAllV').checked,true);
+assert.deepEqual(selectedForStorage(),[original.id]);
+filterVideos('normal');
+assert.deepEqual([...selVideos],[original.id,link.id]);
+toggleVideoSel(original.id,false);
+assert.equal(q('#selAllV').indeterminate,true);
+assert.equal(q('#btnStoreVideos').disabled,true);
+assert.equal(q('#btnDelVideos').disabled,false);
+filterVideos('stored');
+assert.equal(selVideos.size,0);
+assert.equal(q('#btnDelVideos').disabled,true);
+assert.match(q('#videoRows').innerHTML,/stored\.mp4/);
+assert.doesNotMatch(q('#videoRows').innerHTML,/完整提示/);
+assert.match(videoDetailContent(stored),/&lt;完整提示&gt;/);
+assert.match(videoDetailContent(original),/startUpscale/);
+assert.doesNotMatch(videoDetailContent(link),/startUpscale|onclick="storeVideo/);
+filterVideos('missing');
+assert.deepEqual(visibleVideos,[missing]);
+filterVideos('deleted');
+assert.deepEqual(visibleVideos,[deleted]);
+assert.doesNotMatch(q('#videoRows').innerHTML,/预览|复制链接/);
+toggleAllVideos(true);
+videoRecords=[original];
+renderVideoRows();
+assert.equal(selVideos.size,0);
+assert.equal(q('#selAllV').disabled,true);
+assert.match(q('#videoRows').innerHTML,/清除筛选/);
+""")
+
+
 def test_account_batch_delete_reaches_selected_accounts_only():
     html = (ROOT / "web/index.html").read_text(encoding="utf-8")
     assert 'onclick="deleteSelectedAccounts()"' in html

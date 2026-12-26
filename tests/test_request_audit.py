@@ -197,6 +197,25 @@ def test_earlier_sse_error_not_overwritten_or_duplicated():
     assert "private" not in str(errors)
 
 
+def test_admin_detail_shows_retry_and_escapes_diagnostics():
+    from test_task_ui_regressions import _run_list_script
+    _run_list_script(r"""
+const record = {id:'img_done', task_type:'image', status:'completed',
+  attempt_history:JSON.stringify([
+    {account:'first',outcome:'failed',stage:'生图提交',requests:[{
+      route:'direct',exit_ip:'203.0.113.5',probe:'observed',stage:'生图提交',
+      errors:[{code:'710022002',message:'<错误原文>',throttle_scope:'unknown'}]}]},
+    {account:'next',outcome:'completed',stage:'生图完成',requests:[{
+      route:'proxy',probe:'failed',stage:'生图提交'}]}
+  ])};
+const detail = taskDetailContent(record);
+for(const item of ['第 1 次','第 2 次','203.0.113.5','直连','代理','探测失败','710022002',
+                   '限流范围未知','&lt;错误原文&gt;','成功','失败'])assert.ok(detail.includes(item),item);
+assert.doesNotMatch(detail,/<错误原文>|undefined|IP 被限流/);
+assert.doesNotMatch(taskRow(record),/203.0.113.5/);
+""")
+
+
 def test_no_attempt_queue_timeout_not_an_upstream_rejection(admin):
     from dola_pool.dialogue import failure_text
     text = "能接这一单的号都在出片中，排队到任务时限仍未空出；请稍后重试"

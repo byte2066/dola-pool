@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1360" height="450" viewBox="0 0 1360 450" fill="none">
+  <defs>
+    <linearGradient id="arc">
+      <stop stop-color="#87c4ff" stop-opacity="0"/>
+      <stop offset=".55" stop-color="#91bbff" stop-opacity=".48"/>
+      <stop offset="1" stop-color="#baa0ff" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="halo">
+      <stop stop-color="#c8ddff"/>
+      <stop offset=".18" stop-color="#80aaff" stop-opacity=".5"/>
+      <stop offset="1" stop-color="#719aff" stop-opacity="0"/>
+    </radialGradient>
+    <g id="star">
+      <circle r="15" fill="url(#halo)"/>
+      <path d="M0-8Q.5-.6 8 0Q.5.6 0 8Q-.5.6-8 0Q-.5-.6 0-8" fill="#f1f7ff"/>
+    </g>
+    <pattern id="dust" width="417" height="199" patternUnits="userSpaceOnUse">
+      <path d="M6 53h.1m28 64h.1m85-32h.1m-10 74h.1m34-115h.1m37 84h.1m63-29h.1m26 58h.1m52-83h.1m18-40h.1m42 151h.1m24-144h.1M44 12h.1m223 40h.1m-135 66h.1m187 12h.1m-99-113h.1m167 83h.1"
+        stroke="#acbfff" stroke-opacity=".64" stroke-width="1.2" stroke-linecap="round"/>
+      <circle cx="69" cy="65" r="1.1" fill="#a9bfff"/>
+      <circle cx="296" cy="107" r=".9" fill="#dedaff"/>
+    </pattern>
+    <linearGradient id="fade" x2="0" y2="1">
+      <stop stop-color="white"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="sky"><rect width="1360" height="450" fill="url(#fade)"/></mask>
+  </defs>
+  <g mask="url(#sky)">
+    <rect width="1360" height="450" fill="url(#dust)"/>
+    <g stroke="url(#arc)" stroke-width=".8">
+      <path d="M260 265Q895-56 1430 124"/>
+      <path d="M385 315Q976-42 1420 98" opacity=".55"/>
+      <path d="M595 25Q1005 270 1425 57" opacity=".45"/>
+    </g>
+    <use href="#star" transform="translate(640 117) scale(.74)"/>
+    <use href="#star" transform="translate(931 73) scale(1.25)"/>
+    <use href="#star" transform="translate(1194 130) scale(.7)"/>
+    <use href="#star" transform="translate(387 125) scale(.51)"/>
+    <use href="#star" transform="translate(765 212) scale(.5)"/>
+    <use href="#star" transform="translate(1321 57) scale(.45)"/>
+  </g>
+</svg>

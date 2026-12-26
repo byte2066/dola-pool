@@ -300,6 +300,41 @@ def test_only_one_writer_can_reserve_followup(api, monkeypatch, approved):
     assert dp.submits == row["quota_claimed"] == 1 and dp.replies == [ACK_TEXT, gen.CONFIRM_REPLY]
 
 
+def test_history_panel_uses_evidence_and_keeps_recovery_distinct():
+    import subprocess
+    from pathlib import Path
+    html = (Path(__file__).parents[1] / "web/index.html").read_text()
+    js = html[html.index("function recoverNote("):html.index("function errBlock(")]
+    subprocess.run(["node", "-e", js + """
+const assert=require('node:assert/strict'),liveSpan=(k,t)=>k+t,fmtHM=String;
+const t={status:'processing',execution_stage:'acknowledged',created_at:10,started_at:12,
+  progress:{typical_seconds:420},doubao_receipt:{trial:{reply_ack_at:20}}};
+assert.equal(videoPhase(t),'等待接管');
+assert(!costCell(t).includes('eta'));
+assert(costCell(t).includes('run20'));
+t.doubao_receipt.trial.clarification_at=28;
+assert.equal(videoPhase(t),'复核追问');
+t.doubao_receipt.trial.followup_intent_at=40;
+assert.equal(videoPhase(t),'核对回执');
+t.execution_stage='executing';
+t.doubao_receipt.trial.render_started_at=50;
+assert.equal(videoPhase(t),'生成中');
+assert(costCell(t).includes('eta50'));
+t.status='failed';t.recover_state='watching';
+assert.equal(videoPhase(t),'后台取回');
+assert(recoverNote(t).includes('只读查询原会话'));
+assert(costCell(t).includes('含后台取回'));
+t.execution_stage='awaiting_confirmation';
+assert.equal(videoPhase(t),'等待确认');
+assert(costCell(t).includes('含等待确认'));
+assert(recoverNote(t).includes('尚未看到视频调用'));
+t.status='completed';
+assert.equal(videoPhase(t),'');
+t.status='failed';t.recover_state='gave_up';
+assert.equal(videoPhase(t),'');
+"""], check=True)
+
+
 @pytest.mark.parametrize("change", [
     "全片生成两次。", "本次会生成两个不同的视频。", "原任务已完成。", "时长以五秒为准。",
     "各做一个版本。", "画幅改成横屏。", "另外再做一份。", "再做一条。", "Generate twice.",

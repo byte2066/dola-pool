@@ -1,0 +1,81 @@
+@font-face{font-family:"IBM Plex Sans";src:url("fonts/plex-sans-latin-wght.woff2") format("woff2");font-weight:100 700;font-style:normal;font-display:swap;
+  unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+2000-206F,U+2074,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:"IBM Plex Mono";src:url("fonts/plex-mono-latin-400.woff2") format("woff2");font-weight:400;font-style:normal;font-display:swap}
+@font-face{font-family:"IBM Plex Mono";src:url("fonts/plex-mono-latin-500.woff2") format("woff2");font-weight:500;font-style:normal;font-display:swap}
+
+/* 星环工作台与接口文档共用。浮层和吸顶工具栏保留实色，避免长列表透过。 */
+:root{
+  color-scheme:dark;
+  --frame:#060a18;--surface:#0e162d;--raised:#151f3b;--field:#090f23;--hover:#1c294a;--active:#263962;
+  --border:#a4bfff30;--rule:#a4bfff1c;--control:#405174;--control-hi:#738cbb;
+  --text:#f1f5ff;--label:#d2dcf3;--muted:#acbad7;--faint:#91a1c3;
+  --accent:#9cbaff;--accent-soft:#7195ff24;--primary:linear-gradient(108deg,#426ff1,#7354e7);
+  --positive:#65dfc1;--negative:#ff94a7;--warning:#ffc985;--info:#91bcff;
+  --pill-positive-bg:#163739;--pill-positive-ink:#76e8c5;
+  --pill-negative-bg:#402135;--pill-negative-ink:#ff9fb0;
+  --pill-warning-bg:#372c27;--pill-warning-ink:#ffd091;
+  --pill-info-bg:#1c3056;--pill-info-ink:#a5c9ff;
+  --pill-neutral-bg:#23304d;--pill-neutral-ink:#bfcae3;
+  --panel:linear-gradient(128deg,#162342c9,transparent 50%),#0d152bd9;
+  --shine:inset 0 1px 0 #d0dfff0b,0 12px 32px #02051426;
+  --float:inset 0 0 0 1px #aec5ff3b,0 20px 64px #01041291,0 3px 16px #01041055;
+  --scrim:#010513a8;
+  --radius-card:16px;--radius-control:8px;--side:224px;--top:60px;--pad:clamp(20px,2.1vw,38px);
+  --font:"IBM Plex Sans","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,Consolas,monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0;scrollbar-width:thin;scrollbar-color:var(--control) transparent}
+html{background:var(--frame);scrollbar-gutter:stable}
+body{font:14px/1.5 var(--font);color:var(--text);min-height:100vh;font-variant-numeric:tabular-nums;
+  -webkit-font-smoothing:antialiased;display:flow-root;
+  background:url("starlight.svg") right top / min(100%,1360px) auto no-repeat,
+    radial-gradient(ellipse 64% 430px at 73% 40px,#44348d42,transparent),
+    radial-gradient(ellipse 65% 510px at 25% 0,#173c7770,transparent),var(--frame)}
+button,input,select,textarea{font:inherit;color:inherit}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline;text-underline-offset:3px}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+::selection{background:#425ca4;color:white}
+::placeholder{color:var(--faint);opacity:1}
+input:-webkit-autofill{-webkit-text-fill-color:var(--text);box-shadow:inset 0 0 0 60px var(--field)}
+.sidebar{position:fixed;inset:0 auto 0 0;width:var(--side);z-index:30;display:flex;flex-direction:column;
+  padding:0 14px 16px;background:linear-gradient(#0d1732,#080e21 53%,#060a18);border-right:1px solid var(--border)}
+.sidebar::before{content:"";position:absolute;inset:auto 0 0;height:clamp(260px,100vh - 396px,490px);z-index:-1;
+  background:url("orbit.webp") 31% 50% / auto 100% no-repeat;pointer-events:none;
+  mask-image:linear-gradient(transparent,#000b 28%,#000e 52%,#0008 75%,transparent 96%)}
+.brand{display:flex;align-items:center;flex:none;gap:9px;height:var(--top);padding:0 9px;
+  font-size:19px;font-weight:600;letter-spacing:.19em;white-space:nowrap;color:var(--text)}
+.brand img{width:34px;height:34px;flex:none;filter:drop-shadow(0 0 12px #759dff73)}
+.brand small{font-size:12px;letter-spacing:.04em;color:var(--muted);font-weight:400}
+.side-nav{display:flex;flex-direction:column;gap:5px;flex:1;min-height:0;overflow-y:auto;margin-top:24px}
+.nav-item{display:flex;align-items:center;gap:12px;padding:0 14px;border:0;border-radius:10px;
+  color:#c1cfea;background:none;font-size:14px;cursor:pointer;text-align:left}
+.nav-item:hover{background:#a0bcff12;text-decoration:none;color:var(--text)}
+.nav-item.on{color:#f6f9ff;font-weight:600}
+.nav-item.on,.nav-ind{background:linear-gradient(105deg,#355cc481,#6d5bef47);
+  box-shadow:inset 0 0 0 1px #92b3ff44,inset 0 1px 0 #b7d0ff1a}
+.side-foot,.topbar{position:fixed;top:0;left:var(--side);right:0;height:var(--top);z-index:31;
+  display:flex;align-items:center;gap:10px;padding:0 var(--pad);
+  background:#080f22b8;backdrop-filter:blur(18px);border-bottom:1px solid var(--rule)}
+.top-sep{width:1px;height:16px;background:var(--control);margin:0 6px;flex:none}
+main{margin:var(--top) 0 0 var(--side);padding:var(--pad) var(--pad) 48px;min-width:0}
+.page-title{font-size:24px;line-height:32px;font-weight:600;letter-spacing:.04em;color:var(--text);margin:0;white-space:nowrap}
+@media(max-height:710px){.sidebar::before{opacity:.32}}
+@media(max-height:560px){.sidebar::before{display:none}}
+@media(max-width:1100px){
+  :root{--pad:20px}
+  .sidebar{position:relative;inset:auto;width:auto;padding:14px var(--pad) 0;border:0;border-bottom:1px solid var(--border);
+    background:linear-gradient(90deg,#091127 35%,#0b162c40 90%),url("orbit.webp") right -120px top 28% / 570px auto no-repeat,#070d20}
+  .sidebar::before{display:none}
+  .brand{height:34px;padding:0;font-size:17px}
+  .brand img{width:30px;height:30px}
+  .side-nav{flex-direction:row;overflow-x:auto;overflow-y:hidden;gap:4px;margin-top:10px;scrollbar-width:none}
+  .nav-item{flex:none;white-space:nowrap;padding:0 11px;border-radius:8px;background:#090f23a3;color:var(--label)}
+  .side-foot,.topbar{position:static;height:auto;background:none;border:0;backdrop-filter:none}
+  main{margin:0;padding-top:20px}
+}
+@media(max-width:640px){
+  :root{--pad:14px;--radius-card:13px}
+  .page-title{font-size:20px;line-height:28px}
+  .sidebar{background-position:center,right -215px top 31%}
+}
