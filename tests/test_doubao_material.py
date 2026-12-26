@@ -157,51 +157,28 @@ def delayed_card(*uris, vid="v0abc", **kwargs):
 ORIGINALS = ("ref0", "ref1", "ref2", "ref3")
 
 
-def test_same_video_refreshes_late_user_creation_before_delivery(tmp_path, monkeypatch):
-    dp = Flow([chain(delayed_card()), TimeoutError(), chain(), chain(delayed_card(*ORIGINALS))], [])
-    events = []
-    result = run(dp, tmp_path, monkeypatch, on_poll=lambda now, **kw: events.append(kw))
-    assert [e["doubao_receipt"]["binding"] for e in events if "doubao_receipt" in e] == ["unknown", "verified"]
-    assert not result["validation_error"] and result["doubao_receipt"]["matched"] == 4
-    assert dp.submits == 1 and not dp.replies and len(dp.downloaded) == 1
-
-
-@pytest.mark.parametrize("thread", ["thread-A", "thread-B"])
-def test_recovery_waits_for_same_thread_without_resubmitting(tmp_path, monkeypatch, thread):
+@pytest.mark.parametrize("resume", [False, True])
+def test_sparse_video_does_not_wait_for_late_usage_details(tmp_path, monkeypatch, resume):
     from test_doubao_receipts import attached
-    late = dict(delayed_card(*ORIGINALS), conversation_id="child-id", thread_id=thread)
-    dp = Flow([chain(attached(*ORIGINALS), parent())], [chain(delayed_card()), chain(late)])
-    result = recover(dp, tmp_path, monkeypatch, reference_count=4)
-    if thread == "thread-A":
-        assert not result["validation_error"] and result["doubao_receipt"]["binding"] == "verified"
-        assert len(dp.thread_reads) == 2
-    else:
-        assert "待核验" in result["validation_error"]
-    assert set(dp.thread_reads) == {"thread-A"} and not dp.replies and not dp.submits
-    assert result["doubao_receipt"]["delegated"] and len(dp.downloaded) == 1
+    first = chain(attached(*ORIGINALS), delayed_card())
+    dp = Flow([first, chain(delayed_card(*ORIGINALS))], [])
+    result = (recover(dp, tmp_path, monkeypatch, reference_count=4) if resume
+              else run(dp, tmp_path, monkeypatch))
+    assert not result["validation_error"] and result["doubao_receipt"]["binding"] == "unknown"
+    assert dp.reads == 1 and dp.submits == int(not resume) and not dp.replies and len(dp.downloaded) == 1
 
 
-@pytest.mark.parametrize("first", [(), ("foreign",), ("foreign", "ref1", "ref2", "ref3")])
-def test_delayed_upload_message_checks_all_previous_binding_fields(tmp_path, monkeypatch, first):
-    from test_doubao_receipts import attached
-    dp = Flow([chain(delayed_card(*first)), chain(attached(*ORIGINALS), delayed_card(*ORIGINALS))], [])
-    result = recover(dp, tmp_path, monkeypatch, reference_count=4)
-    if first:
-        assert result["doubao_receipt"]["binding"] == "mismatch" and "不匹配" in result["validation_error"]
-    else:
-        assert result["doubao_receipt"]["binding"] == "verified" and not result["validation_error"]
-    assert len(dp.downloaded) == 1 and not dp.submits and not dp.replies
-
-
-@pytest.mark.parametrize("late,error", [
-    (delayed_card(*ORIGINALS, vid="other"), "待核验"),
+@pytest.mark.parametrize("card,error", [
     (delayed_card(*ORIGINALS, req_key="seedance_v20_mini_flow"), "Mini"),
     (delayed_card(*ORIGINALS, tool_name_list=["image_search"]), "image_search"),
     (delayed_card(*ORIGINALS[:3]), "不匹配"),
-    (delayed_card(), "待核验"),
+    (delayed_card(*ORIGINALS), ""),
 ])
-def test_late_evidence_cannot_bypass_strict_checks(tmp_path, monkeypatch, late, error):
-    dp = Flow([chain(delayed_card()), chain(late), chain(delayed_card(*ORIGINALS) if error != "待核验" else late)], [])
+def test_immediate_delivery_checks_evidence_already_present(tmp_path, monkeypatch, card, error):
+    dp = Flow([chain(card)], [])
     result = run(dp, tmp_path, monkeypatch)
-    assert error in result["validation_error"]
-    assert dp.reads <= 6 and dp.submits == 1 and not dp.replies and len(dp.downloaded) == 1
+    if error:
+        assert error in result["validation_error"]
+    else:
+        assert not result["validation_error"] and result["doubao_receipt"]["binding"] == "verified"
+    assert dp.reads == dp.submits == len(dp.downloaded) == 1 and not dp.replies

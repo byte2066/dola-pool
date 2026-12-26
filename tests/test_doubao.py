@@ -364,9 +364,12 @@ def test_list_accounts_marks_doubao_and_groups(tmp_path, monkeypatch):
     assert rows["db1"]["site"] == "doubao" and rows["acc1"]["site"] == "dola"
     assert rows["db1"]["limit"] == config.DOUBAO_DAILY_LIMIT
     assert rows["db1"]["group"] == browser_pool.GROUP_FULL
-    bp._claim("db1", 3)
+    bp._claim("db1", 2)
     rows = {a["name"]: a for a in bp.list_accounts()}
     assert rows["db1"]["group"] == browser_pool.GROUP_FULL      # 豆包号不按点数降到「半额」
+    bp._claim("db1", 1)
+    rows = {a["name"]: a for a in bp.list_accounts()}
+    assert rows["db1"]["group"] == browser_pool.GROUP_COOLING
 
 
 def test_dispatch_routes_by_site_and_tier(tmp_path, monkeypatch):
@@ -737,3 +740,93 @@ def test_ai_first_paid_prompt_goes_to_ai_first(monkeypatch, tmp_path, action):
     finally:
         r.apply_settings({})
     assert any("付费额度" in k.get("situation", "") for k in seen)
+
+
+def test_doubao_does_not_reset_with_dola_and_releases_each_slot_once(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from dola_pool.scheduling import quota
+
+    # 复现 07:43 拒绝 -> 08:00 Dola 换日 -> 08:04 仍然拒绝。含前夜 23:51 的出片。
+    anchor = datetime(2026, 12, 25, tzinfo=timezone.utc)
+    now = anchor.timestamp() - 8 * 3600 - 9 * 60
+    monkeypatch.setattr("time.time", lambda: now)
+    bp, pool = _pool(tmp_path, monkeypatch)
+
+    def tick():
+        return datetime.fromtimestamp(now, timezone.utc).replace(hour=0, minute=0, second=0)
+
+    monkeypatch.setattr(quota, "quota_day_anchor", tick)
+    monkeypatch.setattr(bp, "quota_day_anchor", tick)
+    model = "doubao-seedance-2.0-fast"
+    first = now
+    assert pool.claim_recovered("db1", model, 9, task_id="first") == 1
+    assert pool.claim_recovered("db1", model, 9, task_id="first") == 0
+    now += 4 * 3600
+    pool._claim_for("db1", 1, {})
+    now += 3 * 3600
+    assert pool.claim_recovered("db1", model, 9, task_id="third") == 1
+    pool._claim("acc1", 2)
+    now = anchor.timestamp() - 17 * 60
+    refused = now
+    pool._mark_daily_limit("db2", "今日视频生成免费额度已用完")
+    assert pool.used_today("db1") == 3 and pool.used_today("acc1") == 2
+    pool._claim("db2", 1)  # 旧版手工出片只有日总数，没有逐条时间
+    now = anchor.timestamp() + 4 * 60
+    pool.reset_daily_quotas(scheduled=True)
+    rows = {a["name"]: a for a in pool.list_accounts()}
+    assert rows["acc1"]["used_today"] == 0
+    assert rows["db1"]["used_today"] == 3 and not pool._schedulable(rows["db1"])
+    assert rows["db2"]["rate_limited"] and not pool._schedulable(rows["db2"])
+    assert rows["db2"]["used_today"] == 1
+    pool.note_doubao_quota("db2", {"quota_reason": "今日视频生成免费额度已用完"}, refused)
+    assert pool._meta("db2")["rate_limited_until"] == refused + 86400
+    now = first + 86400
+    assert pool.used_today("db1") == 2
+    assert pool.claim_recovered("db1", model, 9, task_id="fourth") == 1
+    assert pool.used_today("db1") == 3
+    now += 4 * 3600
+    assert pool.used_today("db1") == 2
+    now = refused + 86400
+    assert not next(a for a in pool.list_accounts() if a["name"] == "db2")["rate_limited"]
+    now = anchor.timestamp() + 86400
+    assert pool.used_today("db2") == 0 and pool.used_today("db1") == 1
+    # 被删除账号的幂等记录还在。同名新账号有 1 条新用量，不能减掉旧账号的已过期出片。
+    pool._conn.execute("UPDATE accounts_meta SET created_at=? WHERE name='db2'", (now - 30,))
+    pool._conn.execute("INSERT INTO quota_claims VALUES ('old', 'db2', 1, ?)", (now - 86400,))
+    pool.claim_recovered("db2", model, 9, task_id="new")
+    assert pool.used_today("db2") == 1
+
+
+def test_doubao_explicit_recovery_time_and_historical_denial(tmp_path, monkeypatch):
+    bp, pool = _pool(tmp_path, monkeypatch)
+    now = bp.time.time()
+    pool._mark_daily_limit("db1", "上游指定恢复时间", until=now + 300)
+    assert pool._meta("db1")["rate_limited_until"] == now + 300
+    pool.note_doubao_quota("db2", {"quota_reason": "今日视频生成免费额度已用完"}, now - 86401)
+    assert not pool._meta("db2")["rate_limited_until"]
+
+
+@pytest.mark.parametrize("made,check,hour,used", [
+    ("2026-03-07 23:30", "2026-03-09 00:05", 0, 3),  # 跨过两个账期，只过去 23 小时 35 分
+    ("2026-11-01 00:15", "2026-11-01 23:45", 0, 0),  # 同一账期内已过去 24 小时 30 分
+    ("2026-11-01 01:15", "2026-11-02 01:30", 1, 0),  # 截止点落在第二次 01:30，不能漏掉第一次 01:15
+])
+def test_doubao_window_is_independent_of_dola_dst(tmp_path, monkeypatch, made, check, hour, used):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from dola_pool.scheduling import quota
+
+    zone = ZoneInfo("America/New_York")
+    at = datetime.fromisoformat(made).replace(tzinfo=zone)
+    monkeypatch.setattr("time.time", lambda: at.timestamp())
+    bp, pool = _pool(tmp_path, monkeypatch)
+
+    def stamp():
+        return at.replace(hour=hour, minute=0, second=0)
+
+    monkeypatch.setattr(quota, "quota_day_anchor", stamp)
+    monkeypatch.setattr(bp, "quota_day_anchor", stamp)
+    for i in range(3):
+        pool.claim_recovered("db1", "doubao-seedance-2.0-fast", 5, task_id=f"job{i}")
+    at = datetime.fromisoformat(check).replace(tzinfo=zone)
+    assert pool.used_today("db1") == used

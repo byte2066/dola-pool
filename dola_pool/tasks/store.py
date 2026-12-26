@@ -506,15 +506,34 @@ class TaskStore:
             if changed.rowcount != 1:
                 raise RuntimeError("任务或原会话已变化，已停止发送")
 
+    def previous_fast_input(self, task_id, api_key_hash, group):
+        """只比较同一客户、同一有序输入的上一条终态。成功或不同错误会打断连续拒绝。"""
+        from dola_pool.generation import doubao_receipts
+        if not group:
+            return None
+        with _LOCK:
+            row = self._conn.execute(
+                "SELECT status,account,conversation_id,attempt_history FROM tasks "
+                "WHERE api_key_hash IS ? AND id!=? AND model=? AND task_type='video' "
+                "AND execution_mode='chat' AND id NOT GLOB 'test_plan_*' "
+                "AND status IN ('completed','failed') AND COALESCE(recover_state,'')!='watching' "
+                "AND instr(attempt_history, ?) > 0 ORDER BY finished_at DESC, rowid DESC LIMIT 1",
+                (api_key_hash, task_id, doubao_receipts.FAST_ID, group)).fetchone()
+        if row and row["status"] == "failed":
+            attempt = doubao_receipts.latest_attempt(dict(row))
+            if attempt.get("input_group") == group:
+                return attempt
+        return None
+
     def fast_route_stats(self):
         from dola_pool.generation import doubao_receipts
         with _LOCK:
             rows = self._conn.execute(
-                "SELECT status,attempt_history FROM tasks WHERE model=? AND reference_count>0 "
+                "SELECT status,attempt_history,failure_code,reference_count,error FROM tasks WHERE model=? AND reference_count>0 "
                 "AND execution_mode='chat' AND status IN ('failed','completed') AND id NOT GLOB 'test_plan_*' "
                 "AND COALESCE(recover_state,'')!='watching' ORDER BY created_at DESC LIMIT 200",
                 (doubao_receipts.FAST_ID,)).fetchall()
-        return doubao_receipts.route_stats(rows)
+        return doubao_receipts.route_stats(dict(row) for row in rows)
 
     def dplus_stats(self):
         from dola_pool.generation import doubao_receipts
@@ -946,7 +965,7 @@ class TaskStore:
         return recovered
 
     SEARCH_COLUMNS = ("id", "prompt", "account", "api_key_name", "status", "model", "error",
-                      "attempted_accounts", "conversation_id")
+                      "attempted_accounts", "conversation_id", "failure_code", "attempt_history")
 
     def search_tasks(self, q: str, limit: int = 50, status: str | None = None,
                      task_type: str | None = None) -> list:

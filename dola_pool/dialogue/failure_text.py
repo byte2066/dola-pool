@@ -40,7 +40,8 @@ LABEL_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # 所以关键词按「去空格 + 破折号归一」后再匹配（见 _variants）。
     ("时长协商", ("单条视频", "仅支持 4-15", "支持 4-15", "4-15", "4到15", "拆成两段", "拆成2段",
                   "拆成 2 条", "确认后我直接生成")),
-    ("限流", ("当前服务访问频繁", "710022002", "请稍后重试", "出了点问题")),
+    # “请稍后重试”也出现在本地排队超时、网络故障里，不能单独作为上游证据。
+    ("限流", ("当前服务访问频繁", "710022002", "status=rate_limited", "请求过于频繁")),
 )
 
 # 这些片段是提示词回显/回执噪音，不该占满报错
@@ -159,6 +160,19 @@ def _strip_all(text: str, part: str) -> str:
     return text.strip(" |｜、，,：: \t")
 
 
+QUEUE_BUSY = "能接这一单的号都在出片中，排队到任务时限仍未空出"
+
+
+def admin_queue_error(row):
+    """只纠正旧版确实未派号的本地排队超时。保留数据库原文。"""
+    error = row.get("error") or ""
+    if (not row.get("attempt") and not row.get("account") and not row.get("failure_code")
+            and not row.get("conversation_id") and not row.get("upstream_error")
+            and not row.get("attempt_history") and error.startswith("【上游·限流】" + QUEUE_BUSY)):
+        return "【本地排队超时】" + error.removeprefix("【上游·限流】")
+    return error
+
+
 def summarize(text: str, *, limit: int = 1500) -> str:
     """生成写进任务报错字段的文本。
 
@@ -167,6 +181,8 @@ def summarize(text: str, *, limit: int = 1500) -> str:
     """
     raw = str(text or "")
     cleaned = clean(raw, limit=limit)
+    if cleaned.startswith(QUEUE_BUSY):
+        return ("【本地排队超时】" + cleaned)[:limit]
     # 本地校验里的“敏感信息”并非平台内容审核结果。
     if cleaned.startswith("【创作参数未确认】"):
         return cleaned

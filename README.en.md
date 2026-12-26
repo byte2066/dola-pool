@@ -175,7 +175,7 @@ Images take about 20 seconds, at 2K.
 <details>
 <summary><b>Doubao details</b> (quota, watermark, paid confirmation, membership detection)</summary>
 
-- **Quota**: Doubao does not publish its daily free quota and never reports what is left. The multipliers above are quoted from the Doubao page. The panel shows "N made today", and `DOUBAO_DAILY_LIMIT` is only a safety cap.
+- **Quota**: Doubao does not publish its daily free quota and never reports what is left. The multipliers above are quoted from the Doubao page. The panel shows the number of videos made and the local cap. Automatic dispatch stops when an account reaches `DOUBAO_DAILY_LIMIT` (default 3 videos in a rolling 24-hour window).
 - **Paid confirmation**: when the free quota runs out, Doubao asks whether to use paid quota. With `DOUBAO_ALLOW_PAID=1` (default) the pool confirms; with `0` it switches accounts.
 - **Material authorization card**: with reference images, Doubao may show a card stating that all uploaded material is fully authorized. With `DOUBAO_CONFIRM_MATERIAL_AUTH=1` (default) the pool confirms it once, the same way as the web "确认生成" button, and the pool operator takes on that authorization commitment; with `0` the task ends before generation as 「素材授权待确认」.
 - **Membership detection**: when a free account requests 2.0 / 2.5, Doubao offers Mini instead. The pool **never accepts**: it marks the account as free and re-dispatches to a paid account.

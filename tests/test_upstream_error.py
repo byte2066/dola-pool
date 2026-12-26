@@ -120,6 +120,7 @@ def fake_pool():
     pool.semaphore = asyncio.Semaphore(1)
     pool.site_of = lambda _: "doubao"
     pool._meta = lambda _: None
+    pool.same_login = lambda _: []
     pool.egress_throttle_remaining = lambda _: 0
     pool.execution_mode_for = lambda *args: "auto"
     pool._duration_cost = lambda *args: 1
@@ -143,6 +144,7 @@ def test_pool_admin_db_and_public_api_roundtrip(monkeypatch, tmp_path):
     asyncio.run(server._run_test_generate("case", "synthetic", "x", "16:9", 5, "doubao-seedance-2.0-fast"))
     row = store.get("case")
     assert row["status"] == "failed" and row["failure_code"] == "710082023"
+    assert "生成额度未扣除" in row["error"]
     assert server.TEST_JOBS["case"]["result"]["failure_code"] == "710082023"
     # No lifespan: no workers, real network, account cookies or video generation.
     client = TestClient(server.app)
@@ -151,12 +153,53 @@ def test_pool_admin_db_and_public_api_roundtrip(monkeypatch, tmp_path):
         assert response.status_code == 200
         body = response.json()
         assert body["failure_code"] == "710082023"
-        assert body["error"] == row["error"]
-        assert isinstance(body["error"], str)
+        assert body["error"] == "视频生成失败"
+        assert "生成额度未扣除" not in response.text
         assert body["upstream_error"]["ai_creation_tool_list"][0]["fail_code"] == "710082023"
     monkeypatch.setattr(server, "_auth", lambda _: {"api_key_hash": "another-client"})
     assert client.get("/v1/videos/case").status_code == 404
     client.close(); store._conn.close()
+
+
+@pytest.mark.parametrize("status,recovery,detail,expected", [
+    ("failed", "", "【创作参数未确认】存在否定、附加条件或参数冲突，未确认或重提", "视频生成失败"),
+    ("failed", "watching", "等待原会话出片超时", "视频仍在处理中，请稍后查看"),
+    ("failed", "", "", "视频生成失败"),
+    ("queued", "", "重新排队的内部原因", None),
+    ("processing", "", "服务中断后继续", None),
+    ("completed", "recovered", "上次尝试失败", None),
+])
+def test_video_error_is_private_across_client_routes(monkeypatch, tmp_path, status, recovery, detail, expected):
+    import server
+    from dola_pool.tasks.store import TaskStore
+    from fastapi.testclient import TestClient
+
+    store = TaskStore(str(tmp_path / "tasks.db"))
+    monkeypatch.setattr(server, "store", store)
+    monkeypatch.setattr(server, "_auth", lambda _: {"api_key_hash": None})
+    monkeypatch.setattr(server, "_admin_auth", lambda _: None)
+    client = TestClient(server.app)
+    try:
+        store.create("case", "doubao-seedance-2.0-fast", "synthetic", "16:9", 9)
+        store.update("case", status=status, error=detail, recover_state=recovery)
+        for base in ("/v1/videos", *server.ARK_TASK_PATHS):
+            response = client.get(f"{base}/case")
+            assert response.status_code == 200
+            body = response.json()
+            assert body.get("error") == expected
+            assert not detail or detail not in response.text
+            if base == "/v1/videos":
+                assert body["status"] == status and body["error"] == expected
+                assert body["failure_stage"] == ("recovering" if recovery == "watching" else None)
+                if expected:
+                    assert body["progress"]["message"] == expected
+            else:
+                assert ("error" in body) == (status == "failed")
+        assert client.get("/api/admin/tasks").json()["tasks"][0]["error"] == detail
+        assert store.get("case")["error"] == detail
+    finally:
+        client.close()
+        store._conn.close()
 
 
 def test_later_success_does_not_reuse_earlier_tool_failure():

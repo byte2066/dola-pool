@@ -37,6 +37,10 @@ def group_of(a: dict, now: float, *, busy: bool = False,
         return GROUP_RISK, str(a.get("risk_reason") or "登录态失效")
     if a.get("login_ok") is None:
         return GROUP_PENDING, "尚未完成首次激活探测"
+    if a.get("throttle_review"):
+        left = float(a.get("abnormal_until") or 0) - now
+        remaining = f"还需冷却约 {int(left // 60) + 1} 分钟，" if left > 0 else ""
+        return GROUP_ABNORMAL, f"连续限流（710022004），{remaining}需复核后手动恢复或测试出片成功"
     if float(a.get("abnormal_until") or 0) > now:
         return GROUP_ABNORMAL, str(a.get("abnormal_reason") or "生成过程异常")
     if busy or (processing_accounts and a.get("name") in processing_accounts):
@@ -59,9 +63,9 @@ def group_of(a: dict, now: float, *, busy: bool = False,
     if a.get("site") == sites.DOUBAO:
         # 豆包号不报剩余条数：额度用完由上游话术判（进上面的冷却），这里不按点数分组
         if remaining <= 0:
-            return GROUP_COOLING, f"今日已派满 {limit} 条（DOUBAO_DAILY_LIMIT）"
+            return GROUP_COOLING, f"近 24 小时已出满 {limit} 条（DOUBAO_DAILY_LIMIT）"
         tier = {"member": "会员", "free": "免费号"}.get(str(a.get("tier") or ""), "")
-        return GROUP_FULL, f"豆包{tier}号，今日已出 {int(a.get('used_today') or 0)} 条"
+        return GROUP_FULL, f"豆包{tier}号，近 24 小时已出 {int(a.get('used_today') or 0)} 条"
     if remaining <= 1:
         return GROUP_COOLING, f"剩余 {remaining} 点（{reset_clock_text()}重置）"
     if remaining < limit:

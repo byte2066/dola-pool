@@ -59,8 +59,13 @@ class TaskResponse(BaseModel):
     error: str | None = None
     failure_code: str | None = None
     failure_stage: Literal["recovering", "rate_limited", "acceptance_unconfirmed", "generation_failed",
-                           "binding_review", "delivery_validation", "pre_submission",
-                           "generation_unconfirmed", "delivery_incomplete"] | None = None
+                           "delivery_validation", "pre_submission",
+                           "generation_unconfirmed", "delivery_incomplete", "upstream_refused",
+                           "plan_blocked", "quota_exhausted"] | None = None
+    failure_hint: str | None = None
+    execution_stage: Literal["conversation", "plan_verified", "confirmation_pending", "acknowledged",
+                             "execution_notice", "delegated", "tool_seen", "executing", "video_received",
+                             "awaiting_confirmation", "delivered"] | None = None
     doubao_strategy: Literal["dialogue_specs"] | None = None
     strategy_version: int | None = None
     upstream_error: dict | None = None

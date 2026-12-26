@@ -80,8 +80,8 @@ def test_same_conversation_one_handoff_then_creator_confirmation(tmp_path, monke
     result = run(dp, tmp_path, monkeypatch)
     assert result["local_path"] and not result["validation_error"]
     assert len(dp.initial) == 1 and dp.initial[0]["model"] == "seedance_v2.0"
-    assert "image_to_video" in dp.initial[0]["prompt"] and "禁止联网搜图" in dp.initial[0]["prompt"]
-    assert dp.initial[0]["prompt"].endswith("原分镜") and "image_to_video" in dp.replies[0]
+    assert dp.initial[0]["prompt"] == "原分镜" and dp.initial[0]["video_ability"] is True
+    assert "image_to_video" in dp.replies[0]
     assert result["doubao_receipt"]["binding"] == "verified"
     assert "Fast" in dp.replies[0] and "4 张" in dp.replies[0] and dp.replies[1:] == ["确认生成", "确认生成"]
     assert dp.reply_images == [[], [], []] and all("chat_ability" not in p for p in dp.reply_payloads)
@@ -143,11 +143,10 @@ def test_conflicting_model_in_proposal_never_confirmed(tmp_path, monkeypatch, mo
     assert len(dp.replies) == 1 and "视频创作智能体" in dp.replies[0]
 
 
-def test_missing_fast_on_creation_proposal_needs_explicit_model(tmp_path, monkeypatch):
-    dp = fake([(0, "视频生成参数确认，时长13秒，比例16:9，确认生成吗？", [], CREATOR),
-               (1, CORRECT, [], CREATOR)], after=2)
+def test_creation_can_inherit_requested_model(tmp_path, monkeypatch):
+    dp = fake([(0, "视频生成参数确认，时长13秒，比例16:9，确认生成吗？", [], CREATOR)], after=1)
     run(dp, tmp_path, monkeypatch)
-    assert "Fast" in dp.replies[0] and dp.replies[1] == "确认生成"
+    assert dp.initial[0]["model"] == "seedance_v2.0" and dp.replies == ["确认生成"]
 
 
 @pytest.mark.parametrize("extra", [
@@ -169,13 +168,17 @@ def test_fast_text_never_overrides_structured_mini(tmp_path, monkeypatch, extra)
         {"status": 4, "tool_name": "image_to_video", "req_key": "seedance_v20_fast_flow"},
         {"status": 4, "tool_name": "image_to_video", "req_key": "seedance_v20_mini_flow"}]}),
 ])
-def test_missing_or_conflicting_result_evidence_fails_live_and_recovery(tmp_path, monkeypatch, key, extra):
+def test_model_only_blocks_explicit_conflicts_live_and_recovery(tmp_path, monkeypatch, key, extra):
     dp = fake([(0, CORRECT, [], CREATOR)], after=1, result_key=key, result_ext=extra)
     live = run(dp, tmp_path, monkeypatch)
     recovered = g.fetch_conversation_video(tmp_path/"cookie_state.json", "conv1", output_dir=tmp_path,
                                            expected_model=FAST)
     for result in (live, recovered):
-        assert result["local_path"] and "Fast" in result["validation_error"]
+        assert result["local_path"]
+        if extra:
+            assert "Fast" in result["validation_error"] and "Mini" in result["validation_error"]
+        else:
+            assert not result["validation_error"] and not result["doubao_receipt"].get("model")
     assert len(dp.initial) == 1 and dp.replies == ["确认生成"]
 
 
@@ -247,11 +250,10 @@ def test_usage_receipt_survives_disappearing_creator_turn(tmp_path, monkeypatch)
     assert not result["validation_error"] and not dp.replies
 
 
-def test_unknown_assistant_does_not_confirm(tmp_path, monkeypatch):
+def test_explicit_generation_request_needs_no_special_assistant_name(tmp_path, monkeypatch):
     dp = fake([(0, CORRECT, [], {})], after=1)
-    with pytest.raises(UpstreamReplyError, match="无法确认回复来源"):
-        run(dp, tmp_path, monkeypatch)
-    assert not dp.replies
+    assert run(dp, tmp_path, monkeypatch)["local_path"]
+    assert dp.replies == ["确认生成"]
 
 
 @pytest.mark.parametrize("source", [
@@ -287,7 +289,8 @@ def test_proposal_is_not_model_usage_evidence(tmp_path, monkeypatch, question):
     assert not g.looks_like_accepted(text)
     dp = fake([(0, text, [], CREATOR)], after=0, result_key="")
     result = run(dp, tmp_path, monkeypatch)
-    assert "无法核实" in result["validation_error"] and not dp.replies
+    assert not result["validation_error"] and not dp.replies
+    assert not result["doubao_receipt"].get("model")
 
 
 def test_paid_question_never_supplies_model_proof_in_live_or_recovery(tmp_path, monkeypatch):
@@ -298,7 +301,8 @@ def test_paid_question_never_supplies_model_proof_in_live_or_recovery(tmp_path, 
     recovered = g.fetch_conversation_video(tmp_path/"cookie_state.json", "conv1", output_dir=tmp_path,
                                            expected_model=FAST)
     for result in (live, recovered):
-        assert "无法核实" in result["validation_error"] and result["local_path"]
+        assert not result["validation_error"] and result["local_path"]
+        assert not result["doubao_receipt"].get("model")
     assert not dp.replies
 
 

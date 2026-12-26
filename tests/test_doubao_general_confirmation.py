@@ -36,6 +36,25 @@ class Flow(Delegated):
         return super().submit_chat_completion(*args, **kwargs)
 
 
+async def approve_first(settings, system, data):
+    assert system == dola_responder.FIRST_OFFER_PROMPT
+    spec = json.loads(data)["request"]
+    return json.dumps(dict(decision="confirm", model=spec["model"], ratio=spec["ratio"],
+                           resolution="720p", duration=spec["duration"],
+                           image_order=list(range(1, spec["attachments"] + 1)), single_video=True,
+                           same_bindings=True, awaiting_start=True, no_other_action=True)), ""
+
+
+def reject_offer(monkeypatch, expected, reason="bindings"):
+    """模拟首轮语义否决。仅针对传入的完整提案，其余快照仍走通过桩，保留二读验证。"""
+    async def reject(settings, system, data):
+        assert system == dola_responder.FIRST_OFFER_PROMPT
+        if json.loads(data)["offer"] == expected.strip():
+            return json.dumps(dict(decision="stop", reason=reason, images=[])), ""
+        return await approve_first(settings, system, data)
+    monkeypatch.setattr(dola_responder, "_completion", reject)
+
+
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
     monkeypatch.setattr(g, "_load_state", lambda *_: {})
@@ -43,6 +62,7 @@ def offline(monkeypatch):
     monkeypatch.setattr(g.time, "sleep", lambda *_: None)
     monkeypatch.setattr(dola_responder, "enabled", lambda: True)
     monkeypatch.setattr(dola_responder, "ai_first", lambda: True)
+    monkeypatch.setattr(dola_responder, "_completion", approve_first)
 
     async def no_ai(*args, **kwargs):
         pytest.fail("通用任务方案不得交给 AI 代答")
@@ -55,13 +75,16 @@ def run(dp, tmp_path, monkeypatch, duration=11, count=4, **kwargs):
     monkeypatch.setattr(g, "_site", lambda: dp)
     monkeypatch.setattr(g, "_media_duration", lambda _: duration)
     return g.generate_doubao_video(
-        account="db", prompt="原分镜", ratio="9:16", duration=duration, model=FAST,
+        account="db", prompt=kwargs.pop("prompt", "原分镜"), ratio="9:16", duration=duration, model=FAST,
         cookie_state_path=tmp_path/"state", output_dir=tmp_path,
         reference_image_paths=[f"ref{i}" for i in range(count)], **kwargs)
 
 
 @pytest.mark.parametrize("proposal,seconds", [
     (OFFER, 11), (LISTED, 15), (OFFER.replace("使用本次", "仅使用本次") + " 720p，竖屏", 11),
+    (OFFER.replace("9:16", ""), 11), (OFFER.replace("11 秒", ""), 11),
+    (OFFER.replace("4 张参考图", "参考图"), 11), (OFFER.replace("seedance 2.0 fast", "fast"), 11),
+    (LISTED.replace("图 3", "图 2"), 15),
 ])
 def test_confirm_matching_general_then_only_read_thread(tmp_path, monkeypatch, proposal, seconds):
     offer = chain(bot(13, proposal))
@@ -71,6 +94,70 @@ def test_confirm_matching_general_then_only_read_thread(tmp_path, monkeypatch, p
     assert dp.replies == ["确认生成"] and dp.reply_images == [[]] and dp.submits == 1
     assert dp.thread_reads == ["thread-A"] * 2 and len(dp.downloaded) == 1
     assert result["delegated_video"] and not result["validation_error"]
+
+
+@pytest.mark.parametrize("count,seconds,agent,body", [
+    (8, 9, "Agent-Creation", "使用全部8张参考图，图1至图8逐图对应原分镜。是否开始生成视频？"),
+    (9, 15, "Agent-GeneralTask", "按上传顺序使用全部9张参考图。是否按以上参数开始生成视频？"),
+    (5, 14, "Agent-GeneralTask", "已核对，5张参考图均可用。是否按以上参数开始生成视频？"),
+    (4, 11, "Agent-GeneralTask", "图2：锁定收费亭、收费窗口与道闸。不切换模型。是否开始生成视频？"),
+])
+def test_native_generation_without_ai_or_itemized_plan(tmp_path, monkeypatch, count, seconds, agent, body):
+    from test_doubao_receipts import attached
+
+    monkeypatch.setattr(dola_responder, "enabled", lambda: False)
+    monkeypatch.setattr(dola_responder, "ai_first", lambda: False)
+    refs = [f"ref{i}" for i in range(count)]
+    attrs = ({"ai_creation_res_code": "710082041"} if agent == "Agent-Creation"
+             else {"blocks": [{"display_block": {"elapsed": 3}}],
+                   "chat_ability": {"ability_type": 3, "ability_param": ""}})
+    offer = chain(attached(*refs), bot(3, body, agent=agent, **attrs))
+    card = bound_video()
+    creation = card["content_block"][0]["content"]["rich_media_layout_block"]["media"][0]["creation"]
+    creation["gen_detail"]["ref_images"] = [{"uri": uri} for uri in refs]
+    dp = Flow([offer, offer, chain(parent())], [chain(card)])
+    result = run(dp, tmp_path, monkeypatch, duration=seconds, count=count)
+    assert dp.submits == 1 and dp.replies == ["确认生成"] and dp.reply_images == [[]]
+    assert result["doubao_receipt"]["binding"] == "verified" and not result["validation_error"]
+
+
+def test_direct_generation_refusal_precedes_confirmation(tmp_path, monkeypatch):
+    text = "抱歉，由于模型可能带来准确性问题，我无法为你生成视频。请确认。"
+    dp = Flow([chain(bot(3, text))], [])
+    with pytest.raises(UpstreamReplyError, match="上游拒绝生成") as error:
+        run(dp, tmp_path, monkeypatch)
+    assert text in str(error.value) and not error.value.allow_account_retry
+    assert dp.submits == 1 and not dp.replies
+
+
+@pytest.mark.parametrize("question", [
+    "请确认你拥有素材使用权。", "请确认从钱包划扣本次款项。",
+    "将从钱包划扣本次款项，是否开始生成视频？", "请确认地址。",
+    "确认即接受素材权益条款。是否开始生成视频？",
+    "请确认你已获得素材许可，是否继续生成视频？",
+])
+def test_direct_generation_question_cannot_consent_to_terms(tmp_path, monkeypatch, question):
+    from test_doubao_receipts import attached
+
+    first = chain(attached("ref0", "ref1", "ref2", "ref3"), bot(3, question))
+    dp = Flow([first, first], [])
+    with pytest.raises(UpstreamReplyError, match="创作权限未确认"):
+        run(dp, tmp_path, monkeypatch)
+    assert dp.submits == 1 and not dp.replies
+
+
+@pytest.mark.parametrize("attrs", [
+    {"blocks": [{"payment_block": {"cost": 5}}]}, {"blocks": [{"consent_block": {"terms": True}}]},
+    {"ai_creation_res_code": "710022002"}, {"ai_creation_res_code": "710022004"},
+])
+def test_native_question_cannot_override_explicit_actions_or_throttle(tmp_path, monkeypatch, attrs):
+    offer = chain(bot(3, "是否开始生成视频？", **attrs))
+    dp = Flow([offer, offer], [])
+    with pytest.raises((UpstreamReplyError, TimeoutError)) as error:
+        run(dp, tmp_path, monkeypatch)
+    if "ai_creation_res_code" in attrs:
+        assert error.value.failure_code == attrs["ai_creation_res_code"]
+    assert dp.submits == 1 and not dp.replies
 
 
 def test_plain_direct_submit_one_handoff_then_general_confirmation(tmp_path, monkeypatch):
@@ -164,15 +251,13 @@ def test_unsafe_plain_question_never_triggers_a_short_confirmation(tmp_path, mon
 
 @pytest.mark.parametrize("bad", [
     OFFER.replace("2.0 fast", "2.0 mini"), OFFER.replace("11 秒", "15 秒"),
-    OFFER.replace("9:16", "16:9"), OFFER.replace("9:16", ""), OFFER.replace("11 秒", ""),
-    OFFER.replace("4 张", "3 张"), OFFER.replace("4 张参考图", "参考图"),
-    LISTED.replace("图 3", "图 2"),
+    OFFER.replace("9:16", "16:9"), OFFER.replace("4 张", "3 张"),
     OFFER + " 分辨率 480p", OFFER + " 实际执行 Mini", OFFER + " 请授权后继续",
     OFFER + " 分辨率 1080×1920", OFFER + " 使用其他模型", OFFER + " 费用为 5 元",
     OFFER + " 需支付 5 元", OFFER + " 需要重新上传图片", OFFER + " 改为 10 秒",
-    OFFER.replace("seedance 2.0 fast", "fast"), OFFER.split("视频生成消耗")[0] + "请确认角色姓名。",
+    OFFER.split("视频生成消耗")[0] + "请确认角色姓名。",
 ])
-def test_never_confirm_partial_or_conflicting_offer(tmp_path, monkeypatch, bad):
+def test_never_confirm_conflicting_offer(tmp_path, monkeypatch, bad):
     offer = chain(bot(13, bad))
     dp = Flow([offer, offer, chain(bot(18, "不能确认", agent="豆包"))], [])
     with pytest.raises(UpstreamReplyError) as error:
@@ -181,7 +266,7 @@ def test_never_confirm_partial_or_conflicting_offer(tmp_path, monkeypatch, bad):
     assert dp.submits == 1
 
 
-@pytest.mark.parametrize("params", [{"duration": 10}, {"ratio": "16:9"}, {"resolution": "480p"}, "broken"])
+@pytest.mark.parametrize("params", [{"duration": 10}, {"ratio": "16:9"}, {"resolution": "480p"}, "broken", ""])
 def test_offer_cannot_override_conflicting_ability(tmp_path, monkeypatch, params):
     offer = chain(bot(13, OFFER, chat_ability={"ability_type": 17, "ability_param": params}))
     dp = Flow([offer, offer, chain(bot(18, "不能确认", agent="豆包"))], [])
@@ -231,7 +316,9 @@ def test_confirmation_is_not_a_model_receipt(tmp_path, monkeypatch, model):
               [chain(), chain(bound_video(req_key=""))])
     result = run(dp, tmp_path, monkeypatch)
     assert dp.replies == ["确认生成"] and dp.submits == 1
-    assert bool(result["validation_error"]) == (model != "seedance_2_0_fast")
+    assert bool(result["validation_error"]) == (model == "seedance_2_0_mini")
+    if not model:
+        assert not result["doubao_receipt"].get("model")
     if model == "seedance_2_0_mini":
         assert "Mini" in result["validation_error"]
 

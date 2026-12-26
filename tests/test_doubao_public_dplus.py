@@ -75,6 +75,20 @@ async def finish(api, **changes):
             await asyncio.sleep(.01)
 
 
+@pytest.mark.parametrize("mode", ["auto", "chat"])
+def test_public_native_video_uses_original_request_without_plan(api, monkeypatch, mode):
+    monkeypatch.setattr(config, "DOUBAO_FAST_DPLUS", False)
+    dp = upstream(monkeypatch, direct=True)
+    row, public = asyncio.run(finish(api, execution_mode=mode, resolution="720p"))
+    assert public.status == "completed", public.error
+    assert not row["doubao_chat_plan"] and public.doubao_strategy is None
+    assert dp.first["chat_ability"]["ability_type"] == 17
+    param = json.loads(dp.first["chat_ability"]["ability_param"])
+    assert (param["duration"], param["ratio"], param["model"]) == (11, "9:16", "seedance_v2.0")
+    assert dp.submits == 1 and not dp.replies
+    assert public.reference_binding == "verified" and not receipts.latest(row).get("trial")
+
+
 @pytest.mark.parametrize("mode,direct", [("auto", False), ("chat", True)])
 def test_public_fast_four_images_order_and_single_confirmation(api, monkeypatch, mode, direct):
     dp = upstream(monkeypatch, direct=direct)
@@ -139,7 +153,8 @@ def test_failed_intent_write_blocks_send(api, monkeypatch, boundary):
 
     monkeypatch.setattr(api.store, "update_chat_attempt", fail)
     row, public = asyncio.run(finish(api))
-    assert public.status == "failed" and "模拟持久化失败" in public.error
+    assert public.status == "failed" and "模拟持久化失败" in row["error"]
+    assert public.error == "视频生成失败"
     assert dp.submits == int(boundary == "confirm") and not dp.replies
     assert public.failure_stage == ("pre_submission" if boundary == "initial" else "acceptance_unconfirmed")
     assert bool(api._retry_block(row)) is (boundary == "confirm")
@@ -151,7 +166,8 @@ def test_original_images_must_be_distinct(api, monkeypatch, duplicate):
     image = sample_images()[0]
     if duplicate == "same_bytes":
         row, public = asyncio.run(finish(api, reference_images=[image, image.replace("image/png", "image/jpeg")]))
-        assert row["status"] == "failed" and "重复" in public.error
+        assert row["status"] == "failed" and "重复" in row["error"]
+        assert public.error == "视频生成失败"
     else:
         with pytest.raises(HTTPException) as err:
             asyncio.run(submit(api, reference_images=[image, "" if duplicate == "empty" else image]))

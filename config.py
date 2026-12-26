@@ -50,8 +50,8 @@ PREPARE_TIMEOUT = max(1, int(os.getenv("DOLA_PREPARE_TIMEOUT", "180")))
 TASK_DEADLINE = int(os.getenv("DOLA_TASK_DEADLINE", "600"))
 # 单个任务最多尝试的账号次数；0 表示不限次数，只受 TASK_DEADLINE 约束。
 VIDEO_MAX_ATTEMPTS = int(os.getenv("DOLA_VIDEO_MAX_ATTEMPTS", "0"))
-# 仅影响新入队的豆包 Fast 多图普通对话。显式设为 0 可回切。
-DOUBAO_FAST_DPLUS = os.getenv("DOLA_DOUBAO_FAST_DPLUS", "1").strip().lower() not in {"0", "false", "off", "no"}
+# 正式任务默认直接请求视频。旧版先出方案流程只在明确开启对照时使用。
+DOUBAO_FAST_DPLUS = os.getenv("DOLA_DOUBAO_FAST_DPLUS", "0").strip().lower() in {"1", "true", "on", "yes"}
 # 已提交后、上游会话最终卡片确认失败（status=5，无视频）时，每个任务最多换号重提几次。
 # 只对结构化确认的最终失败生效；内容拒绝、缺信息、结果未知都不重提。0 = 关闭。
 GENERATION_FAILURE_RETRIES = max(0, int(os.getenv("DOLA_GENERATION_FAILURE_RETRIES", "2")))
@@ -438,17 +438,16 @@ FAIL_SCORE_CAP = int(os.getenv("DOLA_FAIL_SCORE_CAP", "0"))
 TRANSIENT_COOLDOWN_SEC = int(os.getenv("DOLA_TRANSIENT_COOLDOWN_SEC", "600"))
 
 # ---- 出口限流退避（2.1.5）----
-# 上游 710022002「访问频繁」本质是按**出口 IP** 限流：同一出口上的号换来换去只会继续撞墙，
-# 越撞限得越久。所以改成按出口退避：某出口一被拒，就在这段时间内不再从它派任务/做探测，
-# 任务原地排队等出口恢复。连续被拒按 2 倍递增（120 → 240 → 480 → 900 封顶），
-# 成功一次即清零。0 = 关闭退避（恢复旧行为：立刻换号重试）。
+# 豆包生成请求使用同一路由单独测量公网出口，只供管理端诊断，不参与调度。
+DOUBAO_EXIT_PROBE = os.getenv("DOLA_DOUBAO_EXIT_PROBE", "1") == "1"
+
+# 710022002 只表示访问频繁，限制对象未知。按配置出口聚合的退避是本地保护策略。
 # 派单前先经账号自己的代理连一下 Dola；连不通的动态/提取型出口自动换 IP 后再测，仍不通就本轮跳过该号（未提交生成）。
 EGRESS_PRECHECK = os.getenv("DOLA_EGRESS_PRECHECK", "1") == "1"
 # 同一账号两次「出口不通自动换 IP」之间的最短间隔（秒），防止网络整体抖动时把 IP 刷光。
 EGRESS_AUTO_ROTATE_GAP = int(os.getenv("DOLA_EGRESS_AUTO_ROTATE_GAP", "120"))
 EGRESS_THROTTLE_SECONDS = int(os.getenv("DOLA_EGRESS_THROTTLE_SECONDS", "120"))
-# 同一出口在 EGRESS_THROTTLE_WINDOW_SECONDS 内有至少这么多个**不同的号**被限流，才判定是 IP 被限、
-# 整个出口一起退避。只有 1 个号被拒时只暂停那个号（号级暂停，见 THROTTLE_ACCOUNT_*）——
+# 时间窗口内该配置出口有多少个不同账号收到限流时触发本地退避。
 # 2026-10-14 线上：acc4 被拒后整个 socks5 出口停了 2 分钟，同出口的 acc5 一放行就探测通过。
 EGRESS_THROTTLE_MIN_ACCOUNTS = int(os.getenv(
     "DOLA_EGRESS_THROTTLE_MIN_ACCOUNTS", "1" if COOKIE_RUNTIME == "cloak" else "2"
@@ -569,12 +568,13 @@ DOUBAO_ALLOW_PAID = os.getenv("DOUBAO_ALLOW_PAID", "1") == "1"
 DOUBAO_CONFIRM_MATERIAL_AUTH = os.getenv("DOUBAO_CONFIRM_MATERIAL_AUTH", "1") == "1"
 # 仅新加入的豆包账号在登录验证通过后初始化「素材合规承诺」，与单次生成的确认卡独立。
 DOUBAO_AUTO_PORTRAIT_AUTH = os.getenv("DOUBAO_AUTO_PORTRAIT_AUTH", "1") == "1"
-# 豆包号每天最多派几条（本地记账口径，每条记 1）。豆包不报剩余条数，真实额度以上游话术为准
-# （额度用完 / 免费用完且不走付费 → 当天不再派），这个数只是兜底上限。
-DOUBAO_DAILY_LIMIT = max(1, int(os.getenv("DOUBAO_DAILY_LIMIT", "999")))
+# 豆包账号按近 24 小时累计出片条数，独立于 Dola 换日。达到本地上限即停止自动派单，上游可提前拒绝。
+DOUBAO_DAILY_LIMIT = max(1, int(os.getenv("DOUBAO_DAILY_LIMIT", "3")))
 # 豆包「AI 生成水印管理 → 图片、视频」是**按号**的设置，默认有「豆包AI生成」明水印。1 = 探测 / 出片前
 # 发现没关就用豆包官方设置接口替这个号关掉（和在网页里点「无水印」一样）；0 = 不动，只在面板上提示。
 # 注意：关掉明水印后，视频公开发布时要由发布方自行标注「AI 生成」（豆包设置页里的法规说明）。
 DOUBAO_AUTO_NO_WATERMARK = os.getenv("DOUBAO_AUTO_NO_WATERMARK", "1") == "1"
+# 确认应答后仍无任何执行凭据时转为后台只读。0 保留前台出片时限。
+DOUBAO_HANDOFF_SECONDS = max(0, int(os.getenv("DOUBAO_HANDOFF_SECONDS", "90")))
 # 豆包出片轮询间隔（秒）：确认 / 付费追问要及时回，所以比 dola 的 30 秒短
 DOUBAO_POLL_INTERVAL = max(3, int(os.getenv("DOUBAO_POLL_INTERVAL", "10")))

@@ -7,6 +7,43 @@ import config
 from dola_pool.generation import sites
 
 
+DOUBAO_WINDOW_SECONDS = 24 * 3600
+
+
+def doubao_usage(conn, anchor: datetime, now: float, *, accounts: list[str] | None = None) -> dict[str, int]:
+    """覆盖近 24 小时相交的全部账期，减去窗口外已有准确时间的出片。
+
+    Dola 的账期可能有 23 或 25 小时。最早账期中只有日期的旧账保留至该账期
+    完全移出窗口。quota_claims 和 usage 是同一笔出片，不能相加。
+    """
+    cutoff = now - DOUBAO_WINDOW_SECONDS
+    # 回拨时同一个小时可能出现两次，同一天的 usage 从第一次起累计。
+    first = datetime.fromtimestamp(cutoff, anchor.tzinfo).replace(
+        hour=anchor.hour, minute=0, second=0, microsecond=0, fold=0)
+    if first.timestamp() > cutoff:
+        first -= timedelta(days=1)
+    # 锁内复查只读当前用户的所有入口。内外两层都要限制，避免每个任务汇总整池历史。
+    if accounts == []:
+        return {}
+    names = accounts or []
+    subset = " AND {alias}.account IN (" + ",".join("?" for _ in names) + ")" if names else ""
+    return dict(conn.execute(f"""
+        SELECT u.account, MAX(0, SUM(u.used) - COALESCE(expired.cost, 0))
+          FROM usage AS u
+          LEFT JOIN (
+              SELECT c.account, SUM(c.cost) AS cost FROM quota_claims AS c
+              JOIN accounts_meta AS m ON c.account = m.name
+               WHERE c.claimed_at >= ? AND c.claimed_at <= ?
+                 AND c.claimed_at >= COALESCE(m.created_at, 0)
+                 {subset.format(alias="c")}
+               GROUP BY c.account
+          ) AS expired ON expired.account = u.account
+         WHERE u.day BETWEEN ? AND ?
+           {subset.format(alias="u")}
+         GROUP BY u.account
+    """, (first.timestamp(), cutoff, *names, first.date().isoformat(), anchor.date().isoformat(), *names)))
+
+
 def duration_cost(model: str, duration: int = 0) -> int:
     """出一条视频上游要扣（报价）的点数：按「模型 + 时长」（2.1.9 起，见 config.credit_cost）。
 

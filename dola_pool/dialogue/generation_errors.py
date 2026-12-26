@@ -58,6 +58,13 @@ class UpstreamReplyError(RuntimeError):
         super().__init__(f"【{category}】{reply}")
 
 
+class OfferReviewError(UpstreamReplyError):
+    """本地首轮语义审核未通过。不得把审核接口的错误记到生成账号或出口上。"""
+    def __init__(self, reason):
+        super().__init__("创作参数未确认", reason + "，未确认或重提",
+                         generation_started=False, allow_account_retry=False)
+
+
 class AIAccountUnavailableError(UpstreamReplyError):
     """AI 从未接单的最新回复判断账号暂不可用；有界换号，不推算或扣减额度。"""
     def __init__(self, category, reply):
@@ -70,16 +77,11 @@ class VideoSkillUnavailableError(UpstreamReplyError):
         super().__init__("视频技能未生效", reply, generation_started=False)
 
 
-def binding_review_only(error):
-    return str(error).startswith("参考图绑定待核验") and "; " not in str(error)
-
-
 class WorkVideoMismatchError(UpstreamReplyError):
     """工作模式已经产出视频，但实际时长或条数不符；保留成片，停止补做与换号。"""
     def __init__(self, reply, result):
         self.result = result
-        category = "成片待核验" if binding_review_only(reply) else "成片参数不符"
-        super().__init__(category, reply, generation_started=True, allow_account_retry=False)
+        super().__init__("成片参数不符", reply, generation_started=True, allow_account_retry=False)
 
 
 class OfficialDeliveryError(UpstreamReplyError):

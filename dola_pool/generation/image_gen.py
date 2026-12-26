@@ -25,7 +25,7 @@ import requests
 
 import config
 from dola_pool.dialogue import upstream_reply
-from dola_pool.generation import sites
+from dola_pool.generation import request_audit, sites
 from dola_pool.generation.pure_api_gen import PureApiError, PureLoginExpired, _load_state
 
 log = logging.getLogger("dola.image")
@@ -276,7 +276,7 @@ def _request_drawing(dp, session, ctx, headers, conversation_id, target, model, 
         image_payload_hook(_DRAW_FOLLOWUP, model, ratio)(payload)
 
     section, index = target
-    return dp.submit_chat_completion(
+    return request_audit.submit("续绘提交", dp,
         session, ctx, headers, images=[dict(image, identifier=str(uuid.uuid4())) for image in uploaded],
         audios=[], prompt=_DRAW_FOLLOWUP, duration=5,
         model="", ratio=None, timeout_sec=remaining, video_ability=False,
@@ -354,7 +354,7 @@ def generate_image(*, account: str, prompt: str, model: str, cookie_state_path,
             except Exception as exc:  # noqa: BLE001
                 raise PureApiError(f"参考图上传失败（{path.name}）: {str(exc)[:200]}") from exc
         started = time.time()
-        result = dp.submit_chat_completion(
+        result = request_audit.submit("生图提交", dp,
             session, ctx, headers, images=uploaded, audios=[], prompt=prompt, duration=5, model="",
             ratio=None, timeout_sec=int(timeout or IMAGE_TIMEOUT), video_ability=False,
             payload_hook=image_payload_hook(prompt, upstream, ratio_value))

@@ -97,9 +97,13 @@ def test_repeated_submit_rejection_still_paused_after_one_hour_and_restart(tmp_p
     assert pool._meta("db1")["throttle_streak"] == 2
     now[0] += 53 * 60
     assert pool.list_accounts()[0]["group"] not in pool.BLOCKED_GROUPS
-    for seconds in (14400, 28800, 28800):
-        assert pool.note_account_throttle("db1", reason) == seconds
-        now[0] += seconds + 1
+    for _ in range(3):
+        assert pool.note_account_throttle("db1", reason) == 28800
+        with pytest.raises(ValueError, match="冷却"):
+            pool.recover_account("db1", "abnormal")
+        now[0] += 28801
+        assert pool.list_accounts()[0]["throttle_review"]
+        pool.recover_account("db1", "abnormal")
     now[0] += g.config.THROTTLE_ACCOUNT_STREAK_RESET_SECONDS
     assert pool.note_account_throttle("db1", reason) == 1800
 
@@ -151,12 +155,14 @@ def test_prefer_three_verified_over_two_misses_without_starving_new_account(tmp_
     def pick(images, routes):
         return _run(pool.generate_video("分镜", "9:16", 11, FAST, reference_image_paths=images,
                                         fast_routes=routes))["account"]
-    pool._claim("db2", 1)
+    assert pick(["a"], stats) == "db2"  # 同用量时优先已核验的通路
+    assert pick(["a"], stats) == "db1"  # 少用一条时，历史未接管也不影响优先级
     assert pick(["a"], stats) == "db2"
     assert pick(["a"], {"db2": stats["db2"]}) == "db1"
-    assert pick([], stats) == "db1"
     pool._conn.execute("UPDATE accounts_meta SET preferred=1 WHERE name='db1'")
     assert pick(["a"], stats) == "db1"
+    assert pool.used_today("db1") == 3
+    assert pick([], stats) == "db2"  # 置顶号满额后不再派单
 
 
 @pytest.mark.parametrize("split", [False, True])
@@ -172,57 +178,13 @@ def test_generic_sparse_parent_and_matching_child_across_polls(tmp_path, monkeyp
     assert dp.submits == 1 and dp.replies == ["确认生成"] and len(dp.downloaded) == 1
 
 
-@pytest.mark.parametrize("issue", ["different_thread", "subset", "replaced", "task", "unconfirmed",
-                                  "wrong_duration", "wrong_ratio", "wrong_direction", "parent_denies"])
-def test_cross_poll_success_must_not_mask_conflicts(tmp_path, monkeypatch, issue):
-    main, good = generic_receipts()
-    later, card = generic_receipts()
-    if issue == "different_thread":
-        main["messages"][0]["content_block"][0]["content"]["complex_task_block"]["thread_id"] = "other"
-        later = chain(parent())
-    elif issue == "subset":
-        later, _ = generic_receipts(start=STARTED.replace("4 张", "3 张"))
-    elif issue == "replaced":
-        _, card = generic_receipts(finish=FINISHED + "已替换参考图。")
-    elif issue == "task":
-        _, card = generic_receipts(task_id="other")
-    elif issue == "wrong_duration":
-        _, card = generic_receipts(finish=FINISHED.replace("14 秒", "12 秒"))
-    elif issue == "wrong_ratio":
-        later, _ = generic_receipts(start=STARTED.replace("9:16", "16:9"))
-    elif issue == "wrong_direction":
-        _, card = generic_receipts(finish=FINISHED.replace("竖屏", "横屏"))
-    elif issue == "parent_denies":
-        later, _ = generic_receipts(start="尚未按顺序绑定全部4张参考图。")
-    else:
-        _, card = generic_receipts(finish="尚未按4张参考图生成视频。")
+def test_generic_result_never_waits_for_another_receipt(tmp_path, monkeypatch):
+    main, child = generic_receipts(start="已开始生成。", finish="你的视频已生成。")
     offer = chain(bot(10, OFFER.replace("11 秒", "14 秒")))
-    dp = Flow([offer, offer, main, later, main], [chain(), card, good])
+    dp = Flow([offer, offer, main, TimeoutError()], [child, TimeoutError()])
     result = run(dp, tmp_path, monkeypatch, duration=14)
-    assert "待核验" in result["validation_error"]
-    assert result["doubao_receipt"]["binding_reason"]
-    assert dp.submits == 1 and len(dp.downloaded) == 1
-
-
-@pytest.mark.parametrize("last", [TimeoutError(), chain(dict(parent(), conversation_id="another"))])
-def test_successful_early_check_cannot_mask_final_read_failure(tmp_path, monkeypatch, last):
-    main, child = generic_receipts()
-    offer = chain(bot(10, OFFER.replace("11 秒", "14 秒")))
-    dp = Flow([offer, offer] + [main] * 5 + [last], [child])
-    result = run(dp, tmp_path, monkeypatch, duration=14)
-    assert "待核验" in result["validation_error"] and dp.submits == 1
-    assert result["doubao_receipt"]["binding_reason"] in ("different_target", "recheck_failed")
-
-
-def test_generic_video_cannot_change_creation_between_checks(tmp_path, monkeypatch):
-    main, child = generic_receipts()
-    _, other = generic_receipts(task_id="456")
-    block = other["messages"][0]["content_block"][0]["content"]
-    block["rich_media_layout_block"]["media"][0]["creation"]["id"] = "456"
-    offer = chain(bot(10, OFFER.replace("11 秒", "14 秒")))
-    dp = Flow([offer, offer, main], [child, other, child])
-    result = run(dp, tmp_path, monkeypatch, duration=14)
-    assert "待核验" in result["validation_error"] and dp.submits == 1
+    assert not result["validation_error"] and result["doubao_receipt"]["binding"] == "unknown"
+    assert len(dp.thread_reads) == len(dp.downloaded) == dp.submits == 1
 
 
 def test_slow_query_reports_only_stage_and_time(monkeypatch):
@@ -359,11 +321,10 @@ def test_fast_failure_stages_are_scoped_and_do_not_change_status(tmp_path, monke
     assert query(error="上游生成失败", failure_code=None, conversation_id="conv1",
                  upstream_error=json.dumps({"ai_creation_tool_list": [{"status": 5}]})) == "generation_failed"
     attempt["doubao_receipt"] = {"has_video": True, "binding": "unknown"}
-    reason = "参考图绑定待核验：缺少全部 5 张原图的绑定凭据"
+    reason = "视频时长不符"
     assert query(attempt_history=json.dumps([attempt]), validation_status="failed",
-                 validation_error=reason, upstream_error=None) == "binding_review"
-    assert WorkVideoMismatchError(reason, {}).category == "成片待核验"
-    assert query(validation_error=reason + "; 时长不符") == "delivery_validation"
+                 validation_error=reason, upstream_error=None) == "delivery_validation"
+    assert WorkVideoMismatchError(reason, {}).category == "成片参数不符"
     assert query(execution_mode="work") is None
 
 
@@ -372,12 +333,11 @@ def test_fast_failure_stages_are_scoped_and_do_not_change_status(tmp_path, monke
     ("parent", "未使用上传的参考图。"), ("child", "我没有使用参考图。"),
     ("child", "上传的参考图没有被用于生成视频。"),
 ])
-def test_denial_between_two_matching_receipts_blocks_delivery(tmp_path, monkeypatch, resume, source, text):
-    main, child = generic_receipts()
+def test_explicit_denial_blocks_delivery_on_the_first_snapshot(tmp_path, monkeypatch, resume, source, text):
     other, changed = generic_receipts(**{"start" if source == "parent" else "finish": text})
     offer = chain(bot(10, OFFER.replace("11 秒", "14 秒")))
-    main["messages"].insert(0, attached(*(f"ref{i}" for i in range(4))))
-    dp = Flow(([] if resume else [offer, offer]) + [main, other, main], [child, changed, child])
+    other["messages"].insert(0, attached(*(f"ref{i}" for i in range(4))))
+    dp = Flow(([] if resume else [offer, offer]) + [other], [changed])
     if resume:
         watch = g.doubao_threads.Delegation()
         watch.confirmed = True
@@ -393,6 +353,8 @@ def test_denial_between_two_matching_receipts_blocks_delivery(tmp_path, monkeypa
     restored = g.doubao_threads.Delegation()
     restored.confirmed = True
     restored.receipt.restore(result["doubao_receipt"])
+    main, child = generic_receipts()
+    main["messages"].insert(0, attached(*(f"ref{i}" for i in range(4))))
     retry = Flow([main], [child])
     again = recover(retry, tmp_path, monkeypatch, duration=14, ratio="9:16", reference_count=4, delegation=restored)
     assert again["validation_error"] and again["doubao_receipt"]["binding"] == "mismatch"

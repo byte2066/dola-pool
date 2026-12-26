@@ -89,10 +89,10 @@ def test_model_variants(text):
     assert "模型" in g.confirm_mismatch(text, duration=13, model_display="Seedance 2.0 Fast")
 
 
-def test_correct_general_model_still_needs_creator(tmp_path, monkeypatch):
-    dp = _FakeDP([(0, CORRECT, [], GENERAL), (1, CORRECT, [], CREATOR)], vid_after=2)
+def test_correct_general_model_does_not_require_creator(tmp_path, monkeypatch):
+    dp = _FakeDP([(0, CORRECT, [], GENERAL)], vid_after=1)
     run(tmp_path, monkeypatch, dp)
-    assert "视频创作" in dp.replies[0] and dp.replies[1] == "确认生成"
+    assert dp.replies == ["确认生成"]
 
 
 def test_denial_beats_correction(tmp_path, monkeypatch):
@@ -175,7 +175,7 @@ def test_portrait_four_reference_handoff_no_resubmit(tmp_path, monkeypatch):
     dp.submit_chat_completion = observe
     run(tmp_path, monkeypatch, dp, ratio="9:16", reference_image_paths=["a", "b", "c", "d"])
     assert len(initial) == 1 and initial[0]["model"] == "seedance_v2.0"
-    assert "Seedance 2.0 Fast" in initial[0]["prompt"] and initial[0]["prompt"].endswith("x")
+    assert initial[0]["prompt"] == "x" and initial[0]["video_ability"] is True
     assert [image["uri"] for image in initial[0]["images"]] == ["a", "b", "c", "d"]
     assert "4 张参考图" in dp.replies[1] and "9:16" in dp.replies[1]
     assert dp.reply_images == [[], [], []] and dp.replies[-1] == "确认生成"

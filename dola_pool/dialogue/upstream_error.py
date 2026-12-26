@@ -27,6 +27,9 @@ def normalize(value):
     if not isinstance(value, dict):
         return {}
     out = {}
+    # 只保存明确的标记，不推测触发内容或把它当作工具错误码。
+    if _number(value.get("risk_fake_item")) == "1":
+        out["risk_fake_item"] = "1"
     reply_code = _number(value.get("reply_error_code"))
     if reply_code and int(reply_code):
         out["reply_error_code"] = reply_code
@@ -105,7 +108,9 @@ def known_fields(source, row):
 
 
 def public_fields(row):
+    """视频查询只返回统一提示，任务原文留给管理面板和内部判定。"""
     if row.get("status") not in ("failed", "风控"):
         return {"failure_code": None, "upstream_error": None}
-    return {"failure_code": _number(row.get("failure_code")),
+    return {"error": "视频仍在处理中，请稍后查看" if row.get("recover_state") == "watching" else "视频生成失败",
+            "failure_code": _number(row.get("failure_code")),
             "upstream_error": normalize(row.get("upstream_error")) or None}

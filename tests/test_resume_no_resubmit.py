@@ -32,7 +32,7 @@ def _stubs():
     sys.modules.setdefault("patchright.async_api", pa)
     v = types.ModuleType("dola_pool.automation.video_worker_ui")
     for exc in ("AccountLimitedError", "CreditInsufficientError",
-                "LoginExpiredError", "RiskControlError", "SendFailedError"):
+                "LoginExpiredError", "RiskControlError", "SendFailedError", "SubmissionUnconfirmedError"):
         setattr(v, exc, type(exc, (Exception,), {}))
     v.generate_video = _no
     v.resume_video = _no
@@ -162,10 +162,17 @@ def test_watch_hands_over_to_background_recovery_at_deadline(tmp_path, monkeypat
 
     monkeypatch.setattr(time, "time", fake_time)
     started = []
-    monkeypatch.setattr(server, "_maybe_start_recovery", lambda tid, exc: started.append(tid) or True)
+
+    async def watch(task_id, delegation=None):
+        started.append(task_id)
+
+    monkeypatch.setattr(server, "_recover_loop", watch)
+    monkeypatch.setattr(server, "_auth", lambda _: server._anonymous_client())
     _run(server._resume_task(server.store.get("video_r")))
     row = server.store.get("video_r")
     assert row["status"] == "failed" and "超时" in row["error"]
+    assert row["recover_state"] == "watching"
+    assert _run(server.get_video("video_r", None)).error == "视频仍在处理中，请稍后查看"
     assert started == ["video_r"] and rerun == []
 
 

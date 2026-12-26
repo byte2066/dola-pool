@@ -1335,10 +1335,14 @@ class _WorkSession:
                 from dola_pool.generation.doubao_gen import DoubaoQuotaError, looks_like_quota_exhausted
                 detail = next((reply_text(m)[-1500:] for m in reversed(messages)
                                if looks_like_quota_exhausted(reply_text(m))), "豆包视频生成额度已用完（cta_limit）")
-                return upstream_error.attach(DoubaoQuotaError(detail), upstream_error.from_message(message))
-            failure = (self.reply_failure(detail, ran_tools=True)
-                       or UpstreamReplyError("生成失败", f"豆包视频工具失败（{reason}）：{detail}",
-                                             generation_started=True))
+                failure = DoubaoQuotaError(detail)
+            else:
+                failure = (self.reply_failure(detail, ran_tools=True)
+                           or UpstreamReplyError("生成失败", f"豆包视频工具失败（{reason}）：{detail}",
+                                                 generation_started=True))
+            if type(failure).__name__ == "DoubaoQuotaError":
+                from dola_pool.generation.doubao_gen import quota_message_time
+                failure.quota_observed_at = quota_message_time(message.get("create_time"))
             return upstream_error.attach(failure, upstream_error.from_message(message))
         return None
 
@@ -1984,10 +1988,16 @@ async def fetch_work_conversation_video(account: str, conversation_id: str, *, o
                 "上游在等待回复", "工作模式助手在等确认，回复没有发出去，不会自己出片：" + answer_text(latest)[-600:],
                 generation_started=False)
         if failure:
+            quota = {}
+            if type(failure).__name__ == "DoubaoQuotaError":
+                from dola_pool.generation.doubao_gen import quota_message_time
+                # 工具卡可能来自子线程，不能拿主会话最后一条无关回复的时间续锁。
+                observed = getattr(failure, "quota_observed_at", quota_message_time((latest or {}).get("create_time")))
+                quota = {"quota_reason": str(failure)[:300], "quota_observed_at": observed}
             return {"status": "failed", "local_path": "", "final": True,
-                    "detail": str(failure), **upstream_error.failure_fields(failure),
+                    "detail": str(failure), **upstream_error.failure_fields(failure), **quota,
                     "work_limit_until": getattr(failure, "until", None),
                     "work_quota_blocked": isinstance(failure, WorkQuotaError),
-                    "doubao_quota_blocked": type(failure).__name__ == "DoubaoQuotaError",
+                    "doubao_quota_blocked": bool(quota),
                     "doubao_plan_unavailable": type(failure).__name__ == "DoubaoPlanUnavailableError"}
         return pending

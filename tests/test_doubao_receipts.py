@@ -37,7 +37,7 @@ def test_recovery_validates_all_originals(tmp_path, monkeypatch, used, search, s
     r = result["doubao_receipt"]
     assert r["agent"] == "Agent-GeneralTask" and r["delegated"]
     assert r["tool"] == "image_to_video" and r["model"] == "Seedance 2.0 Fast"
-    assert r["binding"] == state and bool(result["validation_error"]) == (state != "verified")
+    assert r["binding"] == state and bool(result["validation_error"]) == (state in ("mismatch", "search"))
     assert result["local_path"] and len(dp.downloaded) == 1 and not dp.submits and not dp.replies
     assert "foreign" not in json.dumps(r)
 
@@ -48,16 +48,17 @@ def test_cannot_merge_partial_or_unrelated_receipts():
     assert "不匹配" in g.reference_substitution_error([chain(first), chain(second)], "v0abc", ["a", "b"])
     assert "不匹配" in g.reference_substitution_error([chain(full), chain(second)], "v0abc", ["a", "b"])
     first["content_block"][0]["content"]["rich_media_layout_block"]["media"][0]["creation"]["id"] = "other"
-    assert "待核验" in g.reference_substitution_error(chain(first), "v0abc", ["a"])
+    assert not g.reference_substitution_error(chain(first), "v0abc", ["a"])
 
 
 def test_original_upload_missing_cannot_shrink_expected_count(tmp_path, monkeypatch):
     dp = Flow([chain(attached("ref0"), parent())], [chain(card("ref0"))])
     result = recover(dp, tmp_path, monkeypatch, reference_count=4)
-    assert "待核验" in result["validation_error"] and result["doubao_receipt"]["expected"] == 4
+    assert result["doubao_receipt"]["binding"] == "unknown" and result["doubao_receipt"]["expected"] == 4
+    assert not result["validation_error"]
 
 
-def test_delegation_keeps_file_but_no_false_success_for_sparse_result(tmp_path, monkeypatch):
+def test_delegation_delivers_file_without_claiming_verified_binding(tmp_path, monkeypatch):
     offer = chain(bot(13, OFFER))
     usage = {"tracking_params": {"model_keys": ["seedance_2_0_fast"]}}
     dp = Flow([offer, offer, chain(parent(commerce_model_data_v1=usage), stray())],
@@ -69,7 +70,7 @@ def test_delegation_keeps_file_but_no_false_success_for_sparse_result(tmp_path, 
     summary = [e["doubao_receipt"] for e in events if "doubao_receipt" in e][-1]
     assert summary == result["doubao_receipt"]
     assert summary["tool"] == "video_generation" and summary["model"] == "Seedance 2.0 Fast"
-    assert summary["binding"] == "unknown" and "待核验" in result["validation_error"]
+    assert summary["binding"] == "unknown" and not result["validation_error"]
     assert result["local_path"] and result["delegated_video"]
     assert dp.submits == 1 and dp.replies == ["确认生成"] and len(dp.downloaded) == 1
 
@@ -189,12 +190,13 @@ assert(doubaoReceipt({doubao_receipt:{...r,binding:'search'}}).includes('联网�
 """], check=True)
 
 
-def test_fast_claim_in_text_alone_cannot_pass(tmp_path, monkeypatch):
+def test_direct_delivery_does_not_treat_a_text_claim_as_model_evidence(tmp_path, monkeypatch):
     claimed = bot(10, "本次使用 Seedance 2.0 Fast 生成，完成后会通知你。", agent="Agent-Creation")
     dp = Flow([chain(claimed, bound_video(req_key=""))], [])
     result = run(dp, tmp_path, monkeypatch)
     assert result["doubao_receipt"]["model"] == ""
-    assert "Fast" in result["validation_error"] and len(dp.downloaded) == 1 and not dp.replies
+    assert result["doubao_receipt"]["binding"] == "verified"
+    assert not result["validation_error"] and len(dp.downloaded) == 1 and not dp.replies
 
 
 def test_restore_keeps_previous_search_and_mini_evidence():

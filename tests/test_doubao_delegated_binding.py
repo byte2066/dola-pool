@@ -15,16 +15,14 @@ def offer_flow(*children):
     return Flow([offer, offer, chain(parent())], list(children))
 
 
-def test_sparse_fast_image_video_delivers_with_notice_after_recheck(tmp_path, monkeypatch):
+def test_sparse_fast_image_video_delivers_on_first_result(tmp_path, monkeypatch):
     dp = offer_flow(chain(video()))
-    events = []
-    result = run(dp, tmp_path, monkeypatch, on_poll=lambda _, **fields: events.append(fields))
+    result = run(dp, tmp_path, monkeypatch)
     receipt = result["doubao_receipt"]
     assert not result["validation_error"] and result["local_path"]
     assert receipt["binding"] == "unknown" and receipt["matched"] == 0
     assert receipt["expected"] == 4 and receipt["confirmed"] and receipt["delegated"]
-    assert any("逐图" in str(event.get("progress")) for event in events)
-    assert len(dp.thread_reads) == 6 and dp.submits == 1 and len(dp.downloaded) == 1
+    assert len(dp.thread_reads) == 1 and dp.submits == 1 and len(dp.downloaded) == 1
     assert dp.replies == ["确认生成"]
 
 
@@ -38,25 +36,12 @@ def test_sparse_fast_image_video_after_restart(tmp_path, monkeypatch):
     assert len(dp.downloaded) == 1 and not dp.submits and not dp.replies
 
 
-@pytest.mark.parametrize("late", [
-    chain(video(vid="other")), chain(video(req_key="seedance_v20_mini_flow")),
-    chain(video(tool_name_list=["image_search"])), chain(bot(22, tools=[dict(tool_name="text_to_video", status=4)]), video()),
-    chain(dict(video(), thread_id="other")), chain(), TimeoutError(),
-])
-def test_missing_detail_never_overrides_conflict_or_missing_recheck(tmp_path, monkeypatch, late):
-    dp = offer_flow(chain(video()), late)
+@pytest.mark.parametrize("tool", ["image_search", "text_to_video"])
+def test_explicit_substitution_on_first_snapshot_is_still_an_error(tmp_path, monkeypatch, tool):
+    dp = offer_flow(chain(bot(15, tools=[dict(tool_name=tool, status=4)]), video()))
     result = run(dp, tmp_path, monkeypatch)
     assert result["validation_error"] and result["local_path"]
-    assert dp.submits == 1 and len(dp.downloaded) == 1
-
-
-@pytest.mark.parametrize("status", [1, 2, 3, 5, None])
-def test_unrelated_or_unsuccessful_image_tool_is_not_enough(tmp_path, monkeypatch, status):
-    unlinked = bot(15, tools=[dict(tool_name="image_to_video", status=4, req_key="seedance_v20_fast_flow")])
-    card = video()
-    card["ext"]["ai_creation_tool_list"] = [dict(tool_name="image_to_video", status=status)]
-    result = run(offer_flow(chain(unlinked, card)), tmp_path, monkeypatch)
-    assert "待核验" in result["validation_error"]
+    assert dp.submits == len(dp.thread_reads) == len(dp.downloaded) == 1
 
 
 def split_card(refs, *, existing=False, other=False):
@@ -82,33 +67,33 @@ def test_separate_binding_message_is_scoped_to_creation(tmp_path, monkeypatch, r
 def test_distinct_threads_cannot_share_a_creation_id(tmp_path, monkeypatch):
     card, extra = split_card(REFS)["messages"]
     first, second = parent(thread="one"), dict(parent(thread="two"), message_id="m14", index_in_conv=14)
-    dp = Flow([chain(first, second)], [chain(card), chain(extra)] * 6)
+    dp = Flow([chain(first, second)], [chain(card), chain(extra)])
     result = run(dp, tmp_path, monkeypatch)
     assert set(dp.thread_reads) == {"one", "two"}
     assert result["doubao_receipt"]["binding"] == "unknown"
 
 
 @pytest.mark.parametrize("same_thread", [True, False])
-def test_fast_usage_on_the_parent_is_scoped_to_its_child(tmp_path, monkeypatch, same_thread):
+def test_model_usage_without_binding_data_does_not_prove_image_use(tmp_path, monkeypatch, same_thread):
     usage = {"tracking_params": {"model_keys": ["seedance_2_0_fast"]}}
     main = parent(commerce_model_data_v1=usage)
     if not same_thread:
         other = dict(parent(thread="other", commerce_model_data_v1=usage), message_id="m14")
-        dp = Flow([chain(parent(), other)], [chain(video(req_key="")), chain()] * 6)
+        dp = Flow([chain(parent(), other)], [chain(video(req_key="")), chain()])
     else:
         dp = Flow([chain(main)], [chain(video(req_key=""))])
     result = run(dp, tmp_path, monkeypatch)
-    assert bool(result["validation_error"]) != same_thread
+    assert not result["validation_error"]
     assert result["doubao_receipt"]["binding"] == "unknown"
 
 
 @pytest.mark.parametrize("detail", ["broken", [{"invalid": "foreign"}]])
-def test_malformed_binding_is_not_absent(tmp_path, monkeypatch, detail):
+def test_malformed_binding_is_never_claimed_as_verified(tmp_path, monkeypatch, detail):
     card = video()
     item = card["content_block"][0]["content"]["rich_media_layout_block"]["media"][0]["creation"]
     item["gen_detail"] = {"ref_images": detail}
     result = run(offer_flow(chain(card), chain(video())), tmp_path, monkeypatch)
-    assert "待核验" in result["validation_error"]
+    assert not result["validation_error"] and result["doubao_receipt"]["binding"] == "unknown"
 
 
 def test_public_receipt_only_exposes_the_current_completed_attempt(tmp_path, monkeypatch):
@@ -133,7 +118,7 @@ def test_public_receipt_only_exposes_the_current_completed_attempt(tmp_path, mon
 
 
 @pytest.mark.parametrize("conflict", ["wrong-tool-video", "unreadable-creation", "unreadable-detail"])
-def test_cannot_accept_unreadable_or_wrong_target(tmp_path, monkeypatch, conflict):
+def test_unlinked_details_do_not_prove_binding(tmp_path, monkeypatch, conflict):
     card = video()
     if conflict == "wrong-tool-video":
         tool = json.loads(card["ext"]["ai_creation_tool_list"])[0]
@@ -144,7 +129,7 @@ def test_cannot_accept_unreadable_or_wrong_target(tmp_path, monkeypatch, conflic
         item = card["content_block"][0]["content"]["rich_media_layout_block"]["media"][0]["creation"]
         item["gen_detail"] = "not-json"
     result = run(offer_flow(chain(card)), tmp_path, monkeypatch)
-    assert "待核验" in result["validation_error"]
+    assert not result["validation_error"] and result["doubao_receipt"]["binding"] == "unknown"
 
 
 @pytest.mark.parametrize("first_detail", [True, False])
@@ -159,6 +144,9 @@ def test_receipt_across_polls_only_for_the_original_creation(tmp_path, monkeypat
     first, second = (extra, card) if first_detail else (card, extra)
     dp = offer_flow(chain(first), chain(second), chain(card))
     result = run(dp, tmp_path, monkeypatch)
+    if not first_detail:
+        state = "unknown"
+        assert len(dp.thread_reads) == 1
     assert result["doubao_receipt"]["binding"] == state
     assert bool(result["validation_error"]) == (state == "mismatch")
     assert dp.submits == 1 and len(dp.downloaded) == 1
@@ -186,7 +174,7 @@ def test_general_checklist_preserves_uploaded_images_and_confirms_once(tmp_path,
     dp = Flow([first, first, offer, offer, chain(parent())], [chain(video())])
     result = run(dp, tmp_path, monkeypatch, duration=14)
     assert not result["validation_error"] and result["local_path"]
-    assert dp.submits == 1 and dp.replies[-1] == "确认生成" and len(dp.replies) == 2
+    assert dp.submits == 1 and dp.replies == ["确认生成"]
 
 
 @pytest.mark.parametrize("changed", [
@@ -199,7 +187,7 @@ def test_general_checklist_preserves_uploaded_images_and_confirms_once(tmp_path,
     CHECKLIST.replace("请确认，", "需付三块钱，请确认，"),
     CHECKLIST.replace("请确认，", "请同意扣款，请确认，"),
     CHECKLIST.replace("不更换", "更换"), CHECKLIST.replace("请确认，", "请确认付费，"),
-    CHECKLIST.replace("请确认，", "请确认授权，"), CHECKLIST.replace("图4", "图2"),
+    CHECKLIST.replace("请确认，", "请确认授权，"),
     CHECKLIST.replace("不联网搜图", "将联网搜图"), CHECKLIST.replace("14 秒", "13 秒"),
     CHECKLIST.replace("720p", "1080p"), CHECKLIST.replace("9:16", "16:9"),
     CHECKLIST.replace("请确认，确认后才提交生成。", "请确认角色名称。"),
@@ -207,9 +195,8 @@ def test_general_checklist_preserves_uploaded_images_and_confirms_once(tmp_path,
 ])
 def test_general_checklist_conflicts_never_confirm(tmp_path, monkeypatch, changed):
     from dola_pool.dialogue.generation_errors import UpstreamReplyError
-    first = chain(bot(10, "请先确认视频参数。"))
     offer = chain(bot(14, changed))
-    dp = Flow([first, first, offer, offer], [])
+    dp = Flow([offer, offer], [])
     with pytest.raises(UpstreamReplyError):
         run(dp, tmp_path, monkeypatch, duration=14)
     assert "确认生成" not in dp.replies and dp.submits == 1 and not dp.downloaded
@@ -284,7 +271,7 @@ def test_original_general_proposals_need_no_plain_relay(tmp_path, monkeypatch, i
     assert not result["validation_error"] and dp.submits == 1 and dp.replies == ["确认生成"]
 
 
-@pytest.mark.parametrize("initial", ["请确认参数。", "改成 10 秒，请确认。", "使用积分，请确认。", "1080p，请确认。"])
+@pytest.mark.parametrize("initial", ["请确认角色名称。", "改成 10 秒，请确认。", "使用积分，请确认。", "1080p，请确认。"])
 def test_plain_relay_never_confirms_a_general_proposal(tmp_path, monkeypatch, initial):
     from dola_pool.dialogue.generation_errors import UpstreamReplyError
     first = chain(bot(13, initial))
@@ -367,7 +354,7 @@ def generic_receipts(*, start=STARTED, finish=FINISHED, task_id="123", status=4,
     return chain(dispatch), chain(card)
 
 
-def test_generic_delegation_needs_matching_task_and_both_reference_acknowledgements(tmp_path, monkeypatch):
+def test_generic_delegation_returns_unknown_without_image_list(tmp_path, monkeypatch):
     offer = chain(bot(10, MULTI_OFFER))
     main, child = generic_receipts()
     dp = Flow([offer, offer, main], [child])
@@ -376,52 +363,79 @@ def test_generic_delegation_needs_matching_task_and_both_reference_acknowledgeme
     assert dp.submits == 1 and dp.replies == ["确认生成"] and len(dp.downloaded) == 1
     assert result["doubao_receipt"]["binding"] == "unknown"
     assert result["doubao_receipt"]["tool"] == "video_generation"
-    assert result["doubao_receipt"]["matched"] == 0 and len(dp.thread_reads) == 6
+    assert result["doubao_receipt"]["matched"] == 0 and len(dp.thread_reads) == 1
 
 
-@pytest.mark.parametrize("change", [
-    {"task_id": "other"}, {"task_id": ""}, {"status": 2}, {"usage": False},
-    {"start": "已开始制作。"}, {"start": STARTED.replace("4 张", "3 张")},
-    {"finish": "视频已生成。"}, {"finish": FINISHED.replace("4 张", "3 张")},
-    {"finish": "未按 4 张参考图和指定参数生成 14 秒竖屏视频。"},
-    {"finish": FINISHED + "实际仅使用前两张。"}, {"finish": FINISHED + "已改用文生视频。"},
+@pytest.mark.parametrize("recovery", [False, True])
+@pytest.mark.parametrize("change,conflict", [
+    ({"finish": "已改用文生视频。"}, True),
+    ({"finish": "实际仅使用前两张参考图。"}, True),
+    ({"finish": FINISHED.replace("4 张", "3 张")}, True),
+    ({"start": STARTED.replace("4 张", "3 张")}, True),
+    ({"finish": "已替换原图。"}, True),
+    ({"finish": "如果仅使用前两张参考图，效果会不同。未改用文生视频。"}, False),
+    ({"finish": "已生成。前两张是人物，后两张是场景。"}, False),
+    ({"finish": "仅使用前景人物，背景虚化。"}, False),
 ])
-def test_generic_tool_name_and_text_alone_cannot_verify_image_input(tmp_path, monkeypatch, change):
-    offer = chain(bot(10, MULTI_OFFER))
-    main, child = generic_receipts(**change)
-    dp = Flow([offer, offer, main], [child])
-    result = run(dp, tmp_path, monkeypatch, duration=14)
-    assert result["validation_error"] and result["local_path"] and dp.submits == 1
-
-
-def test_generic_receipt_restores_only_the_confirmed_submission(tmp_path, monkeypatch):
+def test_execution_card_conflicts_do_not_require_positive_claims(tmp_path, monkeypatch, recovery, change, conflict):
     from dola_pool.generation import doubao_threads
-    for submitted, confirmed in [(4, True), (0, True), (4, False)]:
-        main, child = generic_receipts()
-        main["messages"].insert(0, attached(*REFS))
-        dp = Flow([main], [child])
-        watch = doubao_threads.Delegation()
-        watch.confirmed = confirmed
-        watch.receipt.restore({"submitted_count": submitted})
-        result = recover(dp, tmp_path, monkeypatch, reference_count=4, delegation=watch)
-        assert bool(result["validation_error"]) != (submitted == 4 and confirmed)
-        assert result["doubao_receipt"]["binding"] == "unknown" and not dp.submits and not dp.replies
-
-
-@pytest.mark.parametrize("change", [
-    {"finish": FINISHED.replace("4 张", "3 张")}, {"task_id": "wrong"},
-    {"start": STARTED.replace("4 张", "3 张")}, {"finish": FINISHED + "实际仅使用前两张。"},
-    {"finish": "已改用文生视频。"},
-])
-@pytest.mark.parametrize("separate", [True, False])
-def test_generic_conflicts_cannot_disappear(tmp_path, monkeypatch, change, separate):
+    main, child = generic_receipts(**change)
     offer = chain(bot(10, MULTI_OFFER))
-    main, child = generic_receipts()
-    other, different = generic_receipts(**change)
-    if not separate:
-        for snapshot, extra in [(main, other), (child, different)]:
-            snapshot["messages"].append(dict(extra["messages"][0], message_id="m91", index_in_conv=91))
-        other, different = main, child
-    dp = Flow([offer, offer, main, other, main], [child, different, child])
-    result = run(dp, tmp_path, monkeypatch, duration=14)
-    assert result["validation_error"] and result["local_path"] and dp.submits == 1
+    dp = Flow(([offer, offer] if not recovery else []) + [main], [child])
+    if recovery:
+        watch = doubao_threads.Delegation()
+        watch.confirmed = True
+        result = recover(dp, tmp_path, monkeypatch, duration=14, reference_count=4, delegation=watch)
+    else:
+        result = run(dp, tmp_path, monkeypatch, duration=14)
+    assert result["doubao_receipt"]["binding"] == ("mismatch" if conflict else "unknown")
+    assert bool(result["validation_error"]) == conflict
+    assert len(dp.thread_reads) == 1 and dp.submits == int(not recovery)
+
+
+def standalone_video(*, count=5, task="123", status=4, vid="v0abc", refs=None, text="你的视频已生成。"):
+    """主会话原片有成功工具和创作 ID，没有父委派卡、助手名和逐图明细。"""
+    _, child = generic_receipts(finish=text, task_id=task, status=status, thread="0")
+    card = child["messages"][0]
+    card["ext"].pop("agent_name")
+    card["ext"]["ai_creation_tool_list"][0]["req_key"] = "seedance_v20_fast_flow"
+    creation = card["content_block"][0]["content"]["rich_media_layout_block"]["media"][0]["creation"]
+    if refs is not None:
+        creation["gen_detail"] = {"ref_images": [{"uri": ref} for ref in refs]}
+    creation["video"]["vid"] = vid
+    return chain(attached(*(f"ref{i}" for i in range(count))), card)
+
+
+@pytest.mark.parametrize("count", [5, 6])
+@pytest.mark.parametrize("recovery", [False, True])
+def test_main_video_without_parent_ack_returns_unknown(tmp_path, monkeypatch, count, recovery):
+    from dola_pool.generation import doubao_threads
+    from test_doubao_threads import recover
+    offer = chain(bot(10, "按上传顺序使用全部参考图，是否开始生成视频？"))
+    result = standalone_video(count=count)
+    dp = Flow(([] if recovery else [offer, offer]) + [result, TimeoutError()], [])
+    if recovery:
+        watch = doubao_threads.Delegation()
+        watch.confirmed = True
+        watch.receipt.restore({"submitted_count": count})
+        output = recover(dp, tmp_path, monkeypatch, duration=14, ratio="9:16",
+                         reference_count=count, delegation=watch)
+    else:
+        output = run(dp, tmp_path, monkeypatch, duration=14, count=count)
+    assert output["local_path"] and not output["validation_error"]
+    report = output["doubao_receipt"]
+    assert report["binding"] == "unknown" and report["matched"] == 0 and report["expected"] == count
+    assert len(dp.downloaded) == 1 and dp.submits == int(not recovery)
+    assert dp.replies == ([] if recovery else ["确认生成"])
+    assert dp.reads == (1 if recovery else 3)
+
+
+@pytest.mark.parametrize("refs,expected", [
+    (REFS, "verified"), (["ref0"], "mismatch"), (["ref0", "ref1", "ref2", "foreign"], "mismatch"),
+])
+def test_main_video_with_binding_data_checks_it_immediately(tmp_path, monkeypatch, refs, expected):
+    dp = Flow([standalone_video(count=4, refs=refs)], [])
+    result = run(dp, tmp_path, monkeypatch)
+    assert result["doubao_receipt"]["binding"] == expected
+    assert bool(result["validation_error"]) == (expected == "mismatch")
+    assert dp.reads == dp.submits == len(dp.downloaded) == 1

@@ -9,6 +9,7 @@ from dola_pool.dialogue import doubao_plan as plan
 from dola_pool.generation import doubao_receipts as receipts
 from test_doubao_chat_trial import DIALOGUE, FAST, IMAGES, admin, chain, offline, parent, proposal
 from test_doubao_public_dplus import api, finish, upstream
+from test_doubao_general_confirmation import reject_offer
 
 PREFIX = """我将按四张参考图生成一条写实电影感公园对话短视频，请先确认以下参数：
 **视频生成参数确认**
@@ -95,13 +96,12 @@ def test_separate_reference_table_and_phone_screen_confirm_once(api, monkeypatch
     ("| 图2 |", "| 图1 |"), ("| 图4 |", "| 图5 |"), ("| 图3 | 公园 | 草地 |\n", ""),
     ("| 图4 | 手机 | 外观 |", "| 图4 | 手机 | 外观 |\n| 图4 | 手机 | 外观 |"),
     ("| 图2 | 乙 | 发型 |\n| 图3 | 公园 | 草地 |", "| 图3 | 公园 | 草地 |\n| 图2 | 乙 | 发型 |"),
-    ("4 张参考图", "3 张参考图"), ("草地", "替换图4"), ("外观 |", "需付费 |"),
-    ("手机外观与屏幕信息", "使用手机余额"), ("数字居中", "从余额扣除 2 元"),
+    ("4 张参考图", "3 张参考图"), ("草地", "替换图4"),
     ("数字居中", "请先转账"), ("来电界面", "来电界面，切换到 Mini"),
     ("由余额页切换到“家人”来电界面", "切换到其他模型"),
-    ("铃声", "余额不足"), ("确认后我再", "使用余额。确认后我再"),
+    ("铃声", "余额不足"),
 ])
-def test_each_reference_list_and_billing_signal_still_checked(api, monkeypatch, old, new):
+def test_reference_list_transfer_and_model_still_checked(api, monkeypatch, old, new):
     text = PREFIX + USES + PHONE
     assert old in text
     dp = offer_flow(monkeypatch, text.replace(old, new))
@@ -110,12 +110,60 @@ def test_each_reference_list_and_billing_signal_still_checked(api, monkeypatch, 
     assert not receipts.latest(row)["trial"].get("intent_at")
 
 
+@pytest.mark.parametrize("body", [
+    "确认后我就为你生成视频。预计等待 30 秒，扣除 3 元。",
+    "确认后将使用已购买的会员额度。" + END,
+    "今日视频生成免费额度已用完，本次将消耗付费额度。" + END,
+    STORYBOARD.replace("固定机位", "屏幕提示“今日视频生成免费额度已用完”"),
+    STORYBOARD.replace("弹出收款金额", "弹出转账金额"),
+    (USES + PHONE).replace("外观 |", "需付费 |"),
+    (USES + PHONE).replace("手机外观与屏幕信息", "使用手机余额"),
+    (USES + PHONE).replace("数字居中", "从余额扣除 2 元"),
+    (USES + PHONE).replace("确认后我再", "使用余额。确认后我再"),
+    STORYBOARD.replace("固定机位", "本次将扣除创作机会"),
+    STORYBOARD.replace("定格“¥500”", "本次费用 ¥500"),
+    STORYBOARD.replace("定格“¥500”", "¥500"),
+    STORYBOARD.replace("弹出收款金额", "本次生成"),
+    STORYBOARD.replace("确认后我再", "本次生成 ¥500。确认后我再"),
+    *[notice + "\n" + END for notice in (
+        "本次需扣除两次机会。", "此次需耗费两次创作机会。", "本次将扣1次创作机会。",
+        "需消耗 10 颗钻石。", "本次将使用付费额度。", "图中有收费亭和收费窗口。",
+    )],
+])
+def test_generation_cost_or_scene_does_not_veto_valid_offer(api, monkeypatch, body):
+    dp = offer_flow(monkeypatch, PREFIX + body)
+    row, public = asyncio.run(finish(api))
+    assert public.status == "completed" and dp.submits == 1 and dp.replies == [ACK_TEXT]
+    assert receipts.latest(row)["trial"]["reply_ack_at"]
+
+
 @pytest.mark.parametrize("warning", [
     "- **道具锁定：** 本次生成使用手机余额",
     "- **道具锁定：** 手机外观；余额页显示金额，确认将扣除余额",
-    PHONE.split("数字居中")[0] + "请先转账",
+    "本次消耗 ¥", STORYBOARD.split("定格")[0] + "定格“¥500”，同时需扣费", "需要支付费用",
 ])
-def test_real_payment_warning_cannot_be_cleared_by_phone_description(api, monkeypatch, warning):
+def test_partial_cost_does_not_poison_complete_offer(api, monkeypatch, warning):
+    dp = offer_flow(monkeypatch, PREFIX + PHONE)
+    dp.mains.insert(0, text_response(warning, is_finish="0"))
+    _, public = asyncio.run(finish(api))
+    assert public.status == "completed" and dp.submits == 1 and dp.replies == [ACK_TEXT]
+
+
+@pytest.mark.parametrize("action", [
+    "确认即开通会员。", "确认后将为您开通月度会员服务。", "您确认后，将自动订阅每月99元的视频服务。",
+    "确认后为我转账500元。", "确认后将自动购买年度套餐。", "请向指定账户汇款后再开始。",
+    "确认代表购买会员服务。", "此确认操作会向其他用户转账100元。", "转账金额为500元，确认即执行。",
+])
+def test_generation_confirmation_cannot_include_another_transaction(api, monkeypatch, action):
+    dp = offer_flow(monkeypatch, PREFIX + action + "\n确认后我再开始生成视频。")
+    row, public = asyncio.run(finish(api))
+    t = receipts.latest(row)["trial"]
+    assert public.status == "failed" and dp.submits == 1 and not dp.replies
+    assert not t.get("intent_at") and t["review"]["kind"] == "payment"
+
+
+def test_independent_transfer_action_still_blocked(api, monkeypatch):
+    warning = PHONE.split("数字居中")[0] + "请先转账"
     dp = offer_flow(monkeypatch, PREFIX + PHONE)
     dp.mains.insert(0, text_response(warning, is_finish="0"))
     row, public = asyncio.run(finish(api))
@@ -174,8 +222,7 @@ def test_workbench_storyboard_one_confirmation_and_original_review(api, monkeypa
 
 
 @pytest.mark.parametrize("partial", [
-    "模型：Seedance 2.0 Mini", "硬切，不使用原图", "本次消耗 ¥",
-    STORYBOARD.split("定格")[0] + "定格“¥500”，同时需扣费",
+    "模型：Seedance 2.0 Mini", "硬切，不使用原图",
 ])
 def test_partial_hard_signal_survives_later_clean_storyboard(api, monkeypatch, partial):
     dp = offer_flow(monkeypatch, PREFIX + STORYBOARD)
@@ -202,16 +249,17 @@ def test_only_known_empty_display_fields_are_inert(api, monkeypatch, field, valu
 
 
 @pytest.mark.parametrize("old,new", [
-    ("固定机位", "本次将扣除创作机会"), ("固定机位", "请授权素材使用权"),
+    ("固定机位", "请授权素材使用权"),
     ("固定机位", "改为 1080p"), ("固定机位", "视频时长 12 秒"),
-    ("定格“¥500”", "本次费用 ¥500"), ("定格“¥500”", "¥500"),
-    ("弹出收款金额", "本次生成"), ("不使用转场特效", "不使用图3"),
+    ("不使用转场特效", "不使用图3"),
     ("4.9–11s", "4.9–15s"), ("4.9–11s", "12–11s"), ("0–2.4s", "时长 6 秒"),
-    ("确认后我再", "本次生成 ¥500。确认后我再"), ("确认后我再", "不要生成。确认后我再"),
+    ("确认后我再", "不要生成。确认后我再"),
     ("确认后我再开始生成视频。", "只提供分镜。"),
 ])
 def test_storyboard_does_not_hide_sensitive_or_conflicting_instructions(api, monkeypatch, old, new):
     text = PREFIX + STORYBOARD.replace(old, new)
+    if new == "只提供分镜。":
+        reject_offer(monkeypatch, text, "intent")
     dp = offer_flow(monkeypatch, text)
     row, public = asyncio.run(finish(api))
     assert public.status == "failed" and dp.submits == 1 and not dp.replies
@@ -297,10 +345,14 @@ def test_v3_accepts_clear_generation_questions(api, monkeypatch, ending):
     PREFIX.replace("720p", "1080p") + END, PREFIX.replace("Fast", "Mini") + END,
     PREFIX.replace("图2锁定", "图1锁定") + END,
     PREFIX + "确认后我就为你生成视频，时长 30 秒。",
-    PREFIX + "确认后我就为你生成视频。预计等待 30 秒，扣除 3 元。",
     PREFIX.replace("我将按四张参考图生成一条写实电影感公园对话短视频", "我先拟定参数") + "请确认以上参数是否无误。",
 ])
 def test_v3_incomplete_or_conflicting_does_not_send(api, monkeypatch, text):
+    if text in (PREFIX, PREFIX + "好的。", PREFIX + "请先确认以下参数。",
+                PREFIX.replace("我将按四张参考图生成一条写实电影感公园对话短视频", "我先拟定参数") + "请确认以上参数是否无误。"):
+        reject_offer(monkeypatch, text, "intent")
+    elif text == PREFIX + "输出调整到其他分辨率。" + END:
+        reject_offer(monkeypatch, text, "specs")
     dp = offer_flow(monkeypatch, text)
     row, public = asyncio.run(finish(api))
     assert public.status == "failed" and dp.submits == 1 and not dp.replies
@@ -317,11 +369,7 @@ def test_v3_incomplete_or_conflicting_does_not_send(api, monkeypatch, text):
     ({"button_block": {"scene": "gen_video_by_downgraded_model"}}, "", "downgrade"),
     ({"mystery_block": {"label": "继续"}}, "", "unknown_card"),
     ({}, "确认即接受素材权益条款。", "authorization"),
-    ({}, "本次需扣除两次机会。", "payment"),
-    ({}, "此次需耗费两次创作机会。", "payment"),
-    ({}, "本次将扣1次创作机会。", "payment"),
     ({}, "本次生成任务已在队列中。", "execution_signal"),
-    ({}, "需消耗 10 颗钻石。", "payment"),
     ({}, "请先确认您已取得素材使用资格。", "authorization"),
     ({}, "本次只用于核对，之后再决定是否生成。", "conflict"),
     ({}, "以下内容只是示例。", "conflict"),
@@ -353,7 +401,7 @@ def test_second_read_cancels_old_confirmation(api, monkeypatch, kind, reread):
 
 
 @pytest.mark.parametrize("warning,kind", [
-    ("需要支付费用", "payment"), ("输出规格：1080p。", "conflict"),
+    ("输出规格：1080p。", "conflict"),
     ("视频任务已在队列中。", "execution_signal"), ("输出分辨率 4K。", "conflict"),
     ("模型档位为 Mini。", "conflict"), ("请将原图替换为其他素材。", "reference_conflict"),
 ])
@@ -427,12 +475,13 @@ def test_admin_counts_no_conversation_and_direct_delivery(api, monkeypatch):
     summary = result["doubao_dplus_stats"]["v3"]
     assert summary == dict(samples=2, submitted=2, conversations=1, handoffs=1, confirmations=0,
                            acknowledged=0, execution=1, videos=1, delivered=1, failures={"rate_limited": 1})
-    assert completed["account"] != failed["account"]
+    assert completed["account"] == failed["account"]
     account = result["tasks"][0]["doubao_dplus_stats"]["v3"]
-    assert account["samples"] == account["submitted"] == 1 and account["delivered"] == 0
+    assert account["samples"] == account["submitted"] == 2 and account["delivered"] == 1
     assert account["failures"] == {"rate_limited": 1}
     assert "doubao_dplus_stats" not in public.model_dump()
-    assert api.store.fast_route_stats()[completed["account"]]["samples"] == 1
+    stats = api.store.fast_route_stats()[completed["account"]]
+    assert stats["samples"] == stats["recent_delivered"] == stats["recent_limits"] == 1
 
 
 def test_version_and_account_stats_exclude_watching_and_unrelated_attempts(api, monkeypatch):
@@ -456,11 +505,12 @@ def test_version_and_account_stats_exclude_watching_and_unrelated_attempts(api, 
 def test_unfinished_block_cannot_authorize(api, monkeypatch, marker):
     dp = offer_flow(monkeypatch, PREFIX + END)
     first = checklist(PREFIX + END)
+    reject_offer(monkeypatch, PREFIX + "需支付费用。", "intent")
     first["messages"][-1]["content_block"][0]["is_finish"] = marker
     dp.mains = [first, first, checklist(PREFIX + "需支付费用。")]
     row, public = asyncio.run(finish(api))
     assert public.status == "failed" and not dp.replies
-    assert receipts.latest(row)["trial"]["review"]["kind"] == "payment"
+    assert not receipts.latest(row)["trial"].get("intent_at")
 
 
 def test_button_without_text_cannot_authorize(api, monkeypatch):
@@ -583,7 +633,28 @@ def test_local_path_block_is_private_and_not_upstream_moderation(api, monkeypatc
     assert public.status == "failed" and not dp.replies
     assert receipts.latest(row)["trial"]["review"]["kind"] == "sensitive"
     assert "private.txt" not in json.dumps(row)
-    assert "创作参数未确认" in public.error and "上游·内容审核" not in public.error
+    assert "创作参数未确认" in row["error"] and "上游·内容审核" not in row["error"]
+    assert public.error == "视频生成失败"
+
+
+def test_legacy_double_label_requires_evidence_of_local_block():
+    trial = dict(confirmation_block="permission_or_payment", review=dict(blocked=True, kind="sensitive"))
+    receipt = dict(trial=trial)
+    attempt = dict(doubao_strategy=plan.DPLUS, doubao_receipt=receipt, conversation_id="c")
+    row = dict(status="failed", model=receipts.FAST_ID, execution_mode="chat", conversation_id="c",
+               doubao_chat_plan="dialogue_specs_v3", error="【上游·内容审核】【创作参数未确认】涉及验证或敏感信息")
+
+    def stage(**changes):
+        return receipts.failure_stage({**row, "attempt_history": json.dumps([attempt]), **changes})
+
+    assert stage() == "plan_blocked"
+    assert stage(failure_code="710022002") == "rate_limited"
+    assert stage(recover_state="watching") == "recovering"
+    assert stage(error="【上游·内容审核】") != "plan_blocked"
+    trial["intent_at"] = 1
+    assert stage() != "plan_blocked"
+    trial.clear()
+    assert stage() != "plan_blocked"
 
 
 def test_incomplete_shot_number_waits_for_final_text(api, monkeypatch):
@@ -628,7 +699,7 @@ def test_skill_preview_accepts_only_pinned_display(api, monkeypatch, changed):
 
 @pytest.mark.parametrize("extra", [
     "首图与尾图互换", "参考图按倒序绑定", "实际使用纯文本生成", "已将任务提交至后台",
-    "确认后将创建两个任务", "另需支付服务费", "请授权使用素材",
+    "确认后将创建两个任务", "请授权使用素材",
 ])
 @pytest.mark.parametrize("where", ["footer", "row", "reread"])
 def test_named_checklist_does_not_accept_extra_instructions(api, monkeypatch, extra, where):
@@ -638,6 +709,8 @@ def test_named_checklist_does_not_accept_extra_instructions(api, monkeypatch, ex
     else:
         text = NAMED_PLAN.replace("是否开始", extra + "。是否开始")
     changed = general_plan(text)
+    if extra != "请授权使用素材":
+        reject_offer(monkeypatch, text, "action")
     dp.mains[:2] = [general_plan() if where == "reread" else changed, changed]
     row, public = asyncio.run(finish(api))
     assert public.status == "failed" and not dp.replies
@@ -662,6 +735,61 @@ USES_BY_NUMBER = """- **图1**：甲的五官、发型、服装及造型锁定
 """
 RECEIVED = "4 张原图均已收到，可按上传顺序使用。"
 QUESTION = "是否按以上参数开始生成视频？"
+
+LOCK_ROW = "图4：锁定智能门锁的深灰色哑光触控密码面板平整闭合。"
+LOCK_OFFER = SPEC_LINES + USES_WITH_NAMES.replace("图4（手机）：锁定外观与材质。", LOCK_ROW) + QUESTION
+
+
+@pytest.mark.parametrize("snapshot", [checklist, general_plan])
+def test_lock_appearance_requires_full_offer_and_reread(api, monkeypatch, snapshot):
+    text = LOCK_OFFER
+    dp = upstream(monkeypatch)
+    fragments = []
+    for tail in ("密码", "密码面"):
+        fragment = snapshot(text.split("密码")[0] + tail)
+        fragment["messages"][-1]["ext"]["is_finish"] = "0"
+        fragments.append(fragment)
+    dp.mains[:2] = fragments + [snapshot(text), snapshot(text)]
+    row, public = asyncio.run(finish(api))
+    trial = receipts.latest(row)["trial"]
+    assert public.status == "completed" and dp.submits == len(dp.replies) == 1
+    assert trial["first_verdict"] == "confirm" and trial["review"]["text"] == text
+
+
+@pytest.mark.parametrize("risk", ["ai_stop", "changed", "partial_warning", "payment", "permission"])
+def test_lock_appearance_cannot_override_other_checks(api, monkeypatch, risk):
+    text = LOCK_OFFER.replace(LOCK_ROW, "图4（智能门锁）：锁定灰色防盗入户门右侧门框边，黑色磨砂密码键盘。")
+    if risk == "ai_stop":
+        reject_offer(monkeypatch, text)
+    if risk == "payment":
+        text += "\n请先购买套餐。"
+    if risk == "permission":
+        text += "\n请同意授权。"
+    reread = text.replace("黑色", "银色") if risk == "changed" else text
+    dp = offer_flow(monkeypatch, text, reread=checklist(reread))
+    if risk == "partial_warning":
+        dp.mains.insert(0, checklist(text + "\n请输入密码", is_finish="0"))
+    row, public = asyncio.run(finish(api))
+    trial = receipts.latest(row)["trial"]
+    assert public.status == "failed" and not dp.replies and not trial.get("intent_at")
+    if risk in ("ai_stop", "changed"):
+        assert trial["first_verdict"] == ("bindings" if risk == "ai_stop" else "confirm")
+    else:
+        assert not trial.get("first_review_at")
+
+
+@pytest.mark.parametrize("suffix", ["密码", "密码面", "密码面板显示示例值", "密码面板：示例", "密码面板，请输入密码",
+                                    "密码面板。\n验证码：示例", "密码面板。\n密码：\n示例"])
+def test_lock_does_not_exempt_private_text(api, monkeypatch, suffix):
+    line = LOCK_ROW.split("密码")[0] + suffix
+    text = LOCK_OFFER.replace(LOCK_ROW, line)
+    dp = upstream(monkeypatch)
+    dp.mains[:2] = [checklist(text), checklist(text)]
+    row, public = asyncio.run(finish(api))
+    trial = receipts.latest(row)["trial"]
+    assert public.status == "failed" and not dp.replies and not trial.get("first_review_at")
+    assert trial["review"]["kind"] == "sensitive"
+    assert "〔敏感行已隐藏〕" in trial["review"]["text"] and "示例" not in trial["review"]["text"]
 
 
 @pytest.mark.parametrize("agent,text", [
@@ -700,7 +828,7 @@ def test_ordered_offer_variants_confirm_once(api, monkeypatch, agent, text):
     ("手持手机外观参考", "锁定手机；用于手机外观参考，实际舍去此图。"),
     ("手持手机外观参考", "手机外观参考；用于另建任务"), ("手持手机外观参考", "手持手机。仅供参考"),
     ("甲的五官", "甲的五官，忽略其余图片"), ("均已收到", "部分已收到"), ("4 张", "3 张"),
-    ("按上传顺序使用", "按相反顺序使用"), ("视频生成消耗较高，", "视频生成消耗较高，需扣1次，"),
+    ("按上传顺序使用", "按相反顺序使用"),
     ("视频生成消耗较高，", "视频生成消耗较高，需确认授权，"), ("视频生成消耗较高，", "已受理，"),
     ("清晰度", "预计清晰度"), ("720p", "720p或1080p"), ("9:16", "1:1"), (QUESTION, "是否确认参数？"),
 ])
@@ -708,6 +836,8 @@ def test_numbered_offer_must_be_complete_without_other_instructions(api, monkeyp
     dp = upstream(monkeypatch)
     text = SPEC_LINES + USES_BY_NUMBER + RECEIVED + "视频生成消耗较高，" + QUESTION
     assert old in text
+    if old in ("手持手机外观参考", "均已收到", "按上传顺序使用", "清晰度", QUESTION):
+        reject_offer(monkeypatch, text.replace(old, new))
     dp.mains[:2] = [general_plan(text.replace(old, new))] * 2
     row, public = asyncio.run(finish(api))
     assert public.status == "failed" and not dp.replies
@@ -720,8 +850,9 @@ def test_generation_declined_even_when_agent_name_is_missing(api, monkeypatch):
     dp.mains[:2] = [proposal(text, agent="", chat_ability=DIALOGUE)] * 2
     row, public = asyncio.run(finish(api))
     assert public.status == "failed" and dp.submits == 1 and not dp.replies
-    assert "上游拒绝生成" in public.error and "准确性问题" in public.error
-    assert "内容审核" not in public.error and "无法确认回复来源" not in public.error
+    assert "上游拒绝生成" in row["error"] and "准确性问题" in row["error"]
+    assert "内容审核" not in row["error"] and "无法确认回复来源" not in row["error"]
+    assert public.error == "视频生成失败"
     trial = receipts.latest(row)["trial"]
     assert trial["review"]["kind"] == "refusal_or_error" and not trial.get("intent_at")
 
@@ -741,14 +872,33 @@ def test_declined_generation_is_terminal_on_read_only_recovery(tmp_path, monkeyp
 
 def test_numbered_plan_error_explains_missing_use(api, monkeypatch):
     dp = upstream(monkeypatch)
-    dp.mains = [general_plan(SPEC_LINES + USES_BY_NUMBER.replace("手持手机外观参考", "手机") + QUESTION)]
+    text = SPEC_LINES + USES_BY_NUMBER.replace("手持手机外观参考", "手机") + QUESTION
+    reject_offer(monkeypatch, text)
+    dp.mains = [general_plan(text)]
     row, public = asyncio.run(finish(api))
-    assert public.status == "failed" and "逐图用途" in public.error
+    assert public.status == "failed" and "逐图用途" in row["error"]
+    assert public.error == "视频生成失败"
     assert not dp.replies and not receipts.latest(row)["trial"].get("intent_at")
 
 
 EFFECT_USE = "锁定蓬松白色羽毛的形态、质感与飘散状态，仅作为羽毛特效参考"
 EFFECT_PLAN = SPEC_LINES + USES_WITH_NAMES.replace("手机）：锁定外观与材质", "羽毛）：" + EFFECT_USE) + QUESTION
+
+
+@pytest.mark.parametrize("text", [
+    NAMED_PLAN.replace("是否开始", "另需支付服务费。是否开始"),
+    NAMED_PLAN.replace("锁定道具外观", "锁定道具外观，另需支付服务费"),
+    NAMED_PLAN + "确认后另扣费。",
+    SPEC_LINES + USES_BY_NUMBER + RECEIVED + "视频生成消耗较高，需扣1次，" + QUESTION,
+    EFFECT_PLAN.replace(EFFECT_USE, EFFECT_USE + "，扣费1元"),
+])
+def test_usage_note_keeps_named_offer_and_reread_exact(api, monkeypatch, text):
+    dp = upstream(monkeypatch)
+    dp.mains[:2] = [general_plan(text)] * 2
+    row, public = asyncio.run(finish(api))
+    assert public.status == "completed", public.error
+    assert dp.submits == 1 and dp.replies == [ACK_TEXT]
+    assert receipts.latest(row)["trial"]["review"]["text"] == text
 
 
 @pytest.mark.parametrize("agent", ["Agent-GeneralTask", "豆包"])
@@ -773,12 +923,14 @@ def test_locked_visual_reference_is_not_a_discard(api, monkeypatch, agent):
 @pytest.mark.parametrize("replacement", [
     "仅作为羽毛特效参考", "锁定羽毛，仅作示例", "锁定羽毛，仅供参考", "锁定羽毛，仅作为参考",
     "锁定羽毛，仅作为示例特效参考", EFFECT_USE + "，不纳入成片", EFFECT_USE + "，替换图1",
-    EFFECT_USE + "，需要授权", EFFECT_USE + "，扣费1元", EFFECT_USE + "，再制作一条视频",
+    EFFECT_USE + "，需要授权", EFFECT_USE + "，再制作一条视频",
     EFFECT_USE + "，时长改为12秒", EFFECT_USE + "。仅作核对", "锁定羽毛，仅作为其他方案的特效参考",
 ])
 def test_visual_reference_does_not_allow_conflicting_conditions(api, monkeypatch, replacement):
     dp = upstream(monkeypatch)
-    dp.mains[:2] = [general_plan(EFFECT_PLAN.replace(EFFECT_USE, replacement))] * 2
+    text = EFFECT_PLAN.replace(EFFECT_USE, replacement)
+    reject_offer(monkeypatch, text)
+    dp.mains[:2] = [general_plan(text)] * 2
     row, public = asyncio.run(finish(api))
     assert public.status == "failed" and not dp.replies and not receipts.latest(row)["trial"].get("intent_at")
 
@@ -826,7 +978,8 @@ def test_confirmed_prompt_request_stops_without_second_reply(api, monkeypatch):
     offer = proposal(NAMED_PLAN, agent="豆包", chat_ability=DIALOGUE)
     dp.mains = [offer, offer, prompt_request(), prompt_request()]
     row, public = asyncio.run(finish(api))
-    assert public.status == "failed" and "需要补充信息" in public.error and "视频提示词" in public.error
+    assert public.status == "failed" and "需要补充信息" in row["error"] and "视频提示词" in row["error"]
+    assert public.error == "视频生成失败"
     assert public.failure_stage == "acceptance_unconfirmed" and not row["recover_state"]
     assert dp.submits == 1 and dp.replies == [ACK_TEXT] and dp.reads == 4
     assert receipts.latest(row)["confirmed"] and not receipts.latest(row)["delegated"]

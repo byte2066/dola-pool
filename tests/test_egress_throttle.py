@@ -1,8 +1,7 @@
 """2.1.5：出口限流退避。
 
-上游 710022002「当前服务访问频繁」按出口 IP 限流。旧行为是「立刻换号重试」，同出口的号
-挨个撞墙、越撞限得越久（2026-10-13 线上：20 个号共用一个出口，6 秒内全被拒）。
-新行为：某出口一被拒，整条出口退避一段时间（递增、封顶），期间不派发、不探测，
+上游 710022002「当前服务访问频繁」没有指明限制对象。
+配置出口命中本地阈值时退避一段时间（递增、封顶），期间不派发、不探测，
 任务原地排队，成功一次即清零。
 """
 from __future__ import annotations
@@ -207,7 +206,7 @@ def test_dispatch_times_out_with_clear_message(tmp_path, monkeypatch):
         raise AssertionError("出口退避中不应该提交")
 
     bp._generate_effective = fake_gen
-    with pytest.raises(RuntimeError, match="出口 IP 都被上游限流"):
+    with pytest.raises(RuntimeError, match="本地退避.*限流范围未知"):
         _run(bp.generate_video("p", None, 10, "seedance-2.5", deadline=time.time() + 1.5))
     assert calls == []
 

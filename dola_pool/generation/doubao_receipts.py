@@ -1,27 +1,17 @@
 """豆包视频实际执行凭据。D+ v3 另存脱敏后的确认文本，不保存原始结构块。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 
 from dola_pool.dialogue import doubao_plan, doubao_video as video, upstream_error
-from dola_pool.dialogue.generation_errors import UpstreamReplyError, binding_review_only
+from dola_pool.dialogue.generation_errors import UpstreamReplyError
 
-FAST_ID = "doubao-seedance-2.0-fast"
+FAST_ID = doubao_plan.FAST_ID
 THROTTLE_CODES = {"710022004", "710022002", "429"}
 TOOLS = {"image_to_video", "video_generation", "text_to_video"}
 AGENTS = {"Agent-Creation", "Agent-GeneralTask"}
-BINDING_REASONS = {
-    "conflicting_or_unreadable": "存在冲突或无法解析的回执",
-    "missing_originals": "未取得完整上传清单",
-    "missing_confirmation": "缺少对应的确认及提交数量",
-    "missing_parent_ack": "缺少同线程的 Fast 用量和完整绑定声明",
-    "missing_matching_child": "缺少匹配任务和原图张数的成功回执",
-    "missing_image_card": "缺少匹配成片的图生视频成功回执",
-    "missing_details": "未取得逐图明细",
-    "recheck_failed": "末次复查未取得同一成片",
-    "different_target": "复查会话或成片标识不符",
-}
 _WEB = r"(?:从|在|通过)?(?:联网|网络|网上|全网|在线|互联网|站外|外网|图库|第三方|外部)(?:上)?"
 _LOOKUP = r"(?:搜图|搜索|检索|查找|搜集|寻找|搜寻|下载|获取|搜)"
 # 同一短句内捕获“搜索合适的背景图”“使用网络图片”等，不能只列举固定修饰词。
@@ -163,21 +153,6 @@ def _bindings(cards, vid, owners, details):
                 yield from details.get(identity, ())
 
 
-def _successful_image_card(raw, items, vid, fast_threads):
-    """不把其他消息上的工具、请求参数或未成功的工具当成该视频的执行凭据。"""
-    from dola_pool.generation.doubao_threads import model_vid, video_id
-    if len(items) != 1 or video_id(items[0]) != vid:
-        return False
-    ext = _decode(raw.get("ext"), dict)
-    return any(str(t.get("tool_name") or "").lower() == "image_to_video"
-               and str(t.get("status")) == "4" and str(t.get("fail_code") or "") in ("", "0")
-               and t.get("file_type") in (None, "", "video")
-               and model_vid(t) in ("", vid)
-               and (video.tool_model(t) == video.FAST or video.usage_model(ext) == video.FAST
-                    or str(raw.get("thread_id") or "") in fast_threads)
-               for t in records(ext))
-
-
 def _card_text(raw):
     parts = []
     for block in raw["content_block"]:
@@ -197,57 +172,18 @@ def denies_originals(text):
     return bool(re.search(rf"{negative}{use}[^，,。；;？?]{{0,18}}?{image}|{image}(?:并)?{negative}被?{use}", value))
 
 
-def _reference_conflict(raw, count, duration, ratio):
-    text = _card_text(raw)
-    if duration and any(int(n) != duration for n in re.findall(r"(?<![\d.])(\d{1,3})秒", text)):
-        return True
-    if ratio and re.fullmatch(r"\d{1,2}:\d{1,2}", ratio):
-        w, h = map(int, ratio.split(":"))
-        if (any(r != ratio for r in re.findall(r"\d{1,2}:\d{1,2}", text.replace("：", ":")))
-                or ("竖屏" in text and w >= h) or ("横屏" in text and w <= h)):
+def _execution_conflict(text, count):
+    """只识别执行回执主动报告的用图变更，普通描述和缺少声明都不影响交付。"""
+    for clause in re.split(r"[，,。；;：:！!]", video.offer_constraints(text)):
+        if re.match(r"(?:本次|视频)?(?:实际|已经|已)?(?:改用文生视频|替换了?(?:原图|参考图))", clause):
             return True
-    try:
-        guard_offer(text, count)
-    except UpstreamReplyError:
-        return True
-    return bool(re.search(r"文生视频|text[_-]?to[_-]?video|仅用部分|替换(?:了)?(?:原图|参考图)"
-                          r"|(?:未|没有|无法|不能)(?:按(?:照)?(?:上传)?顺序)?(?:全部)?绑定"
-                          r"|(?:未|没有|无法|不能)按(?:照)?\d+张(?:原)?参考图",
-                          video.offer_constraints(text), re.I))
-
-
-def _parent_acknowledges(raw, count):
-    # 只扩展明确表示已开始的同义措辞。不能把计划、否定、后置条件当成执行证明。
-    return bool(re.fullmatch(
-        rf"已开始(?:制作|生成)[：:]使用Seedance2\.0Fast[，,]按(?:照)?(?:上传)?顺序绑定全部{count}张(?:原)?参考图"
-        r"[，,]生成\d+秒、\d+[:：]\d+的(?:短片|视频)[。！!]?(?:完成后会直接交付视频[。！!]?)?",
-        _card_text(raw), re.I))
-
-
-def _generic_reference_card(raw, items, vid, threads, count, conflicts, duration, ratio):
-    """通用工具名不能证明图生视频。只认同一 Fast 委派中按原图张数交付的单条成功卡。"""
-    from dola_pool.generation.doubao_threads import model_vid, video_id
-    if len(items) != 1 or video_id(items[0]) != vid:
-        return False
-    ext = _decode(raw.get("ext"), dict)
-    tools = [t for t in records(ext) if t.get("tool_name") == "video_generation"]
-    if not tools or str(ext.get("is_finish", "1")).lower() not in ("1", "true"):
-        return False
-    thread = str(raw.get("thread_id") or "")
-    creation = str(items[0].get("id") or "")
-    for tool in tools:
-        if str(tool.get("status")) != "4":
-            continue
-        task = str(tool.get("task_id") or "")
-        if ((task and creation and task != creation) or model_vid(tool) not in ("", vid)
-                or str(tool.get("fail_code") or "") not in ("", "0")
-                or _reference_conflict(raw, count, duration, ratio)):
-            conflicts.add(vid)
-    return (thread in threads and ext.get("agent_name") == "Agent-GeneralTask" and bool(creation)
-            and all(t.get("file_type") == "video" and str(t.get("status")) == "4"
-                    and str(t.get("task_id") or "") == creation for t in tools)
-            and bool(re.fullmatch(rf"已按(?:照)?{count}张(?:原)?参考图(?:和指定参数)?生成(?:了)?(?:\d+秒)?(?:竖屏|横屏)?视频[。！!]?",
-                                  _card_text(raw))))
+        if count > 1 and re.match(r"(?:实际|已经|已)?(?:仅|只)(?:使用|采用|用)"
+                                  r"(?:[前后][\d一二两三四五六七八九]+张(?:原图|参考图|$)|部分(?:原图|参考图))", clause):
+            return True
+        used = re.match(r"(?:已按(?:照)?|实际使用|按顺序绑定全部)([\d一二两三四五六七八九]+)张(?:原)?参考图", clause)
+        if used and used[1].translate(_NUMERALS) != str(count):
+            return True
+    return False
 
 
 class Receipt:
@@ -268,14 +204,8 @@ class Receipt:
         self.deferred_bindings = {}
         self.creation_owners = {}
         self.creation_details = {}
-        self.fast_threads = set()
-        self.reference_threads = set()
         self.confirmed = False
         self.submitted_count = 0
-        self.image_card = False
-        self.generic_card = False
-        self.conflicting_threads = set()
-        self.conflicting_vids = set()
         self.unreadable = False
         self.previous = {}
         self.report = {}
@@ -310,6 +240,8 @@ class Receipt:
         self.count = self.count or count or len(self.expected)
 
     def observe(self, raws, msgs, delegated, vid=""):
+        from dola_pool.generation.doubao_threads import video_id
+
         for m in msgs:
             if not m["bot"] or (vid and m["vids"] and vid not in m["vids"]):
                 continue
@@ -331,30 +263,15 @@ class Receipt:
             if str(raw.get("user_type")) != "2":
                 continue
             ext = _decode(raw.get("ext"), dict)
-            if (self.count and str(ext.get("is_finish", "1")).lower() in ("1", "true")
-                    and denies_originals(_card_text(raw))):
-                self.input_conflict = True
+            dispatch = False
             for block in raw["content_block"]:
                 content = block.get("content") if isinstance(block, dict) else None
                 card = content.get("generic_tool_block") if isinstance(content, dict) else None
                 if isinstance(card, dict) and searched(card):
                     self.search = True
-                # 通用任务的实际用量有时只在父委派卡上，按它指向的线程隔离。
                 task = content.get("complex_task_block") if isinstance(content, dict) else None
-                if (isinstance(task, dict) and task.get("thread_id") and str(task.get("status")) in ("2", "4")
-                        and ext.get("agent_name") == "Agent-GeneralTask"):
-                    if self.count and _reference_conflict(raw, self.count, self.duration, self.ratio):
-                        self.conflicting_threads.add(str(task["thread_id"]))
-                    if video.usage_model(ext) != video.FAST:
-                        continue
-                    self.fast_threads.add(str(task["thread_id"]))
-                    # 父卡可能在子任务出片前消失。只保留本次会话同一线程的完整声明，
-                    # 不跨快照拼接用量和文本，也不从落库摘要恢复正向凭据。
-                    if (self.count and str(raw.get("thread_id") or "") in ("", "0")
-                            and _parent_acknowledges(raw, self.count)
-                            and str(ext.get("is_finish", "1")).lower() in ("1", "true")
-                            and block.get("is_finish") is not False):
-                        self.reference_threads.add(str(task["thread_id"]))
+                if isinstance(task, dict) and task.get("thread_id") and str(task.get("status")) in ("2", "4"):
+                    dispatch = True
             for t in records(ext):
                 name = str(t.get("tool_name") or "").lower()
                 if name in TOOLS and str(t.get("status")) in {"1", "2", "3", "4", "5"}:
@@ -362,26 +279,15 @@ class Receipt:
                 if searched(t):
                     self.search = True
             if self.count:
-                cards.append((raw, _creations(raw)))
+                items = _creations(raw)
+                cards.append((raw, items))
+                if str(ext.get("is_finish", "1")).lower() in ("1", "true"):
+                    text = _card_text(raw)
+                    execution = dispatch or (vid and any(video_id(item) == vid for item in items))
+                    if denies_originals(text) or (execution and _execution_conflict(text, self.count)):
+                        self.input_conflict = True
 
-        self.image_card = bool(vid) and any(
-            _successful_image_card(raw, items, vid, self.fast_threads) for raw, items in cards)
-        self.generic_card = False
-        if vid and "video_generation" in self.tools:
-            # 必须检查每一张卡。相同 VID 在同轮或后续轮次出现冲突，不能由另一张成功卡掩盖。
-            for raw, items in cards:
-                matched = _generic_reference_card(raw, items, vid, self.reference_threads, self.count,
-                                                  self.conflicting_vids, self.duration, self.ratio)
-                if matched:
-                    self.generic_card = True
-                    if str(raw.get("thread_id")) in self.conflicting_threads:
-                        self.conflicting_vids.add(vid)
-            if vid in self.conflicting_vids:
-                self.unreadable = True
         bindings = list(_bindings(cards, vid, self.creation_owners, self.creation_details))
-        if self.generic_card and sum(vid in targets for targets in self.creation_owners.values()) > 1:
-            # 即使每一轮任务与创作 ID 分别相符，同一成片的创作来源变化也不能免除逐图核验。
-            self.unreadable = True
         if None in bindings:
             self.unreadable = True
             bindings = [group for group in bindings if group]
@@ -416,9 +322,10 @@ class Receipt:
                        "model": " / ".join(sorted(self.models)), "delegated": bool(delegated),
                        "binding": state, "matched": matched, "expected": self.count, "has_video": self.has_video,
                        "submitted_count": self.submitted_count, "unreadable": self.unreadable}
+        if vid and self.count:
+            self.report["video_identity"] = hashlib.sha256(vid.encode()).hexdigest()
         if self.trial:
             if vid and self.upload_order:
-                from dola_pool.generation.doubao_threads import video_id
                 orders = {_listed_order(item, self.upload_order) for _, items in cards
                           for item in items if video_id(item) == vid}
                 previous = self.trial.get("listed_order")
@@ -428,34 +335,10 @@ class Receipt:
             self.report["trial"] = {**self.trial, "turns": list(self.trial["turns"])}
         return self.report
 
-    def note_missing_binding(self, reason=None):
-        self.report = {**self.report, "binding_reason": reason or self._binding_reason()}
-
-    def _binding_reason(self):
-        if self.unreadable:
-            return "conflicting_or_unreadable"
-        if len(self.expected) != self.count:
-            return "missing_originals"
-        if self.tools == {"video_generation"}:
-            if not self.confirmed or self.submitted_count != self.count:
-                return "missing_confirmation"
-            if not self.reference_threads:
-                return "missing_parent_ack"
-            if not self.generic_card:
-                return "missing_matching_child"
-        if self.tools == {"image_to_video"} and not self.image_card:
-            return "missing_image_card"
-        return "missing_details"
-
-    def can_deliver_unlisted(self):
-        """只允许已提交完整原图的委派图生视频带提示交付，不推断绑定成功。"""
-        return (self.report.get("binding") == "unknown" and self.report.get("delegated")
-                and self.count > 0 and len(self.expected) == self.count
-                and (self.submitted_count == self.count or (not self.submitted_count and self.confirmed))
-                and self.models == {video.FAST} and not self.unreadable
-                and ((self.tools == {"image_to_video"} and self.image_card)
-                     or (self.tools == {"video_generation"} and self.generic_card
-                         and self.confirmed and self.submitted_count == self.count)))
+    def note_handoff(self, key, value):
+        """两轮快照之间发现的交接结果，要同时保留在内存和供恢复落库的回执中。"""
+        self.trial.setdefault(key, value)
+        self.report = {**self.report, "trial": dict(self.trial)}
 
     def fast_error(self):
         if video.MINI in self.models:
@@ -464,15 +347,13 @@ class Receipt:
             return "缺少 Fast 工具或用量回执，实际模型待核验，未重提"
         return ""
 
-    def error(self, strict=True):
+    def error(self):
+        """只拦截明确的搜图或原图冲突。缺少逐图明细仅记录为 unknown。"""
         state = self.report.get("binding")
         if state == "search":
             return "检测到联网搜图（image_search），已拦截交付，未重提"
         if state == "mismatch":
             return f"实际参考图与全部原图不匹配（交集 {self.report['matched']}/{self.count}），已拦截交付"
-        if state == "unknown" and strict:
-            reason = BINDING_REASONS.get(self.report.get("binding_reason"), "未取得逐图明细")
-            return f"参考图绑定待核验：缺少全部 {self.count} 张原图的绑定凭据（{reason}），已保留原片，未自动通过或重提"
         return ""
 
 
@@ -518,6 +399,91 @@ def may_have_submitted(row):
                 or attempt.get("conversation_id") or (row.get("attempt") and not attempt))
 
 
+def observed_stage(receipt):
+    """按已保存的最高证据解释一次对话。确认送达、文本提示和实际工具分开记录。"""
+    trial = _decode(receipt.get("trial"), dict)
+    if receipt.get("has_video") or trial.get("video_at"):
+        return "video_received"
+    if trial.get("execution_at"):
+        return "executing"
+    if receipt.get("tool") or trial.get("tool_at"):
+        return "tool_seen"
+    if receipt.get("delegated") or trial.get("delegated_at"):
+        return "delegated"
+    if trial.get("post_ack_execution_notice"):
+        return "execution_notice"
+    if trial.get("intent_at"):
+        return "acknowledged" if receipt.get("confirmed") and trial.get("reply_ack_at") else "confirmation_pending"
+    if _decode(trial.get("review"), dict).get("kind") == "generation":
+        return "plan_verified"
+    if trial.get("conversation_at"):
+        return "conversation"
+    return None
+
+
+def execution_stage(row):
+    attempt = public_dplus(row)
+    if not attempt:
+        return None
+    if row.get("status") == "completed" and row.get("validation_status") == "passed":
+        return "delivered"
+    receipt = _decode(attempt.get("doubao_receipt"), dict)
+    stage = observed_stage(receipt)
+    trial = _decode(receipt.get("trial"), dict)
+    if (stage == "acknowledged" and trial.get("clarification_blocked_at") and not trial.get("terminal_refusal")
+            and row.get("recover_state") == "watching"):
+        return "awaiting_confirmation"
+    return stage
+
+
+def clarification_hint(trial):
+    if trial.get("followup_ack_at"):
+        return "已补充确认一次，上游仍在追问，不再自动回复。"
+    reason = {"disabled": "AI 代答未配置或未开启", "unavailable": "AI 代答暂不可用",
+              "invalid": "AI 未返回有效判断", "mismatch": "AI 核对的参数或原图用途不一致",
+              "declined": "AI 未确认是同一条视频的启动询问", "redacted": "追问无法完整脱敏核对",
+              "confirm": "复核时会话状态已变化"}.get(trial.get("clarification_verdict"), "未通过会话或参数复核")
+    return f"豆包等待补充确认，{reason}，未发送。请核对原会话，勿重复提交。"
+
+
+def refusal_text(attempt):
+    """只认明确、完整的首轮拒绝；通用错误、标记或短快照不能单独说明拒绝。"""
+    receipt = _decode(attempt.get("doubao_receipt"), dict)
+    trial = _decode(receipt.get("trial"), dict)
+    review = _decode(trial.get("review"), dict)
+    text = review.get("text")
+    if (review.get("kind") == "refusal_or_error" and review.get("finished")
+            and not trial.get("intent_at") and not receipt.get("tool") and not receipt.get("has_video")
+            and isinstance(text, str) and doubao_plan.generation_declined(text)):
+        return text
+    return ""
+
+
+def failure_hint(row, stage):
+    """对外仅提供固定建议，不返回原分镜、回执原文、账号或历史任务标识。"""
+    if stage == "recovering" and execution_stage(row) == "awaiting_confirmation":
+        return clarification_hint(latest(row)["trial"])
+    if stage == "quota_exhausted":
+        return "豆包已明确返回可用生成额度耗尽，无法继续本次生成。"
+    if stage == "upstream_refused":
+        if latest_attempt(row).get("repeated_refusal"):
+            return "相同分镜和参考图连续收到相同拒绝，请检查素材和分镜，避免原样重复提交。"
+        return "豆包在视频工具启动前拒绝生成，请检查参考图和分镜。"
+    if stage == "plan_blocked":
+        verdict = _decode(latest(row).get("trial"), dict).get("first_verdict")
+        if verdict in ("disabled", "unavailable", "ai_limited", "invalid"):
+            from dola_pool.dialogue.dola_responder import FIRST_REASONS
+            return FIRST_REASONS[verdict] + "，未发送生成确认。"
+        return "本地未能核实生成方案，已停止确认，请核对原会话和生成参数。"
+    return None
+
+
+def _upstream_limited(row, error):
+    # 本地额度也可能报 429，缺少上游证据时不能归因给该账号。
+    return (str(row.get("failure_code")) in THROTTLE_CODES - {"429"}
+            or any(tag in error for tag in ("【提交受限】", "【确认请求受限】", "豆包提交受限", "上游限流")))
+
+
 def failure_stage(row):
     """只解释已有的 Fast 失败，取回中、非终态和证据不足时不推断上游已失败。"""
     if row.get("status") != "failed" or row.get("model") != FAST_ID or row.get("execution_mode") == "work":
@@ -527,15 +493,11 @@ def failure_stage(row):
     receipt = latest(row)
     error = str(row.get("error") or "")
     if row.get("validation_status") == "failed":
-        if (receipt.get("has_video") and receipt.get("binding") == "unknown"
-                and binding_review_only(row.get("validation_error"))):
-            return "binding_review"
         return "delivery_validation"
     tools = upstream_error.normalize(row.get("upstream_error")).get("ai_creation_tool_list", [])
     if not receipt.get("has_video") and tools and all(t.get("status") == "5" for t in tools):
         return "generation_failed"
-    if (str(row.get("failure_code")) in THROTTLE_CODES - {"429"}
-            or any(tag in error for tag in ("【提交受限】", "【确认请求受限】", "豆包提交受限", "上游限流"))):
+    if _upstream_limited(row, error):
         return "rate_limited"
     if attempt := public_dplus(row):
         trial = receipt.get("trial") or {}
@@ -543,6 +505,22 @@ def failure_stage(row):
             return "delivery_incomplete"
         if receipt.get("tool") or trial.get("execution_at"):
             return "generation_unconfirmed"
+        if (trial.get("terminal_refusal") == "quota" or
+                (error.startswith(("【上游生成失败】", "【豆包额度不足】"))
+                 and "今日视频生成免费额度已用完" in error)):
+            return "quota_exhausted"
+        if refusal_text(attempt):
+            return "upstream_refused"
+        # 旧版给本地敏感信息拦截误加了审核前缀。只纠正有同次阻断回执、未确认的记录。
+        if (error.startswith("【上游·内容审核】【创作参数未确认】")
+                and not trial.get("intent_at") and not trial.get("reply_ack_at") and not receipt.get("confirmed")
+                and trial.get("confirmation_block") == "permission_or_payment"):
+            review = _decode(trial.get("review"), dict)
+            if review.get("blocked") is True and review.get("kind") == "sensitive":
+                return "plan_blocked"
+        if (trial.get("clarification_blocked_at") or
+                (not trial.get("intent_at") and error.startswith(("【创作参数未确认】", "【创作未确认】")))):
+            return "plan_blocked"
         if not attempt.get("submit_intent_at") and not row.get("conversation_id"):
             return "pre_submission"
         return "acceptance_unconfirmed"
@@ -586,18 +564,47 @@ def dplus_stats(rows):
     return overall, by_account
 
 
+def _handoff_miss(attempt, receipt):
+    """只识别未接管，不因本地拒绝确认、审核或工具报错而惩罚账号。"""
+    trial = _decode(receipt.get("trial"), dict)
+    error = str(attempt.get("error") or "")
+    if trial:
+        return (observed_stage(receipt) == "acknowledged" and not receipt.get("model")
+                and not trial.get("confirmation_block") and not trial.get("terminal_refusal")
+                and not trial.get("clarification_blocked_at")
+                and _decode(trial.get("review"), dict).get("kind") == "generation"
+                and (bool(trial.get("handoff_stalled_at"))
+                     or "等待出片超时" in error or "未见视频工具受理" in error))
+    return (not receipt.get("tool") and not receipt.get("has_video") and not receipt.get("delegated")
+            and receipt.get("agent") == "普通助手"
+            and any(tag in error for tag in ("视频技能未生效", "未接管", "被普通对话接走", "未取得创作回执")))
+
+
 def route_stats(rows):
-    """按真实会话累计，缺少回执的老记录不参与选路。"""
+    """按时间倒序。首发受限也参与多图排序，但不伪造工具回执或未接管次数。"""
     result = {}
     for row in rows:
         attempts = history(row["attempt_history"])
-        for attempt in attempts:
+        for attempt in reversed(attempts):
             receipt = attempt.get("doubao_receipt")
             name = attempt.get("account")
-            if not name or not isinstance(receipt, dict) or not receipt.get("expected"):
+            last = attempt is attempts[-1]
+            limited = (last and row["status"] == "failed"
+                       and _upstream_limited(row, str(row.get("error") or ""))
+                       and (row.get("reference_count") or 0) >= 2)
+            valid = isinstance(receipt, dict) and receipt.get("expected")
+            if not name or not (valid or limited):
                 continue
             stats = result.setdefault(name, dict(samples=0, creator=0, image=0, general_video=0,
-                                                 videos=0, verified_creator=0, delivered=0))
+                                                 videos=0, verified_creator=0, delivered=0,
+                                                 handoff_misses=0, recent_verified=0, recent_misses=0,
+                                                 recent_outcomes=0, recent_limits=0, recent_delivered=0))
+            if limited and stats["recent_outcomes"] < 3:
+                stats["recent_outcomes"] += 1
+                if not stats["recent_delivered"]:
+                    stats["recent_limits"] += 1
+            if not valid:
+                continue
             stats["samples"] += 1
             creator = receipt.get("agent") == "Agent-Creation"
             image = receipt.get("tool") == "image_to_video"
@@ -608,9 +615,18 @@ def route_stats(rows):
             # 取回可把任务由失败改成完成。只有最后一次尝试可以继承这条交付记录。
             delivered = attempt is attempts[-1] and row["status"] == "completed" and receipt.get("has_video")
             stats["delivered"] += int(bool(delivered))
-            if (delivered and creator and image and receipt.get("model") == video.FAST
-                    and receipt.get("binding") == "verified"):
-                stats["verified_creator"] += 1
+            verified = bool(delivered and creator and image and receipt.get("model") == video.FAST
+                            and receipt.get("binding") == "verified")
+            stats["verified_creator"] += int(verified)
+            if not isinstance(receipt["expected"], int) or receipt["expected"] < 2:
+                continue
+            miss = not delivered and _handoff_miss(attempt, receipt)
+            stats["handoff_misses"] += int(miss)
+            if not limited and stats["recent_outcomes"] < 3 and (delivered or miss or receipt.get("tool")):
+                stats["recent_outcomes"] += 1
+                stats["recent_delivered"] += int(bool(delivered and receipt.get("binding") == "verified"))
+                stats["recent_verified"] += int(verified)
+                stats["recent_misses"] += int(miss)
     return result
 
 
@@ -620,3 +636,21 @@ def route_preference(stats):
     good = stats.get("verified_creator", 0)
     missed = n - stats.get("delivered", good)
     return (good - missed) / (n + 2)
+
+
+def route_rank(stats, used, *, multi):
+    """多图先看近期实际交付、限流和接管表现，同档均衡用量。单图沿用原排序。"""
+    if not multi:
+        return used, 0, -route_preference(stats)
+    verified, misses = stats.get("recent_verified", 0), stats.get("recent_misses", 0)
+    delivered = stats.get("recent_delivered", verified)
+    limits = stats.get("recent_limits", 0)
+    if limits:
+        priority = 2
+    elif misses > delivered:
+        priority = 1
+    elif delivered:
+        priority = -1
+    else:
+        priority = 0
+    return priority, used, limits + misses - verified

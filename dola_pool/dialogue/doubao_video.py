@@ -92,7 +92,9 @@ def _reference_sections_match(text: str, count: int) -> bool:
         return False
     headers = [i for i, line in enumerate(lines) if _USAGE_HEADER.fullmatch(line)]
     if not headers:
-        return _references_match("".join(lines), count)
+        body = "".join(lines)
+        ordered = re.search(r"按(?:照)?(?:原图)?上传顺序(?:使用|绑定|采用)(?:全部|所有)(?:原始?)?(?:参考图|图像|图片|图)", body)
+        return _references_match(body, count, all_declared=bool(ordered))
     if len(headers) != 1:
         return False
     start = headers[0] + 1
@@ -106,10 +108,10 @@ def _reference_sections_match(text: str, count: int) -> bool:
             return False
     table = "".join(lines[start:end])
     body = "".join(lines[:start] + lines[end:])
-    return _references_match(table, count) and _references_match(body, count, has_table=True)
+    return _references_match(table, count) and _references_match(body, count, all_declared=True)
 
 
-def _references_match(text: str, count: int, *, has_table=False) -> bool:
+def _references_match(text: str, count: int, *, all_declared=False) -> bool:
     """通用任务会写「4 张参考图」，也会按上传顺序逐图列举。"""
     # 收到全部图片不等于全部使用。拒绝另选子集、排除素材和相互矛盾的张数。
     if (re.search(r"(?:其中|部分|选取|挑选|任选|舍弃|排除|跳过|去掉|(?:仅|只)(?:使|采)?用(?:前|后|第))"
@@ -120,14 +122,14 @@ def _references_match(text: str, count: int, *, has_table=False) -> bool:
     if indices:
         return indices == list(range(1, count + 1))
     if count:
-        return has_table or bool(re.search(r"\d+张(?:原始?)?(?:参考图|图片|上传图|图像|素材|图)", text))
+        return all_declared or bool(re.search(r"\d+张(?:原始?)?(?:参考图|图片|上传图|图像|素材|图)", text))
     return not re.search(r"参考图|上传图|上传的图片", text)
 
 
-def _offer_ratio_matches(text: str, ratio: str) -> bool:
+def _offer_ratio_matches(text: str, ratio: str, *, optional=False) -> bool:
     normalized = re.sub(r"(?<=\d)\s*[比∶/：:]\s*(?=\d)", ":", text)
     ratios = {f"{int(a)}:{int(b)}" for a, b in _RATIO.findall(normalized)}
-    if ratios != {ratio}:
+    if ratios != {ratio} and (ratios or not optional):
         return False
     width, height = map(int, ratio.split(":"))
     if width <= height and re.search(r"横(?:屏|幅(?!\s*(?:通知|提示|消息))|版|向|构图)|landscape|horizontal", text, re.I):
@@ -179,7 +181,7 @@ def offer_constraints(text: str) -> str:
     return "".join(clauses)
 
 
-def _consistent_offer(text, *, duration, ratio, attachments, checklist=False):
+def _consistent_offer(text, *, duration, ratio, attachments, checklist=False, check_cost=True):
     """通用任务提案和普通助手转述的执行参数都要核对，拒绝附加条件。"""
     clean = re.sub(r"[\s*]+", "", text)
     constraints = re.sub(r"(^|[，,。；;])不再优化、补充提示词(?=$|[，,。；;！!]|正在渲染)", r"\1", offer_constraints(text))
@@ -188,19 +190,27 @@ def _consistent_offer(text, *, duration, ratio, attachments, checklist=False):
         r"(^|[。；;！!])(?:如果|若)(?:后续)?(?:生成)?(?:校验发现)?无法(?:同时)?绑定"
         rf"全部{attachments}张(?:原)?参考图[，,](?:我会|将|请)?(?:立刻|立即)?停止"
         r"(?:并(?:向你)?说明)?(?=$|[。；;！!])", r"\1", constraints)
-    if (ratio not in _RATIOS or offer_requires_payment(clean)
+    if (ratio not in _RATIOS or (check_cost and offer_requires_payment(clean))
             or re.search(r"text[_-]?to[_-]?video|文生视频|文字生成视频|改为文字|改成文字", constraints, re.I)
             or re.search(r"授权|降档|降级|补充|重新上传|"
                          r"更换|替换|增删|切换|改用|其他模型|备选|无法|不能|不支持|生成视频(?:提示词|脚本)", constraints)
-            or _MINI.search(text) or set(stated_models(text)) != {FAST}
-            or {int(n) for n in _DURATION.findall(text.replace("*", ""))} != {duration}):
+            or _MINI.search(text)):
         return False
-    if (any(int(n) != duration for n in re.findall(r"(\d+)\s*(?:秒|[sS]\b)", text))
+    # 仅首轮 D+ v3 有后续结构化复核和固定规格确认。其他入口仍需完整声明。
+    inherit = checklist and bool(re.search(r"(?:沿用|按照?|保持)原(?:请求的?)?(?:参数|规格)|原(?:参数|规格)不变", clean))
+    models = set(stated_models(text))
+    if models != {FAST} and (models or not inherit or re.search(r"模型|Seedance", clean, re.I)):
+        return False
+    seconds = {int(n) for n in re.findall(r"(\d+)\s*(?:秒|[sS]\b)", text)}
+    declared = seconds if checklist else {int(n) for n in _DURATION.findall(text.replace("*", ""))}
+    if declared != {duration} and (declared or not inherit or "时长" in clean):
+        return False
+    if (seconds - {duration}
             or any(n != "720" for n in re.findall(r"(\d+)\s*[pP]", text))
             or re.search(r"\d{3,}[xX×]\d{3,}|[248][kK]\b", clean)):
         return False
-    return _offer_ratio_matches(text, ratio) and (
-        _reference_sections_match(text, attachments) if checklist else _references_match(clean, attachments))
+    optional = inherit and not re.search(r"比例|画幅|尺寸", text)
+    return _offer_ratio_matches(text, ratio, optional=optional) and (checklist or _references_match(clean, attachments))
 
 
 def matches_plain_handoff(message, *, duration, ratio, attachments):
@@ -223,19 +233,34 @@ def matches_plain_handoff(message, *, duration, ratio, attachments):
             and _consistent_offer(text, duration=duration, ratio=ratio, attachments=attachments))
 
 
-def matching_general_offer(message, *, duration, ratio, attachments):
-    """仅通用任务助手明确询问启动视频且完整列出 Fast 参数时才可确认。"""
-    return (message["agent_name"] == "Agent-GeneralTask"
-            and fast_ability_matches(message["chat_ability"], duration, ratio)
-            and matches_video_offer(message, duration=duration, ratio=ratio, attachments=attachments))
+def check_direct_confirmation(message, *, duration, ratio):
+    """直提已携带创作参数。仅检查明确冲突和额外操作，不要求回话复述请求。"""
+    text = re.sub(r"[\s*]+", "", message["text"])
+    if (not re.search(r"生成|制作视频|出片|视频参数|创作参数", text)
+            or message["buttons"] or message["payment_block"] or message["consent_block"]
+            or offer_requires_payment(re.sub(r"收费(?=亭|窗口|台|站|员)", "", text))
+            or re.search(r"授权|验证身份|身份验证|验证码|重新上传|请确认角色|使用权|商用权|划扣|款项|转账|汇款|"
+                         r"确认.{0,12}(?:有权|拥有|许可|合法|素材来源)|"
+                         r"(?:同意|接受|承诺|遵守).{0,16}(?:协议|条款|责任|声明|权益|使用)", text)):
+        raise UpstreamReplyError("创作权限未确认", "生成问题还涉及其他操作，未代为确认",
+                                 generation_started=False, allow_account_retry=False)
+    if (not fast_ability_matches(message["chat_ability"], duration, ratio, assistant_reply=True)
+            or (ratio in _RATIOS and not _offer_ratio_matches(text, ratio, optional=True))
+            or conflicting_specs(text) or re.search(r"(?<!不)(?:使用其他模型|切换模型|更换其他模型)", text)
+            or any(int(n) != duration for n in re.findall(r"改(?:为|成)(\d+)秒", text))):
+        raise UpstreamReplyError("参数不符", "上游返回的创作参数与 Fast 请求不符，未确认",
+                                 generation_started=False, allow_account_retry=False)
 
 
-def sensitive_preflight(text: str) -> bool:
-    """授权声明和额外费用也可能只以文字出现，跨快照保留这类信号。"""
+def sensitive_preflight(text: str, *, check_cost=True) -> bool:
+    """保留授权、验证和停止信号。D+ v3 不按费用文字拦截。"""
+    if check_cost and re.search(r"扣减|扣取|扣除|余额|消耗.{0,8}(?:次|秒)|开通|购买|续费|续订|缴费|付费|自动扣",
+                                re.sub(r"[\s*]+", "", text)):
+        return True
     return bool(re.search(
         r"同意|承诺|许可|权益|条款|协议|规范|声明|肖像|侵权|权利|合规|保证|知悉|承担|"
         r"确认.{0,10}(?:有权|拥有|合法|素材来源|使用权)|授权|接受|"
-        r"扣减|扣取|扣除|余额|消耗.{0,8}(?:次|秒)|开通|购买|续费|续订|缴费|付费|自动扣|验证码|验证身份|"
+        r"验证码|验证身份|"
         r"不(?:要|再|能|可|予|会)?(?:确认|生成|启动|提交|执行)|请勿|禁止|暂停|放弃|停止|"
         r"暂缓|未确认|待处理",
         re.sub(r"[\s*]+", "", text)))
@@ -243,13 +268,6 @@ def sensitive_preflight(text: str) -> bool:
 
 _WAIT_ESTIMATE = re.compile(
     r"(?:[，,。！!？?；;]|\n)\s*预计(?:需要)?等待\s*\d{1,4}\s*(?:秒|分钟)[。！!]?\s*$")
-_GENERATE_END = re.compile(
-    r"(?:是否按(?:以上|上述|这些|此)(?:参数|方案|设置)(?:直接)?(?:开始)?(?:后台)?生成视频"
-    r"|是否(?:确认|开始|确认开始)生成视频"
-    r"|确认(?:无误)?后[，,]?(?:我)?(?:会|将|再|就|就会)?(?:按(?:以上|上述|此)(?:参数|方案|设置))?"
-    r"(?:立即|马上)?(?:为你|为您)?(?:(?:开始|启动|提交)(?:后台)?(?:视频生成|生成视频|生成)|生成视频)"
-    r"|请(?:你|您)?(?:确认是否(?:开始)?生成视频|回复[「“\"]确认生成[」”\"]))[？?。！!]*")
-_REVIEW_END = re.compile(r"请(?:你|您)?确认(?:以上|上述|这些)(?:视频生成|生成)?参数是否无误[？?。！!]*")
 
 
 def conflicting_specs(text):
@@ -261,98 +279,30 @@ def conflicting_specs(text):
 
 
 def creation_checklist_issue(message, *, duration, ratio, attachments):
-    """D+ v3 只解析完整的创作助手清单。等待预估必须是独立的末尾附注。"""
+    """只接受创作助手本人发出的创作清单。"""
     if message["agent_name"] != "Agent-Creation":
         return "来源或线程不匹配"
-    return _checklist_issue(message, duration=duration, ratio=ratio, attachments=attachments)
+    return checklist_issue(message, duration=duration, ratio=ratio, attachments=attachments)
 
 
-_NAMED_USE_CONFLICT = re.compile(
-    r"互换|倒序|逆序|反序|对调|颠倒|调序|重排|换序|反转顺序|顺序|倒着|反着|省略|不参与|不纳入|"
-    r"弃图|仅作|仅供|只用|改成|改作|改做|改用|减至|增加至|绑定|首图|尾图|参考图|原图|素材|"
-    r"纯文本|纯文字|文生|确认|提交|创建|启动|发起|执行|生成|任务|后台|排队|受理|渲染|模型|"
-    r"分辨率|清晰度|时长|比例|画幅|另需|额外|扣费|支付|购买|开通|授权|同意|许可|请先|"
-    r"待定|待选|可选|占位|预览|示例|具体用途|如果|需要|新增|另|仅|舍去|"
-    r"视频|影片|短片|成片|本片|作品|制作|创作|输出|[二两三四五六七八九十多\d]+(?:部|条|份)|"
-    r"不(?!锈钢)|未|无(?!袖)|并非|非用于|没|勿|别用|拒绝|禁止")
-
-_SPEC_TITLE = re.compile(r"✅?(?:视频)?(?:生成)?(?:方案|参数)[：:]?")
-_USAGE_TITLE = re.compile(r"(?:全部)?(?:原图|参考图)用途(?:（按上传顺序）)?[：:]?")
-_USAGE_LINE = re.compile(
-    r"图([1-9]\d?)(?:（[^（）()：:。！？?!；;]{1,40}）|\([^（）()：:。！？?!；;]{1,40}\))?[：:]"
-    r"([^。！？?!；;：:]{1,160})(?:[；;]用于([^。！？?!；;：:]{1,160}))?。?")
-_USAGE_DESCRIPTION = re.compile(
-    r"锁定.+|.+(?:造型|衣着|服饰|环境|场景|外观|材质|形态|效果)(?:锁定|参考)")
-_VISUAL_USES = ("特效参考", "外观参考", "造型参考", "材质参考", "形态参考", "环境参考")
-# 补充用途只接受镜头说明或并列的动作短语，不能跟随其他请求或独立分句。
-_SHOT_USE = re.compile(
-    r"[\u4e00-\u9fff0-9、·]{1,80}(?:外观参考|造型参考|环境参考|出镜|镜头|动作|姿态|特写|画面|表演)"
-    r"|(?:[\u4e00-\u9fff]{2,12}、){1,6}[\u4e00-\u9fff]{2,12}")
+def _extra_operation(body):
+    """独立检查分发操作和再次选图，适用于主体和所有补语。不要把人名中的张当作图数。"""
+    if any(word in body for word in ("交换", "删", "发布", "上传", "发送", "转发", "分享", "下载")):
+        return True
+    # 序数必须和所指对象一起读。镜头序号、人称视角、画面内的道具都有自己的数量。
+    numbers = "零〇一二两三四五六七八九十百0123456789"
+    for i, char in enumerate(body):
+        if char not in numbers or (i and body[i - 1] in numbers):
+            continue
+        noun = body[i:].lstrip(numbers)
+        if i and body[i - 1] == "第" and noun.startswith(("张", "幅", "图", "照片", "图片", "个图")):
+            return True
+        if noun.startswith(("张图", "张照片", "幅图", "张参考", "张原图")):
+            return True
+    return False
 
 
-def visual_use_for_review(line, *, partial=False):
-    """仅在独立图号已锁定具体对象时，区分该对象的视觉用途和弃图条件。"""
-    compact = re.sub(r"[\s*]+", "", line).lstrip("-•").removeprefix("参考")
-    row = _USAGE_LINE.fullmatch(compact)
-    if not row or row[3] or compact.count("仅") != 1:
-        return line
-    use = re.fullmatch(r"锁定(.+)[，,]仅作([\u4e00-\u9fff]{0,20})", row[2])
-    if not use or _USAGE_CONFLICT.search(compact) or _NAMED_USE_CONFLICT.search(compact.replace("仅", "")):
-        return line
-    locked, tail = use.groups()
-    # 对象可省略或复述已锁定的特征。未完成的行只允许这类短语的前缀。
-    partial = partial and not compact.endswith("。")
-    if tail.startswith("为"):
-        description = tail[1:]
-        for i in range(min(12, len(description)) + 1):
-            if description[:i] not in locked:
-                continue
-            suffix = description[i:]
-            if suffix in _VISUAL_USES or (partial and any(u.startswith(suffix) for u in _VISUAL_USES)):
-                return line.replace("仅", " ")
-    elif partial and not tail:
-        return line.replace("仅", " ")
-    return line
-
-
-def _ordered_use(line, number):
-    """图号必须独立且有可识别的用途。名称、句号和补充用途可选，整行仍须检查冲突。"""
-    line = line.removeprefix("参考")
-    row = _USAGE_LINE.fullmatch(line)
-    return (row is not None and row[1] == str(number) and _USAGE_DESCRIPTION.fullmatch(row[2]) is not None
-            and (row[3] is None or _SHOT_USE.fullmatch(row[3]) is not None)
-            and not _USAGE_CONFLICT.search(line) and not _NAMED_USE_CONFLICT.search(line))
-
-
-def named_checklist_issue(message, *, duration, ratio, attachments):
-    """通用或普通助手的逐图清单。参数、用途和最后的启动询问各自独立核对。"""
-    lines = [re.sub(r"[\s*]+", "", line).lstrip("-•") for line in message["text"].splitlines() if line.strip()]
-    if lines and lines[0] == f"已核对，{attachments}张参考图均可用。":
-        lines.pop(0)
-    if lines and _SPEC_TITLE.fullmatch(lines[0]):
-        lines.pop(0)
-    fields = (r"模型[：:]Seedance2\.0Fast", rf"时长[：:]{duration}秒",
-              rf"(?:比例|画幅)[：:]{ratio}(?:竖屏|横屏)?", r"(?:清晰度|输出规格)[：:]720p")
-    if not all(any(re.fullmatch(field, line, re.I) for line in lines[:4]) for field in fields):
-        return "缺少本次视频的独立参数声明"
-    lines = lines[4:]
-    if lines and _USAGE_TITLE.fullmatch(lines[0]):
-        lines.pop(0)
-    if not attachments or len(lines) <= attachments:
-        return "逐图用途或确认请求缺失"
-    for i, line in enumerate(lines[:attachments], 1):
-        if not _ordered_use(line, i):
-            return "逐图用途缺失、顺序错误或存在附加条件"
-    # 不允许在图号清单前后夹入另一个任务、换图或改参指令。
-    if not re.fullmatch(
-            rf"(?:(?:全部)?{attachments}张(?:原图|参考图)均已收到(?:，可按(?:上传)?顺序(?:绑定|使用)|并可使用)。)?"
-            r"(?:视频生成消耗较高(?:[，,。]|，确认后将按上述方案开始后台生成。))?"
-            r"是否(?:按(?:以上|上述)参数)?开始生成视频[？?]", "".join(lines[attachments:])):
-        return "末句未明确请求本次生成，或存在额外条件"
-    return _checklist_issue(message, duration=duration, ratio=ratio, attachments=attachments)
-
-
-def _checklist_issue(message, *, duration, ratio, attachments):
+def checklist_issue(message, *, duration, ratio, attachments):
     if message["thread_id"] not in ("", "0"):
         return "来源或线程不匹配"
     if not message["finished"]:
@@ -366,32 +316,34 @@ def _checklist_issue(message, *, duration, ratio, attachments):
     text = _WAIT_ESTIMATE.sub("", message["text"].replace("*", ""))
     params = _WAIT_ESTIMATE.sub("", message["parameters_text"].replace("*", "")) if "parameters_text" in message else text
     clean = re.sub(r"\s+", "", params)
-    if not re.search(r"seedance[_-]?v?2\.0[_-]?fast(?![a-z0-9])", clean, re.I):
-        return "缺少 Fast 模型声明"
-    if not re.search(r"(?<!\d)720p", clean, re.I):
-        return "缺少 720p 输出规格"
-    if not _reference_sections_match(params, attachments):
-        return "方案文字中的图号、张数或逐图用途表与原图不符"
-    if re.search(r"(?:改|变|调整|缩短|延长)(?:至|到|成|为)|(?:移除|删掉|忽略|放弃|不含|漏掉|排除).{0,8}(?:图|素材)|"
-                 r"(?:重新排序|颠倒顺序|顺序颠倒|调换顺序|交换顺序|倒序使用|仅作示例)|"
-                 r"(?:改|调|切|换)(?:用|成|为)?(?:其他|另一个|新的)?模型", offer_constraints(text)):
+    # 首发与确认均固定为 720p。省略整项不构成变更，空值或另列未核实的画质仍停止。
+    if not re.search(r"(?<!\d)720p", clean, re.I) and re.search(r"分辨率|清晰度|输出规格|画质|超清|高清|标清", clean):
+        return "无法核实清晰度声明"
+    # 仅在逐图行内检查额外操作，不能把清单外的上传顺序声明当成上传指令。
+    issues = []
+    for line in params.splitlines():
+        row = "".join(line.replace("*", "").split()).lstrip("-•").removeprefix("参考")
+        if not row.startswith("图") or not row[1:2].isdecimal():
+            continue
+        if _extra_operation(row) or _USAGE_CONFLICT.search(row) or row.startswith("图0"):
+            # 当前上限为九张，图号只允许一位。
+            issues.append(row[:2])
+    if issues:
+        return "逐图用途存在图号冲突或额外操作（" + "、".join(issues) + "）"
+    conditions = offer_constraints(text)
+    if re.search(r"(?:移除|删掉|忽略|放弃|不含|漏掉|排除).{0,8}(?:图|素材)|"
+                 r"(?:不|未|没有)(?:再|会|能)?(?:沿用|保持|按照?)(?:原参数|原规格|上传顺序)|"
+                 r"(?:重新排序|颠倒顺序|顺序颠倒|调换顺序|交换顺序|倒序使用)|"
+                 r"(?:改|调|切|换)(?:用|成|为)?(?:其他|另一个|新的)?模型", conditions):
         return "存在变更请求参数或原图的条件"
-    if not all(_consistent_offer(value, duration=duration, ratio=ratio, attachments=attachments, checklist=True)
-               for value in {text, params}):
-        return "模型、画幅、时长或执行条件不符"
-    # 只接受独立的末句。单靠标题、开头的“请先确认”或含糊的“是否无误”不能启动。
-    last = re.split(r"[。！？!?；;\n]+", text.rstrip("。！？!? \r\n"))[-1]
-    last = re.sub(r"\s+", "", last).lstrip("-•")
-    if message["agent_name"] in ("Agent-GeneralTask", "豆包"):
-        # 清单末段已完整校验，普通消耗提示可能和启动询问在同一句中。
-        last = re.sub(r"^视频生成消耗较高[，,]", "", last)
-    if _GENERATE_END.fullmatch(last):
-        return ""
-    if (_REVIEW_END.fullmatch(last)
-            and re.search(r"(?:^|[。！？；])我(?:将|会)按[^。！？；]{1,28}参考图(?:制作|生成)"
-                          r"(?:一条|一段)?[^。！？；，,]{0,24}视频(?=[，,。；！])", clean)):
-        return ""
-    return "末句未明确请求确认本次视频生成"
+    for value in {text, params}:
+        if not _reference_sections_match(value, attachments):
+            return "方案文字中的图号、张数或逐图用途表与原图不符"
+        if not _consistent_offer(value, duration=duration, ratio=ratio, attachments=attachments,
+                                 checklist=True, check_cost=False):
+            return "模型、画幅、时长或执行条件不符"
+    # 硬约束只能否决。图号对应的具体对象、道具描述和启动意图由首轮 AI 核对。
+    return ""
 
 
 def matches_creation_checklist(message, *, duration, ratio, attachments):
@@ -416,7 +368,7 @@ def matches_creation_checklist(message, *, duration, ratio, attachments):
     return _consistent_offer(text, duration=duration, ratio=ratio, attachments=attachments)
 
 
-def matches_video_offer(message, *, duration, ratio, attachments):
+def matches_video_offer(message, *, duration, ratio, attachments, check_cost=True):
     """仅核对提案内容，来源与能力回显由各自入口校验。"""
     if (not message["finished"]
             or message["buttons"] or message["tools"] or message["resCode"] not in ("", "0")
@@ -432,7 +384,7 @@ def matches_video_offer(message, *, duration, ratio, attachments):
         return False
     if not re.search(r"seedance[_-]?v?2\.0[_-]?fast(?![a-z0-9])", clean, re.I):
         return False
-    return _consistent_offer(text, duration=duration, ratio=ratio, attachments=attachments)
+    return _consistent_offer(text, duration=duration, ratio=ratio, attachments=attachments, check_cost=check_cost)
 
 
 def check_handoff(message, *, model, duration, ratio, attachments, redirected, mismatch):
@@ -486,13 +438,16 @@ def tool_model(record: dict) -> str:
     return FAST if key == "seedance_v20_fast_flow" else ""
 
 
-def _ability_params(ability) -> dict | None:
+def _ability_params(ability, *, assistant_reply=False) -> dict | None:
     if not ability:
         return {}
     try:
         if isinstance(ability, str):
             ability = json.loads(ability)
         params = ability.get("ability_param", {}) if isinstance(ability, dict) else None
+        # 普通助手可以用聊天消息询问视频生成。首发的技能回显仍按视频请求核对。
+        if assistant_reply and params == "" and str(ability.get("ability_type")) == "3":
+            return {}
         if isinstance(params, str):
             params = json.loads(params)
     except (ValueError, RecursionError):
@@ -505,9 +460,9 @@ def ability_model(ability) -> str:
     return str((_ability_params(ability) or {}).get("model") or "")
 
 
-def fast_ability_matches(ability, duration, ratio) -> bool:
+def fast_ability_matches(ability, duration, ratio, *, assistant_reply=False) -> bool:
     """普通跟进可以没有技能参数，但已有的回显不能与首发规格冲突。"""
-    params = _ability_params(ability)
+    params = _ability_params(ability, assistant_reply=assistant_reply)
     expected = {"model": FAST_ABILITY, "ratio": ratio, "duration": duration, "resolution": "720p"}
     return params is not None and all(str(params[k]) == str(v) for k, v in expected.items() if k in params)
 
@@ -546,15 +501,15 @@ def receipt_models(message: dict) -> set[str]:
 
 
 def result_model_error(messages: list[dict], vid: str, requested: str,
-                       usage_models: set[str] | None = None) -> str:
-    """按目标成片核对工具、用量和受理回执。用户要求和确认方案均不能证明实际模型。"""
+                       usage_models: set[str] | None = None, *, require_evidence=True) -> str:
+    """只从工具、用量和受理回执认定模型。普通直提仅在回执明确冲突时拦截。"""
     if requested != FAST:
         return ""
     actual = set(usage_models or ())
     for message in messages:
         if not message["vids"] or vid in message["vids"]:
             actual.update(receipt_models(message))
-    if actual == {FAST}:
+    if actual == {FAST} or (not actual and not require_evidence):
         return ""
     if actual == {MINI}:
         return f"豆包实际生成模型为 {MINI}（请求 {FAST}），已保留成片，未补做"

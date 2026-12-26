@@ -168,3 +168,43 @@ def test_unfinished_submit_preparation_keeps_the_outcome_ambiguous(monkeypatch):
     with pytest.raises(TimeoutError, match='仍在准备提交'):
         _run(session.send(PROMPT))
     assert page.clicks == 1 and page.enters == 0 and not session.sent
+
+
+@pytest.mark.parametrize("stamp,age", [(True, 1200), (False, 1200), (True, 90000), (False, 90000)])
+def test_doubao_work_recovery_uses_original_denial_time(tmp_path, monkeypatch, stamp, age):
+    from test_auto_recover import _server
+    from test_doubao import _pool
+
+    _, pool = _pool(tmp_path, monkeypatch)
+    srv = _server(tmp_path, monkeypatch, pool)
+    observed = int(time.time()) - age
+    submitted = observed - 60
+    refusal = creation(5, reason="cta_limit", text="今日视频生成免费额度已用完")
+    msg = refusal["messages"][0]
+    if stamp:
+        msg["create_time"] = str(observed * 1000)
+    else:
+        msg.pop("create_time", None)
+    agent, session = item(monkeypatch, ThreadPage([{"status": 200, "text": json.dumps(refusal)}]))
+
+    @asynccontextmanager
+    async def browser(*args, **kwargs):
+        yield session
+
+    monkeypatch.setattr(agent, "_work_browser", browser)
+    result = _run(agent.fetch_work_conversation_video("db1", "123", model=session.model))
+    assert result["final"] and result["doubao_quota_blocked"]
+
+    async def read(*args, **kwargs):
+        return result
+
+    monkeypatch.setattr(pool, "fetch_work_conversation_video", read)
+    for _ in range(2):
+        srv.store.update("video_t1", model=session.model, duration=15, execution_mode="work",
+                         account="db1", attempt_started_at=submitted, recover_state="watching",
+                         recover_until=time.time() + 30)
+        _run(srv._recover_work_loop("video_t1"))
+        expected = (observed if stamp else submitted) + 86400 if age < 86400 else 0
+        assert pool._meta("db1")["rate_limited_until"] == expected
+        assert srv.store.get("video_t1")["recover_state"] == "gave_up"
+    assert not session.page.typed and not pool.used_today("db1")

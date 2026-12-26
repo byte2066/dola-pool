@@ -12,7 +12,7 @@ from dola_pool.dialogue.generation_errors import UpstreamReplyError
 from dola_pool.generation import doubao_gen as g, doubao_receipts, doubao_threads
 from dola_pool.tasks.store import TaskStore
 from test_doubao import _pool
-from test_doubao_general_confirmation import Flow, OFFER, bound_video, offline, run
+from test_doubao_general_confirmation import Flow, OFFER, bound_video, offline, reject_offer, run
 from test_doubao_receipts import attached
 from test_doubao_threads import FAST, bot, chain, parent
 
@@ -20,7 +20,7 @@ IMAGES = [f"ref{i}" for i in range(4)]
 DIALOGUE = {"ability_type": 3, "ability_param": ""}
 
 
-def proposal(text=OFFER, agent="Agent-GeneralTask", images=IMAGES, **ext):
+def proposal(text=OFFER.replace("9:16", "9:16，720p"), agent="Agent-GeneralTask", images=IMAGES, **ext):
     original = attached(*images)
     if "chat_ability" in ext:
         original["ext"] = {"chat_ability": ext["chat_ability"]}
@@ -118,7 +118,7 @@ def test_no_ack_never_becomes_confirmation(tmp_path, monkeypatch):
     delegation = doubao_threads.Delegation()
     delegation.receipt.restore(report)
     again = g._report_receipt(delegation, {}, [])
-    assert again["trial"]["intent_at"] and not again["confirmed"] and not delegation.receipt.can_deliver_unlisted()
+    assert again["trial"]["intent_at"] and not again["confirmed"] and not delegation.receipt.has_video
 
 
 def test_intent_write_fails_closed(tmp_path, monkeypatch):
@@ -422,8 +422,9 @@ def run_creator_trial(dp, tmp_path, monkeypatch):
                on_conversation_id=lambda *_: None, on_poll=observe)
 
 
-def test_dplus_creator_checklist_confirms_exactly_once(tmp_path, monkeypatch):
-    offer = creator_checklist()
+@pytest.mark.parametrize("notice", ["", "需要消耗1次机会。", "需支付2元。", "视频生成需要消耗积分。"])
+def test_dplus_creator_checklist_confirms_exactly_once(tmp_path, monkeypatch, notice):
+    offer = creator_checklist(notice + CREATOR_OFFER)
     video = bound_video()
     item = video["content_block"][0]["content"]["rich_media_layout_block"]["media"][0]["creation"]
     item["gen_detail"]["ref_images"] = [{"uri": name} for name in IMAGES[:2]]
@@ -465,13 +466,13 @@ def test_dplus_creator_partial_requires_finished_safe_message(tmp_path, monkeypa
     {"text": "确认即同意《使用规范》。" + CREATOR_OFFER},
     {"text": "请承诺素材合法合规。" + CREATOR_OFFER},
     {"text": "请确认你拥有素材使用权。" + CREATOR_OFFER},
-    {"text": "需要消耗1次机会。" + CREATOR_OFFER},
-    {"text": "需支付2元。" + CREATOR_OFFER}, {"text": "视频生成需要消耗积分。" + CREATOR_OFFER},
+    {"text": "确认后开通会员。" + CREATOR_OFFER},
     {"text": "目前无法生成视频。" + CREATOR_OFFER}, {"text": "先不要生成。" + CREATOR_OFFER},
     {"text": "请重新上传图1。" + CREATOR_OFFER},
 ])
 def test_dplus_preflight_is_not_permission(tmp_path, monkeypatch, changes):
     offer = creator_checklist(**changes)
+    reject_offer(monkeypatch, CREATOR_PREFIX, "intent")
     dp = Trial([offer, offer, chain(parent())], [chain(bound_video())])
     with pytest.raises((UpstreamReplyError, g.DoubaoQuotaError, TimeoutError)):
         run_creator_trial(dp, tmp_path, monkeypatch)
