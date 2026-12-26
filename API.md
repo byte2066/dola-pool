@@ -998,3 +998,11 @@ v3 用一条普通对话消息发送原图、原分镜和单列的生成参数�
 2. `POST /api/admin/accounts/{name}/probe-ip` → 出口是否为绑定的代理。
 3. `POST /api/admin/accounts/{name}/verify` → 登录态；失败时检查服务器是否安装了 Node.js（纯 API 签名依赖）。
 4. `GET /api/admin/proxies/{id}/nodes` → 动态代理节点池是否为空、节点是否被判死。
+
+### 中转站视频请求回执
+
+带认证的 JSON 视频提交可加 `Idempotency-Key`（1–128 位英文、数字、下划线、短横线）。
+相同 Key 身份、编号和请求内容复用同一任务，不再次入队。参数变化返回 409。
+超时仅用原凭据请求 `GET /v1/video-requests/{request_id}`，找回与按任务号查询相同的回执。
+404 不证明上游未受理。回执按 API Key 隔离，任务删除后仍保留去重记录。
+轮换凭据前须等所有在途任务结束。未传编号的旧客户端保持原行为。

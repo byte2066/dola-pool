@@ -165,7 +165,7 @@ from dola_pool.tasks.results import (
     _completion_fields,
     _task_videos,
 )
-from dola_pool.tasks.store import PendingTaskLimitExceeded, TaskQuotaExceeded, TaskStore
+from dola_pool.tasks.store import PendingTaskLimitExceeded, RequestConflict, TaskQuotaExceeded, TaskStore
 
 Path(config.DOWNLOAD_DIR).mkdir(parents=True, exist_ok=True)
 Path("web").mkdir(parents=True, exist_ok=True)
@@ -1681,6 +1681,21 @@ async def create_video(request: Request, authorization: str | None = Header(defa
         req = VideoGenRequest.model_validate(raw)
     except Exception as exc:
         raise HTTPException(422, str(exc)) from exc
+    video_request = None
+    request_id = request.headers.get("idempotency-key")
+    if request_id is not None:
+        if not client["api_key_hash"]:
+            raise HTTPException(401, "idempotency requires an authenticated key")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", request_id):
+            raise HTTPException(422, "invalid Idempotency-Key")
+        digest = hashlib.sha256(json.dumps(raw, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        video_request = (request_id, digest)
+        try:
+            existing = store.video_request(client["api_key_hash"], request_id, digest)
+        except RequestConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if existing:
+            return await get_video(existing, authorization)
     # 时长来源优先级：duration → seconds → duration_seconds（new-api 的 sora 插件只发 seconds）。
     duration = req.duration or req.seconds or req.duration_seconds or 10
     # 比例 / 尺寸也常被放进 metadata（如 new-api 风格 {"metadata": {"ratio": "16:9"}}）
@@ -1698,6 +1713,7 @@ async def create_video(request: Request, authorization: str | None = Header(defa
     _log_request_fields(raw, "openai", resolution, source)
     return await _submit_task(client, req.model, prompt, ratio, duration, refs,
                               original_refs=req.reference_images,
+                              video_request=video_request,
                               reference_source=req.reference_source,
                               resolution=resolution, size=size, execution_mode=req.execution_mode,
                               video_count=req.video_count, delivery_policy=req.delivery_policy,
@@ -1716,7 +1732,7 @@ async def create_video_vinted_alias(request: Request,
 async def _submit_task(client, model, prompt, ratio, duration, reference_images,
                        reference_source=None, resolution=None, size=None, execution_mode="auto", video_count=1,
                        delivery_policy=None, require_unwatermarked=None,
-                       source_strategy=None, allow_source_fallback=None, original_refs=None):
+                       source_strategy=None, allow_source_fallback=None, original_refs=None, video_request=None):
     """公共受理逻辑：校验模型/时长/账号池 -> 入队 -> 后台跑，返回 TaskResponse。"""
     _check_prompt_encoding(prompt)
     count_error = work_reply.work_count_error(model, duration, execution_mode, video_count)
@@ -1813,7 +1829,7 @@ async def _submit_task(client, model, prompt, ratio, duration, reference_images,
         raise HTTPException(
             422, f"提示词过长（上限 {config.MAX_PROMPT_CHARS} 字符，收到 {len(prompt)}）")
     try:
-        store.create(
+        previous_id = store.create(
             task_id,
             model,
             prompt,
@@ -1834,7 +1850,12 @@ async def _submit_task(client, model, prompt, ratio, duration, reference_images,
             source_strategy=resolved_src_strategy,
             allow_source_fallback=int(resolved_allow_fb),
             doubao_chat_plan=doubao_plan.PUBLIC_PLAN if use_dplus else "",
+            **({"video_request": video_request} if video_request else {}),
         )
+        if video_request and previous_id:
+            return TaskResponse(id=previous_id, model=model, status="queued")
+    except RequestConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
     except TaskQuotaExceeded as exc:
         raise HTTPException(429, str(exc)) from exc
     except PendingTaskLimitExceeded as exc:
@@ -3136,6 +3157,17 @@ async def admin_task_upscale(task_id: str, body: UpscaleRequest, x_admin_key: st
     return {"ok": True, "status": "queued", "provider": provider,
             "target": settings.get("target") or "1080p",
             "estimated_cost_usd": upscale.estimate_cost(provider, seconds)}
+
+
+@app.get("/v1/video-requests/{request_id}", response_model=TaskResponse)
+async def lookup_video_request(request_id: str, authorization: str | None = Header(default=None)):
+    key_hash = _auth(authorization)["api_key_hash"]
+    if not key_hash:
+        raise HTTPException(401, "lookup requires an authenticated key")
+    task_id = store.video_request(key_hash, request_id)
+    if not task_id:
+        raise HTTPException(404, "task not found")
+    return await get_video(task_id, authorization)
 
 
 @app.get("/v1/videos/{task_id}", response_model=TaskResponse)

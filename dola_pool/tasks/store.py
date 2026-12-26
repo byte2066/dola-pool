@@ -17,6 +17,10 @@ DEFAULT_ALLOWED_DURATIONS = list(SUPPORTED_DURATIONS)
 _ALLOWED_DURATIONS_SQL = json.dumps(DEFAULT_ALLOWED_DURATIONS)
 
 
+class RequestConflict(RuntimeError):
+    """The client already used this request ID for different video inputs."""
+
+
 class TaskQuotaExceeded(RuntimeError):
     """API Key 达到每日任务额度。"""
 
@@ -191,6 +195,26 @@ class TaskStore:
                     self._conn.execute(f"ALTER TABLE api_keys ADD COLUMN {column} {definition}")
                 except sqlite3.OperationalError:
                     pass
+            # Keep the receipt after task cleanup. Replaying a deleted task must
+            # never silently purchase a new generation.
+            self._conn.execute("""
+                CREATE TABLE IF NOT EXISTS video_requests (
+                    key_hash TEXT NOT NULL, request_id TEXT NOT NULL,
+                    digest TEXT NOT NULL, task_id TEXT NOT NULL UNIQUE,
+                    PRIMARY KEY (key_hash, request_id)
+                )
+            """)
+            # 放在旧库补列之后。队列、客户日限额和 ETA 分开走覆盖索引。
+            for definition in (
+                "tasks_queue ON tasks(status, created_at, task_type)",
+                "tasks_client_day ON tasks(api_key_hash, created_at, task_type)",
+                "tasks_eta ON tasks(duration, finished_at, started_at, task_type) WHERE status='completed'",
+                "tasks_recent ON tasks(created_at)",
+                "tasks_fast_route ON tasks(model, created_at) WHERE execution_mode='chat' "
+                "AND reference_count>0 AND status IN ('failed','completed')",
+                "tasks_auto_upscale ON tasks(status, upscale_auto, upscale_status) WHERE upscale_auto=1",
+            ):
+                self._conn.execute("CREATE INDEX IF NOT EXISTS " + definition)
             self._conn.commit()
 
     @staticmethod
@@ -275,6 +299,19 @@ class TaskStore:
                 out[key] = value
         return out
 
+    def _video_request(self, key_hash, request_id, digest=None):
+        row = self._conn.execute(
+            "SELECT digest,task_id FROM video_requests WHERE key_hash=? AND request_id=?",
+            (key_hash, request_id),
+        ).fetchone()
+        if row and digest is not None and row["digest"] != digest:
+            raise RequestConflict("同一请求编号不能更改视频参数")
+        return row["task_id"] if row else None
+
+    def video_request(self, key_hash, request_id, digest=None):
+        with _LOCK:
+            return self._video_request(key_hash, request_id, digest)
+
     def create(
         self,
         task_id,
@@ -299,6 +336,7 @@ class TaskStore:
         allow_source_fallback=0,
         task_type="video",
         doubao_chat_plan="",
+        video_request=None,
     ):
         now = time.time()
         normalized_type = "image" if task_type == "image" else "video"
@@ -319,7 +357,19 @@ class TaskStore:
             "source_strategy": source_strategy or "",
             "task_type": normalized_type,
         })
-        with _LOCK:
+        with _LOCK, self._conn:
+            if video_request is not None:
+                request_id, digest = video_request
+                if not api_key_hash or normalized_type != "video":
+                    raise ValueError("keyed video required")
+                # The claim and the task commit together, including on quota rejection.
+                claim = self._conn.execute(
+                    "INSERT INTO video_requests VALUES (?,?,?,?) "
+                    "ON CONFLICT(key_hash,request_id) DO NOTHING",
+                    (api_key_hash, request_id, digest, task_id),
+                )
+                if not claim.rowcount:
+                    return self._video_request(api_key_hash, request_id, digest)
             if max_pending > 0 and normalized_type != "image":
                 pending = self._conn.execute(
                     "SELECT COUNT(*) FROM tasks WHERE status IN ('queued','processing') "
@@ -378,7 +428,6 @@ class TaskStore:
                     doubao_chat_plan,
                 ),
             )
-            self._conn.commit()
 
     def get_setting(self, key: str) -> str | None:
         with _LOCK:
