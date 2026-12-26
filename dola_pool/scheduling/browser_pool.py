@@ -3018,6 +3018,10 @@ class BrowserPool:
             self.set_login_status(account, ok)
         return results
 
+    def health_counts(self) -> dict:
+        # 健康探针只读取计数，不生成逐号隔离报告、不解析代理、不覆盖真实选号引擎。
+        return self._sync_engine(counts_only=True).snapshot_counts()
+
     def engine_snapshot(self) -> dict:
         return self._sync_engine().snapshot_meta()
 

@@ -502,7 +502,7 @@ PROBE_INTERVAL_SECONDS = int(os.getenv("DOLA_PROBE_INTERVAL_SECONDS", "120"))
 MAX_OPEN_ACCOUNTS = int(os.getenv("DOLA_MAX_OPEN_ACCOUNTS", "0"))
 
 # 出片/探测都跑在 asyncio.to_thread 里，而 Python 默认线程池只有 min(32, CPU+4) 个线程 ——
-# 不限并发时它会变成真正的瓶颈（第 33 个任务只能排队等）。0 = 自动（max(64, CPU×8)）。
+# 不限并发时它会变成真正的瓶颈（第 33 个任务只能排队等）。0 = 自动（至少 max(64, CPU×8)，随全局并发预留后台线程）。
 THREAD_POOL_MAX = int(os.getenv("DOLA_THREAD_POOL_MAX", "0"))
 
 # ===== 纯 API 出片（cookie 账号，对齐 dola-pool-cookie）=====

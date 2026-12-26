@@ -35,6 +35,7 @@ class TaskStore:
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA busy_timeout=5000")
+        self._eta_cache: dict[int, tuple[float, float | None]] = {}
         self._init()
 
     def _init(self):
@@ -380,12 +381,15 @@ class TaskStore:
                         f"待处理任务已达到服务上限（{max_pending}）"
                     )
             if daily_limit > 0 and api_key_hash and normalized_type != "image":
-                day = datetime.date.today().isoformat()
+                day = datetime.date.today()
+                # 使用当地两个午夜，兼容夏令时切换日。保持在幂等认领和插入的同一个事务内。
+                midnight = datetime.datetime.combine(day, datetime.time.min)
+                tomorrow = midnight + datetime.timedelta(days=1)
                 used = self._conn.execute(
                     "SELECT COUNT(*) FROM tasks "
                     "WHERE api_key_hash=? AND COALESCE(task_type, 'video') != 'image' "
-                    "AND date(created_at,'unixepoch','localtime')=?",
-                    (api_key_hash, day),
+                    "AND created_at>=? AND created_at<?",
+                    (api_key_hash, midnight.timestamp(), tomorrow.timestamp()),
                 ).fetchone()[0]
                 if used >= daily_limit:
                     raise TaskQuotaExceeded(
@@ -827,17 +831,22 @@ class TaskStore:
             running = self._conn.execute(
                 "SELECT COUNT(*) FROM tasks WHERE status='processing' "
                 "AND COALESCE(task_type, 'video') != 'image'").fetchone()[0]
+            # 排队位置和运行数即时查询。只缓存用于显示的时长估计，绝不用于准入。
             typical = None
             if duration:
-                row = self._conn.execute(
-                    "SELECT AVG(finished_at - started_at) AS avg_seconds, COUNT(*) AS n"
-                    " FROM tasks WHERE status='completed' AND COALESCE(task_type, 'video') != 'image' "
-                    "   AND duration=?"
-                    "   AND finished_at > ? AND started_at > 0 AND finished_at > started_at",
-                    (int(duration), time.time() - 3 * 86400),
-                ).fetchone()
-                if row and (row["n"] or 0) >= 3 and row["avg_seconds"]:
-                    typical = float(row["avg_seconds"])
+                seconds = int(duration)
+                now = time.monotonic()
+                expires, typical = self._eta_cache.get(seconds, (0, None))
+                if now >= expires:
+                    row = self._conn.execute(
+                        "SELECT AVG(finished_at - started_at) AS avg_seconds, COUNT(*) AS n"
+                        " FROM tasks WHERE status='completed' AND COALESCE(task_type, 'video') != 'image' "
+                        "   AND duration=?"
+                        "   AND finished_at > ? AND started_at > 0 AND finished_at > started_at",
+                        (seconds, time.time() - 3 * 86400),
+                    ).fetchone()
+                    typical = float(row["avg_seconds"]) if row["n"] >= 3 and row["avg_seconds"] else None
+                    self._eta_cache[seconds] = (now + 5, typical)
         if typical is None:
             typical = float(config.ETA_FALLBACK_SECONDS.get(
                 int(duration or 0), config.ETA_DEFAULT_SECONDS))

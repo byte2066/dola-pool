@@ -593,7 +593,7 @@ class AccountPool:
             "unhealthy_egress": unhealthy,
         }
 
-    def snapshot_meta(self) -> dict:
+    def snapshot_counts(self) -> dict:
         counts = {
             "account_count": len(self._registration),
             "healthy_count": 0,
@@ -613,6 +613,10 @@ class AccountPool:
             key = f"{st.status}_count"
             if key in counts:
                 counts[key] += 1
+        return counts
+
+    def snapshot_meta(self) -> dict:
+        counts = self.snapshot_counts()
         counts["accounts"] = self.snapshot()
         counts["isolation"] = self.isolation_report()
         return counts

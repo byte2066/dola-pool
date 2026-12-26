@@ -1455,20 +1455,28 @@ def _task_reference_images(raw) -> list[str]:
 
 
 _THREAD_POOL: ThreadPoolExecutor | None = None
+_THREAD_CAPACITY = 0
+
+
+def _thread_capacity(concurrency: int) -> int:
+    """显式线程上限优先。自动模式为同步生成以外的探测、素材和取回预留空间。"""
+    if config.THREAD_POOL_MAX > 0:
+        return config.THREAD_POOL_MAX
+    return max(64, (os.cpu_count() or 4) * 8, concurrency + max(16, (concurrency + 3) // 4))
 
 
 def open_thread_pool() -> int:
-    """把 asyncio 的默认线程池开大：出片/探测都跑在 to_thread 里。
-
-    Python 默认只有 min(32, CPU+4) 个线程 —— 不限并发时它才是真正的瓶颈
-    （第 33 个任务只能排队等）。0 = 自动，取 max(64, CPU×8)。
-    """
-    global _THREAD_POOL
-    limit = int(getattr(config, "THREAD_POOL_MAX", 0) or 0)
-    workers = limit if limit > 0 else max(64, (os.cpu_count() or 4) * 8)
+    global _THREAD_POOL, _THREAD_CAPACITY
+    workers = _thread_capacity(_global_concurrency_limit())
+    loop = asyncio.get_running_loop()
+    previous = _THREAD_POOL
     _THREAD_POOL = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="dola")
-    asyncio.get_running_loop().set_default_executor(_THREAD_POOL)
-    print(f"[startup] 线程池 {workers} 路（DOLA_THREAD_POOL_MAX={limit}，0=自动）", flush=True)
+    loop.set_default_executor(_THREAD_POOL)
+    _THREAD_CAPACITY = workers
+    if previous:
+        # 不取消或等待旧池中的任务，已提交的同步生成必须自然结束。
+        previous.shutdown(wait=False)
+    print(f"[startup] 线程池 {workers} 路（DOLA_THREAD_POOL_MAX={config.THREAD_POOL_MAX}，0=自动）", flush=True)
     return workers
 
 
@@ -1873,11 +1881,12 @@ async def _submit_task(client, model, prompt, ratio, duration, reference_images,
     # 账号暂时忙时允许任务进入 queued，由 BrowserPool 的全局并发控制实际排队。
     # 只有明确全部达到每日上限/积分不足时才立即拒绝。
     weekly = work_reply.uses_work_mode(model, duration, execution_mode) and not sites.is_doubao_model(model)
-    if not weekly and not pool.available and pool.all_accounts_limited:
+    available = weekly or pool.available
+    if not available and pool.all_accounts_limited:
         raise HTTPException(429, "账号限流：所有已开启调度的账号均已达到 Dola 每日视频上限，请明天再试")
-    if not weekly and not pool.available and pool.all_accounts_quota_blocked:
+    if not available and pool.all_accounts_quota_blocked:
         raise HTTPException(429, "积分不足：所有已开启调度的账号都没有足够积分，请等待额度刷新")
-    if not pool.accounts:
+    if (weekly or not available) and not pool.accounts:
         raise HTTPException(503, "no account in pool")
     try:
         resolved_opts = video_link.resolve_delivery_options(
@@ -3715,7 +3724,7 @@ async def health_check(request: Request):
 
 
 async def health():
-    meta = {k: v for k, v in pool.engine_snapshot().items() if k not in ("accounts", "isolation")}
+    meta = pool.health_counts()
     storage = store.storage_stats()
     downloads = 0
     download_root = Path(config.DOWNLOAD_DIR)
@@ -3729,9 +3738,10 @@ async def health():
     storage["downloads_bytes"] = downloads
     storage["retention_days"] = config.TASK_RETENTION_DAYS
     queue_info = store.queue_progress(created_at=None, duration=None)
+    pending = store.pending_task_count()
     workers = _global_concurrency_limit()   # 0 = 不限并发
     queue = {
-        "queued": store.pending_task_count() - queue_info["running"],
+        "queued": pending - queue_info["running"],
         "running": queue_info["running"],
         # 进行中的加号 / 自动重登任务：重启会把它们杀在半路（号进了池却没登录完）
         "add_jobs_running": len(_running_add_jobs()) + (1 if ADD_ACCOUNT_SEM.locked() else 0),
@@ -3746,7 +3756,7 @@ async def health():
         "storage": storage,
         "queue": queue,
         "available": pool.available,
-        "pending_tasks": store.pending_task_count(),
+        "pending_tasks": pending,
         "max_pending_tasks": config.MAX_PENDING_TASKS,
     }
 
@@ -5692,6 +5702,8 @@ async def admin_set_concurrency(body: ConcurrencySettings,
     # No await between persistence and application: requests see one consistent value.
     store.set_global_concurrency(body.max_concurrency)
     pool.set_max_concurrency(body.max_concurrency)
+    if _THREAD_POOL and _thread_capacity(body.max_concurrency) > _THREAD_CAPACITY:
+        open_thread_pool()
     return _concurrency_settings()
 
 

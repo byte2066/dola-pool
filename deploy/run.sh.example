@@ -23,8 +23,8 @@ export DOLA_MAX_CONCURRENCY=5            # 满额后排队，显式设为 0 时�
 export DOLA_MAX_PENDING_TASKS=5000
 export DOLA_VIDEO_TIMEOUT=300
 export DOLA_MIN_SUBMIT_INTERVAL_SECONDS=20   # 同号提交间隔，缓解上游 710022002 限流
-# 阻塞线程池：纯 API 出片跑在 asyncio.to_thread 里，0=自动(CPU×8)；机器大就放开
-export DOLA_THREAD_POOL_MAX=512
+# 0 为自动，按 CPU 和全局并发为纯 API 生成及后台工作预留线程
+export DOLA_THREAD_POOL_MAX=0
 
 # --- 号池额度与时长 ---
 export DOLA_DAILY_LIMIT=4

@@ -122,7 +122,7 @@ systemctl enable --now stable-dola-pool stable-dola-pool-health.timer
 | `DOLA_API_KEYS` | `sk-dola-…` | 环境变量 Key（不受额度限制），逗号分隔多个 |
 | `DOLA_MAX_CONCURRENCY` | `5`（0 = 不限） | 达到上限后排队。已有配置文件中的显式值仍生效，面板「设置 → 全局并发」保存的值优先 |
 | `DOLA_MAX_PENDING_TASKS` | `5000` | 待处理任务上限（超出 429）。放开并发后这才是真正的派发闸门 |
-| `DOLA_THREAD_POOL_MAX` | `512` | 阻塞线程池；纯 API 出片跑在 `asyncio.to_thread` 里，`0` = 自动(CPU×8) |
+| `DOLA_THREAD_POOL_MAX` | `0` | 纯 API 生成使用同步线程。自动模式取 64、CPU 核数 × 8、并发上限加预留线程三者中的最大值。预留量为并发的 25% 向上取整，至少 16 个。正数为显式上限 |
 | `DOLA_PURE_POLL_INTERVAL` | `60` | 上游轮询间隔（秒）。每次轮询都要过 BDMS 签名，调大直接降签名压力 |
 | `DOLA_SIGNER_PROCESSES` | `12` | BDMS 签名进程池大小。签名是 CPU 密集，并发靠多进程横向扩，建议 ≈ CPU 核数 |
 | `DOLA_REFERENCE_THUMB_COUNT` | `8` | 每个任务保留的缩略图张数，面板保存值优先，最多 30 张且不超过上传上限（`0` = 关闭）；最长边 `DOLA_REFERENCE_THUMB_MAX_PX`(160) |
@@ -137,7 +137,25 @@ systemctl enable --now stable-dola-pool stable-dola-pool-health.timer
 | `DOLA_MAX_PROMPT_CHARS` | `20000` | 单条 prompt 上限（超出 422） |
 | `DOLA_TASK_RETENTION_DAYS` / `DOLA_DOWNLOAD_MAX_BYTES` | `14` / `21474836480` | 任务保留期、出片目录体积上限（超限自动清旧） |
 | `DOLA_MAX_QUEUE_WAIT_SECONDS` / `DOLA_STALE_TASK_SECONDS` | `1800` / `600` | 排队等待上限、看门狗判「没进展」的阈值 |
-| `DOLA_SIGN_TIMEOUT` / `DOLA_SIGN_RECYCLE_AFTER` | `15` / `500` | BDMS 签名单次超时、长驻进程重启频率 |
+| `DOUBAO_HANDOFF_SECONDS` | `90` | 正式 D+ v3 确认后无执行信号时转后台只读的等待秒数，0 关闭此计时器 |
+| `DOLA_SIGN_TIMEOUT` / `DOLA_SIGN_RECYCLE_AFTER` | `5` / `500` | BDMS 签名单次超时、长驻进程重启频率 |
+
+### 豆包普通模式的 500 路配置示例
+
+适用于单进程、异步提交、`execution_mode=chat`、单条原片。下列值供容量验证使用，服务仍保留原来的启动默认值。
+
+```dotenv
+DOLA_MAX_CONCURRENCY=500
+DOLA_MAX_PENDING_TASKS=1000
+DOLA_THREAD_POOL_MAX=0
+DOLA_DOUBAO_VIDEO_DELIVERY=link_only
+```
+
+- 500 路时自动线程池至少允许 625 个线程，按需创建。面板上调并发时自动扩容，旧线程池中的工作继续完成。调低时由并发闸门控制新任务。检查容器 PID、进程线程数和文件描述符限制，注意为后台任务留余量。
+- 面板保存的全局并发、待处理上限和交付设置优先。待处理数包含运行中和排队中任务。客户 Key 还可以单独限额。账号锁和并发闸门在单进程内生效，不要给同一号池开启多个独立 worker。
+- 仅直链任务返回 `/v/<任务ID>.mp4`，播放时 302 跳转到豆包。请求参数可覆盖默认交付策略。参考图、失败重试素材、缩略图和任务记录仍占磁盘。旧库首次启动会补索引，按现有数据量预留启动时间和磁盘空间。
+- 在仓库根目录使用 Python 3.12 和开发依赖运行 `python scripts/benchmark_capacity.py --hold 20 --daily`。脚本使用临时 SQLite、7,000 个模拟账号、28 万条历史任务，通过进程内 ASGI 接口依次测 100、200、300、400、500 路。每档都等全部线程就绪后再计时。客户端每 5 秒查一次，模拟上游每 10 秒写一次进度。查询延迟含计划发送时刻之后的调度等待。`process_peak_mib` 是进程累计峰值。
+- `--daily` 另跑 2 万次数据库创建、状态更新和查询，校验日限额和重放。测试使用小图和模拟回执，未覆盖公网带宽、真实生成时长、上游额度和限流。线上应结合任务堆积、进程资源及真实参考图大小逐级调整。
 
 ## 6. 排障小抄
 
