@@ -1,52 +1,60 @@
-# 宝塔「网站 → 你的域名 → 配置文件」里与本次服务相关的关键片段。
-# 面板生成的部分（SSL / well-known / 敏感文件拦截 / 监控日志）保持原样，只关注下面这些：
+# 放在 nginx 的 http 上下文中。替换 YOUR_DOMAIN、YOUR_PORT 和唯一的 YOUR_ZONE（字母数字下划线）。
+# 仅记录方法、状态和耗时，省略路径、查询串、来源页及认证头。
+log_format YOUR_ZONE_safe '$remote_addr [$time_local] $request_method $status $body_bytes_sent $request_time';
+map $uri $YOUR_ZONE_login_ip {
+    default "";
+    ~^/api/admin/login/?$ $binary_remote_addr;
+}
+limit_req_zone $YOUR_ZONE_login_ip zone=YOUR_ZONE_login:1m rate=10r/m;
+limit_req_zone $binary_remote_addr zone=YOUR_ZONE_all:10m rate=30r/s;
+limit_conn_zone $binary_remote_addr zone=YOUR_ZONE_clients:10m;
 
-server
-{
+server {
     listen 80;
-    listen 443 ssl http2;
-    server_name YOUR_DOMAIN;                      # 例：dola.example.com
-    root /www/wwwroot/YOUR_DOMAIN;
+    listen [::]:80;
+    server_name YOUR_DOMAIN;
+    server_tokens off;
+    access_log off;
+    if ($host != YOUR_DOMAIN) { return 421; }
+    location ^~ /.well-known/acme-challenge/ { root /var/www/dola-acme; }
+    location / { return 308 https://YOUR_DOMAIN$request_uri; }
+}
 
-    #CERT-APPLY-CHECK--START
-    # 用于SSL证书申请时的文件验证相关配置 -- 请勿删除
-    include /www/server/panel/vhost/nginx/well-known/YOUR_DOMAIN.conf;
-    #CERT-APPLY-CHECK--END
+# HTTPS
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name YOUR_DOMAIN;
+    if ($host != YOUR_DOMAIN) { return 421; }
+    ssl_certificate /etc/letsencrypt/live/YOUR_DOMAIN/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/YOUR_DOMAIN/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    add_header Strict-Transport-Security "max-age=15552000" always;
+    server_tokens off;
+    access_log /var/log/nginx/YOUR_ZONE.access.log YOUR_ZONE_safe;
+    error_log /var/log/nginx/YOUR_ZONE.error.log crit;
 
-    # 画布/客户端会 multipart 传参考图，宝塔默认 1m 会 413
     client_max_body_size 64m;
+    client_body_timeout 30s;
+    client_header_timeout 15s;
+    limit_req_status 429;
+    limit_conn_status 429;
+    limit_req zone=YOUR_ZONE_login burst=5 nodelay;
+    limit_req zone=YOUR_ZONE_all burst=60 nodelay;
+    limit_conn YOUR_ZONE_clients 40;
 
-    # 一键申请SSL证书验证目录：必须放行，否则证书申请/续签失败
-    location ~ \.well-known {
-        allow all;
-    }
-
-    # 反向代理到本服务（8000 只监听 127.0.0.1，不对外）
     location / {
-        # 面板 index.html 由 StaticFiles 提供且不带 Cache-Control，浏览器会启发式缓存旧页面；
-        # no-cache = 每次带 ETag 回源校验，没变只回 304
-        add_header Cache-Control "no-cache" always;
-        proxy_pass http://127.0.0.1:8000;
+        proxy_pass http://127.0.0.1:YOUR_PORT;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_connect_timeout 60s;
-        # 30 秒档出片要 6~20 分钟，别用默认 60s 掐断轮询
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Connection "";
+        proxy_connect_timeout 10s;
         proxy_read_timeout 1800s;
         proxy_send_timeout 1800s;
-        send_timeout 1800s;
-        # 出片/轮询都是流式的，关掉缓冲更及时
         proxy_buffering off;
+        proxy_cache off;
     }
-
-    access_log  /www/wwwlogs/YOUR_DOMAIN.log;
-    error_log   /www/wwwlogs/YOUR_DOMAIN.error.log;
 }
-
-# 说明：
-# 1) 宝塔面板里对应操作是「网站 → 域名 → 反向代理 → 目标 http://127.0.0.1:8000」；
-#    用面板建的反代会在 vhost 里生成 include .../proxy/<域名>/*.conf，本片段是等价写法。
-# 2) SSL 用面板一键 Let's Encrypt；申请时的文件验证由 well-known 目录 + 上面的 allow all 完成。
-# 3) 若站点还挂着旧的 PHP include（enable-php-74.conf），可改成 enable-php-00.conf（纯静态+反代）。

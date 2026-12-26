@@ -17,6 +17,7 @@ from test_task_deadline import _run
 def server(tmp_path, monkeypatch):
     import server as server_mod
     monkeypatch.setattr(user_store, "DB_PATH", str(tmp_path / "users.db"))
+    monkeypatch.setattr(user_store.config, 'ADMIN_KEY', secrets.token_hex(20))
     user_store._seed()
     monkeypatch.setattr(server_mod, "ADMIN_SESSIONS", {})
     return server_mod
@@ -28,7 +29,7 @@ NEW_KEY = secrets.token_hex(8)
 
 
 def _login(server, username="admin", password=None):
-    password = password or user_store.DEFAULT_ADMIN_PASSWORD
+    password = password or user_store.config.ADMIN_KEY
     return _run(server.admin_login(server.AdminLogin(username=username, password=password)))["token"]
 
 

@@ -4,6 +4,7 @@
 # 账号目录（代码里写死 accounts/）和凭据加密文件（cred.key / creds.json 在代码目录旁）用软链接过去
 # （目标文件还不存在也没关系：程序第一次写的时候会顺着链接写进 /data）。
 set -e
+umask 077
 mkdir -p /data/accounts /data/downloads /data/refs /data/thumbs
 ln -sfn /data/accounts /app/accounts
 ln -sfn /data/cred.key /app/cred.key
@@ -12,7 +13,7 @@ cd /app
 # 严格隔离镜像（Dockerfile.cloak）里有 Xvfb：先起虚拟显示器，CloakBrowser 有头运行要用；官方镜像没有，跳过
 if command -v Xvfb >/dev/null 2>&1; then
   export DISPLAY="${DISPLAY:-:99}"
-  Xvfb "$DISPLAY" -screen 0 1280x1024x24 -ac >/tmp/xvfb.log 2>&1 &
+  Xvfb "$DISPLAY" -screen 0 1280x1024x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
   sleep 1
 fi
-exec python -m uvicorn server:app --host 0.0.0.0 --port "${PORT:-8000}"
+exec python -m uvicorn server:app --host 0.0.0.0 --port "${PORT:-8000}" --no-access-log --no-server-header --no-proxy-headers

@@ -27,6 +27,7 @@ from pathlib import Path
 import aiohttp
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.exception_handlers import http_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -90,6 +91,7 @@ from dola_pool.api.admin_schemas import (
     Work15Patch,
 )
 from dola_pool.api.compress import GzipTextMiddleware
+from dola_pool.api.http_policy import HTTPPolicy, LoginFailures
 from dola_pool.api.parsing import _data_url_from_upload as _data_url_from_upload
 from dola_pool.api.parsing import (
     _deep_image_urls,
@@ -173,21 +175,29 @@ APP_VERSION = "2.12.2"
 # 自带的 Swagger / ReDoc 关掉：/docs 用与管理面板同风格的 web/docs.html
 app = FastAPI(title="dola-pool", version=APP_VERSION, docs_url=None, redoc_url=None)
 
-# 浏览器直连（画布这类纯前端）需要 CORS；默认放开所有来源，
-# 用 DOLA_CORS_ORIGINS 收紧（逗号分隔）。鉴权依旧是 Bearer Key，放开来源不等于放开权限。
-CORS_ORIGINS = [o.strip() for o in os.getenv("DOLA_CORS_ORIGINS", "*").split(",") if o.strip()]
+# 跨站画布只需要客户 API 和媒体，不能携带管理会话。
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=CORS_ORIGINS or ["*"],
+    allow_origins=config.CORS_ORIGINS,
     allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["*"],
-    max_age=86400,
+    allow_methods=["GET", "HEAD", "POST"],
+    allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "Range"],
+    expose_headers=["Content-Range", "Accept-Ranges", "Retry-After",
+                    "X-Dola-Image-Status", "X-Dola-Image-Task-Id"],
+    max_age=600,
 )
 
 # 面板列表接口很大，跨洋访问先压缩（只压文本类响应，视频与 Range 请求不动）
 app.add_middleware(GzipTextMiddleware)
+app.add_middleware(HTTPPolicy)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request: Request, exc: RequestValidationError):
+    # 保留字段位置与错误类型，禁止回显表单原文、密码等输入。
+    return JSONResponse({"detail": [
+        {key: err[key] for key in ("loc", "msg", "type")} for err in exc.errors()
+    ]}, status_code=422)
 
 store = TaskStore(config.DB_PATH)
 pool = BrowserPool(max_concurrency=store.get_global_concurrency(config.MAX_CONCURRENCY))
@@ -253,9 +263,10 @@ class _NoLimit:
 
     async def __aexit__(self, *_exc):
         return False
-# 管理后台会话（token -> 用户信息），重启后需重新登录
+# 管理后台会话（token -> 用户信息），有效期内可从数据库恢复
 ADMIN_SESSIONS: dict[str, dict] = {}
-ADMIN_SESSION_TTL = 7 * 86400
+ADMIN_SESSION_TTL = 12 * 3600
+LOGIN_FAILURES = LoginFailures()
 
 VIDEO_MAX_ATTEMPTS = config.VIDEO_MAX_ATTEMPTS  # 0 = 不限次数，在 TASK_DEADLINE 内持续换号
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
@@ -292,15 +303,13 @@ def _env_client(key: str) -> dict:
 
 
 def _auth(authorization):
-    """返回本次调用的客户策略；没有任何 Key 配置时保持开发模式免鉴权。"""
-    if not config.API_KEYS and not store.has_enabled_keys():
-        return _anonymous_client()
-    if not authorization or not authorization.startswith("Bearer "):
+    """客户接口始终需要有效密钥，停用最后一把密钥也不会恢复匿名访问。"""
+    if not isinstance(authorization, str) or not authorization.startswith("Bearer "):
         raise HTTPException(401, "missing bearer token")
     key = authorization[7:].strip()
     if not key:
         raise HTTPException(401, "missing bearer token")
-    if key in config.API_KEYS:
+    if any(secrets.compare_digest(key.encode(), value.encode()) for value in config.API_KEYS):
         return _env_client(key)
     record = store.get_key(key)
     if not record or not store.is_key_valid(key):
@@ -1648,6 +1657,12 @@ def _maintenance() -> None:
               % (config.DOWNLOAD_MAX_BYTES / 1048576, pruned["removed"]), flush=True)
 
 
+def _require_external_references(refs: list[str]) -> None:
+    """只有内部重试可以直接复用服务落盘的文件。"""
+    if any(not value.lower().startswith(("http://", "https://", "data:image/")) for value in refs):
+        raise HTTPException(422, "参考图仅支持公网 URL 或上传的图片")
+
+
 @app.post("/v1/videos/generations", response_model=TaskResponse)
 async def create_video(request: Request, authorization: str | None = Header(default=None)):
     client = _auth(authorization)
@@ -1658,6 +1673,8 @@ async def create_video(request: Request, authorization: str | None = Header(defa
     else:
         try:
             raw = await request.json()
+        except StarletteHTTPException:
+            raise
         except Exception:
             raise HTTPException(400, "invalid json body")
     try:
@@ -1674,6 +1691,7 @@ async def create_video(request: Request, authorization: str | None = Header(defa
         req.input_image, req.input_images,
     )
     refs = list(dict.fromkeys(refs + _deep_image_urls(raw)))
+    _require_external_references(refs)
     if refs:
         print(f"[api] 收到参考图 {len(refs)} 张", flush=True)
     resolution, prompt, source = _request_resolution(raw, req.prompt)
@@ -3218,6 +3236,7 @@ async def _generate_images(client, raw: dict) -> dict:
         raise HTTPException(422, f"不支持的生图模型 {req.model!r}，可用：{'、'.join(sites.IMAGE_MODELS)}")
     refs = _normalize_image_refs(req.reference_images, req.image, req.image_url, req.images)
     refs = list(dict.fromkeys(refs + _deep_image_urls(raw)))
+    _require_external_references(refs)
     if len(req.prompt) > config.MAX_PROMPT_CHARS:
         raise HTTPException(422, f"提示词过长（上限 {config.MAX_PROMPT_CHARS} 字符）")
     root = None
@@ -3347,6 +3366,8 @@ async def create_image(request: Request, authorization: str | None = Header(defa
     client = _auth(authorization)
     try:
         raw = await request.json()
+    except StarletteHTTPException:
+        raise
     except Exception:
         raise HTTPException(400, "invalid json body")
     return await _generate_images(client, raw or {})
@@ -3362,6 +3383,8 @@ async def edit_image(request: Request, authorization: str | None = Header(defaul
     else:
         try:
             raw = await request.json()
+        except StarletteHTTPException:
+            raise
         except Exception:
             raise HTTPException(400, "invalid json body")
     return await _generate_images(client, raw or {})
@@ -3421,6 +3444,7 @@ async def ark_create_task(body: dict, authorization: str | None = Header(default
         body.get("input_image"), body.get("input_images"),
     )
     reference_images = list(dict.fromkeys(reference_images + _deep_image_urls(body)))
+    _require_external_references(reference_images)
     prompt = "\n".join(prompt_parts).strip()
     # Ark 写法：顶层 resolution，或提示词里的 --resolution 1080p / --rs 1080p（不发给 Dola）；
     # 也认 metadata / extra_body 等嵌套位置（和 /v1/videos 同一套规则）
@@ -3431,7 +3455,7 @@ async def ark_create_task(body: dict, authorization: str | None = Header(default
     requested_model = body.get("model")
     ratio = _map_ark_ratio(body.get("ratio") or _nested_value(body, ("ratio", "aspect_ratio")))
     if reference_images:
-        print(f"[api] Ark 收到参考图 {len(reference_images)} 张: {reference_images[0][:80]}", flush=True)
+        print(f"[api] Ark 收到参考图 {len(reference_images)} 张", flush=True)
     if body.get("execution_mode") == "work":
         try:
             seconds = int(body.get("duration") or body.get("seconds") or 15)
@@ -3535,11 +3559,18 @@ for _ark_path in ARK_TASK_PATHS:
 
 
 @app.get("/health")
+async def health_check(request: Request):
+    # 看门狗与更新器只需要存活状态和版本；容量探测需要有效客户或管理凭据。
+    if request.headers.get("authorization"):
+        _auth(request.headers["authorization"])
+    elif request.headers.get("x-admin-key"):
+        _admin_auth(request.headers["x-admin-key"])
+    else:
+        return {"ok": True, "version": APP_VERSION}
+    return await health()
 
 
 async def health():
-    # /health 无需鉴权（看门狗和下游容量探测在用）：只给计数，逐号明细（代理、出口、隔离分组）
-    # 只在管理接口里返回
     meta = {k: v for k, v in pool.engine_snapshot().items() if k not in ("accounts", "isolation")}
     storage = store.storage_stats()
     downloads = 0
@@ -3580,17 +3611,28 @@ async def health():
 
 
 @app.post("/api/admin/login")
-async def admin_login(body: AdminLogin):
-    user = user_verify(body.username.strip(), body.password)
+async def admin_login(body: AdminLogin, request: Request = None):
+    client = request.client.host if request and request.client else ""
+    username = body.username.strip()
+    delay = LOGIN_FAILURES.retry_after(client, username)
+    if delay:
+        raise HTTPException(429, "登录尝试过于频繁，请稍后重试", headers={"Retry-After": str(delay)})
+    user = user_verify(username, body.password)
+    LOGIN_FAILURES.record(client, username, bool(user))
     if not user:
         raise HTTPException(401, "用户名或密码错误")
     token = secrets.token_urlsafe(32)
-    ADMIN_SESSIONS[token] = {
+    now = time.time()
+    for old, session in list(ADMIN_SESSIONS.items()):
+        if session["expires_at"] <= now:
+            ADMIN_SESSIONS.pop(old, None)
+    session = {
         "username": user["username"],
         "role": user["role"],
-        "expires_at": time.time() + ADMIN_SESSION_TTL,
+        "expires_at": now + ADMIN_SESSION_TTL,
     }
-    user_store.save_session(token, **ADMIN_SESSIONS[token])
+    user_store.save_session(token, **session)
+    ADMIN_SESSIONS[token] = session
     return {
         "ok": True,
         "auth_required": True,
@@ -3598,6 +3640,14 @@ async def admin_login(body: AdminLogin):
         "username": user["username"],
         "role": user["role"],
     }
+
+
+@app.post("/api/admin/logout")
+async def admin_logout(x_admin_key: str | None = Header(default=None)):
+    _admin_auth(x_admin_key)
+    user_store.drop_session(x_admin_key)
+    ADMIN_SESSIONS.pop(x_admin_key, None)
+    return {"ok": True}
 
 
 def _doubao_desktop_notice():
@@ -4256,6 +4306,7 @@ async def admin_test_generate(name: str, body: TestGenRequest,
             raise HTTPException(409, "TEST_GEN_WARN:" + "\n".join(warnings))
     task_id = doubao_plan.PREFIX + body.trial_id if trial else "test_" + uuid.uuid4().hex
     try:
+        _require_external_references(body.reference_images)
         references = await validate_reference_urls(body.reference_images)
         if trial:
             if any(not url.lower().startswith(("http://", "https://", "data:image/")) for url in references):

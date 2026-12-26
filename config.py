@@ -29,8 +29,12 @@ _load_local_env()
 # 监听地址由 uvicorn 命令行给（--host/--port）；这里的 PORT 只用于 PUBLIC_BASE 的默认值。
 PORT = int(os.getenv("DOLA_PORT", "8000"))
 
-# 服务对外 API Key（逗号分隔多个；留空 = 不鉴权，仅内网调试用）
-API_KEYS = [k.strip() for k in os.getenv("DOLA_API_KEYS", "").split(",") if k.strip()]
+# 为空时只接受面板签发的有效 Key。旧模板占位值不能用于鉴权。
+API_KEYS = [key for key in map(str.strip, os.getenv("DOLA_API_KEYS", "").split(","))
+            if key and key not in {"sk-dola-REPLACE_ME", "sk-your-key"}]
+# 仅给明确列出的浏览器前端开放客户接口。旧版通配符按未配置处理。
+CORS_ORIGINS = [origin.rstrip("/") for origin in map(str.strip, os.getenv("DOLA_CORS_ORIGINS", "").split(","))
+                if origin.startswith(("https://", "http://")) and "*" not in origin]
 
 # 全局并发满后排队，显式 0 表示不限。面板保存的值优先于环境配置。
 MAX_CONCURRENCY = int(os.getenv("DOLA_MAX_CONCURRENCY", "5"))
@@ -144,8 +148,9 @@ HEADLESS = os.getenv("DOLA_HEADLESS", "1") == "1"
 # 对外返回视频 URL 的基址（FastAPI 静态文件服务）
 PUBLIC_BASE = os.getenv("DOLA_PUBLIC_BASE", f"http://127.0.0.1:{PORT}")
 
-# 管理面板密码（留空 = 面板不鉴权，开发模式）
+# 只用于首次创建主管理员，已有用户不会随环境变量变化重置密码。
 ADMIN_KEY = os.getenv("DOLA_ADMIN_KEY", "")
+ADMIN_PASSWORD_MIN = 15
 
 
 # Dola 30 秒/无水印 Chromium 扩展（unpacked extension）

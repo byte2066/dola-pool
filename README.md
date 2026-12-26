@@ -30,30 +30,23 @@
 
 ### 一键部署（Linux，推荐）
 
-Ubuntu 20.04+ / Debian 11+，一条命令装好并注册为系统服务：
+在 Ubuntu 22.04+ 或 Debian 12+ 上使用已核对的本版源码。把域名解析到服务器后，在项目目录执行以下命令。
 
 ```bash
-# 用 IP:8002 访问
-curl -fsSL https://github.com/Roins-hub/dola-pool/releases/latest/download/install.sh | sudo bash
-
-# 带域名 + 自动 HTTPS（先把域名解析到这台服务器）
-curl -fsSL https://github.com/Roins-hub/dola-pool/releases/latest/download/install.sh | sudo DOLA_DOMAIN=video.example.com bash
+sudo DOLA_DOMAIN=video.example.com bash deploy/install.sh
 ```
 
-装完会打印面板地址、默认账号 `admin` / `admin123`（请立即修改）和随机生成的 API Key。之后在面板「版本」里一键更新即可。可选参数见 [`deploy/install.sh`](deploy/install.sh) 开头的注释。
+无域名时只监听本机。全新安装会在 `dola.env` 中分别生成 API Key 和 `admin` 的初始密码 `DOLA_ADMIN_KEY`。**升级前**先在旧版私有环境修改所有少于 15 位的面板密码。升级后需重新登录，详见[公网部署说明](deploy/README.md)。
 
 ### Docker
 
+从本版源码目录启动。仅在全新安装时复制 `deploy/dola.env.example` 为 `dola.env`，设置独立随机的 `DOLA_ADMIN_KEY` 和对外 HTTPS 地址 `DOLA_PUBLIC_BASE`。客户密钥可在面板签发或配置 `DOLA_API_KEYS`。
+
 ```bash
-mkdir dola-pool && cd dola-pool
-curl -fsSLO https://raw.githubusercontent.com/Roins-hub/dola-pool/main/docker-compose.yml
-curl -fsSL https://raw.githubusercontent.com/Roins-hub/dola-pool/main/deploy/dola.env.example -o dola.env
-# 编辑 dola.env：至少改 DOLA_ADMIN_KEY、DOLA_PUBLIC_BASE（对外地址，如 http://你的IP:8000）
-docker compose up -d
+docker compose up -d --build
 ```
 
-- 面板在 `http://服务器IP:8000/`，数据都在 `./data`，升级不会丢。
-- 镜像 `ghcr.io/roins-hub/dola-pool` 只跑**纯 API**，只支持 Cookie 导入的号，不带浏览器。
+自动加载 `docker-compose.override.yml` 构建本地代码。通过 [HTTPS 反代](deploy/nginx-site.conf.example) 访问 `127.0.0.1:8000`，数据保存在 `./data`。特权更新器默认关闭。基础镜像仅支持纯 API 和 Cookie 导入。
 
 ### 本地电脑
 
@@ -74,11 +67,11 @@ python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\a
 pip install -r requirements.txt
 patchright install chromium                           # 浏览器兜底路径需要
 
-export DOLA_API_KEYS=sk-your-key                      # 对外 API Key，逗号分隔
-export DOLA_ADMIN_KEY=change-me                       # 管理面板密钥
+export DOLA_API_KEYS="$(openssl rand -hex 32)"                      # 对外 API Key，逗号分隔
+export DOLA_ADMIN_KEY="$(openssl rand -hex 24)"                       # 新库初始密码
 export DOLA_PROXY=http://user:pass@jp-proxy:port
 export DOLA_PUBLIC_BASE=https://your-domain           # 生成 video_url 用的对外地址
-uvicorn server:app --host 127.0.0.1 --port 8002       # 只监听本机，由 nginx 对外
+uvicorn server:app --host 127.0.0.1 --port 8002 --no-access-log --no-server-header       # 只监听本机，由 nginx 对外
 ```
 
 用 systemd 常驻：把环境变量写进 `/opt/dola-pool/dola.env`，再建 `/etc/systemd/system/dola-pool.service`：
@@ -92,7 +85,7 @@ After=network.target
 User=ubuntu
 WorkingDirectory=/opt/dola-pool
 EnvironmentFile=/opt/dola-pool/dola.env
-ExecStart=/opt/dola-pool/.venv/bin/uvicorn server:app --host 127.0.0.1 --port 8002
+ExecStart=/opt/dola-pool/.venv/bin/uvicorn server:app --host 127.0.0.1 --port 8002 --no-access-log --no-server-header
 Restart=always
 RestartSec=5
 
@@ -223,7 +216,7 @@ curl -X POST https://your-domain/v1/images/edits -H "Authorization: Bearer sk-yo
 | 环境变量 | 默认 | 说明 |
 |---|---|---|
 | `DOLA_API_KEYS` | 空 | 对外 API Key，逗号分隔；也可以在面板里创建带额度的 Key |
-| `DOLA_ADMIN_KEY` | 空 | 管理接口密钥 |
+| `DOLA_ADMIN_KEY` | 空 | 首次创建 admin 的密码，留空不创建 |
 | `DOLA_PROXY` | `http://127.0.0.1:7890` | 访问 dola.com 的默认出口代理；留空 = 直连。账号可以单独绑定代理 |
 | `DOLA_PUBLIC_BASE` | `http://127.0.0.1:8000` | 生成 `video_url` 用的对外地址 |
 | `DOLA_DAILY_LIMIT` | `4` | 每个 dola 号每天的额度点数 |

@@ -9,6 +9,9 @@ User=www
 Group=www
 WorkingDirectory=/www/wwwroot/stable-dola-pool
 Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/www/wwwroot/stable-dola-pool/dola.env
+UMask=0077
+NoNewPrivileges=true
 ExecStart=/www/wwwroot/stable-dola-pool/service.sh
 Restart=always
 RestartSec=5
