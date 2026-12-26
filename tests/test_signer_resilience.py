@@ -30,7 +30,6 @@ def _signer(monkeypatch) -> pure_signer.PersistentSigner:
     signer._pending = {}
     signer._pending_lock = threading.Lock()
     signer._stderr_tail = __import__("collections").deque(maxlen=8)
-    monkeypatch.setattr(pure_signer, "_circuit_until", 0.0, raising=False)
     return signer
 
 
@@ -43,7 +42,7 @@ def test_daemon_ok(monkeypatch):
     monkeypatch.setattr(signer, "_send_daemon", lambda payload: _ok_line("https://x/a"))
     out = signer("https://x/a", method="POST", body="{}", cookies={})
     assert out.endswith("&a_bogus=abc")
-    assert pure_signer._circuit_until == 0.0
+    assert signer._circuit_until == 0.0
 
 
 def test_daemon_failure_then_one_shot_fallback(monkeypatch):
@@ -61,7 +60,7 @@ def test_daemon_failure_then_one_shot_fallback(monkeypatch):
     out = signer("https://x/b", method="POST", body="{}", cookies={})
     assert out.endswith("&a_bogus=abc")
     assert restart_calls                       # 每轮失败都重启过长驻进程
-    assert pure_signer._circuit_until == 0.0   # 没有熔断
+    assert signer._circuit_until == 0.0   # 没有熔断
 
 
 def test_both_paths_fail_trips_circuit_then_cools_down(monkeypatch):
@@ -74,10 +73,13 @@ def test_both_paths_fail_trips_circuit_then_cools_down(monkeypatch):
 
     with pytest.raises(RuntimeError):
         signer("https://x/c", method="POST", body="{}", cookies={})
-    assert pure_signer._circuit_until > 0                      # 熔断了
+    assert signer._circuit_until > 0                      # 熔断了
     with pytest.raises(RuntimeError, match="cooling down"):
         signer("https://x/c", method="POST", body="{}", cookies={})
-    pure_signer._circuit_until = 0.0                            # 收尾，别影响别的用例
+    peer = _signer(monkeypatch)
+    monkeypatch.setattr(peer, "_send_daemon", lambda payload: _ok_line("https://x/b"))
+    assert peer("https://x/b").endswith("&a_bogus=abc")
+    assert signer._circuit_until > 0
 
 
 def test_recycle_restarts_after_threshold(monkeypatch):
@@ -222,6 +224,8 @@ def test_timeout_does_not_kill_shared_process_or_fail_others(monkeypatch):
         signer._send_daemon(json.dumps({"id": "slow", "url": "u"}))
     except RuntimeError:
         pass
+    slow.join(2)  # 第二个重复 ID 会立即被拒绝，等待首个请求自己的超时。
+    assert not slow.is_alive()
     # 超时不得引发进程重启（老实现每次失败都 kill 共享进程 → SIGKILL 风暴）
     assert restarts == []
     assert signer._timeouts >= 1
@@ -257,3 +261,58 @@ def test_recover_only_restarts_when_process_is_dead(monkeypatch):
     signer._proc = None
     signer._recover_after_failure()
     assert restarts == [1]                      # 真死了 → 重启一次
+
+
+def test_stale_reader_cannot_answer_reused_id(monkeypatch):
+    signer = _signer(monkeypatch)
+    sink = queue_mod.Queue()
+    signer._pending["job"] = (sink, 3)
+    proc = _FakeProc()
+    proc.stdout = [json.dumps({"id": "job", "signed_url": "old"})]
+    signer._read_stdout(proc, queue_mod.Queue(), 2)
+    assert sink.empty() and signer.pending_count == 1
+
+
+def test_timeout_skips_second_daemon_wait_and_drains_other_jobs(monkeypatch):
+    signer = _signer(monkeypatch)
+    signer._proc = _FakeProc()
+    signer._pending["busy"] = (queue_mod.Queue(), 0)
+    calls = []
+    signer._proc.stdin.write = lambda line: calls.append(line)
+    monkeypatch.setattr(pure_signer, "SIGN_TIMEOUT_SECONDS", .05)
+    monkeypatch.setattr(signer, "_send_subprocess", lambda payload: _ok_line("https://x/e"))
+    assert signer("https://x/e").endswith("&a_bogus=abc")
+    assert len(calls) == 1 and signer._proc.poll() is None and "busy" in signer._pending
+
+
+def test_hung_child_that_does_not_read_stdin_is_bounded(tmp_path, monkeypatch):
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+    script = tmp_path / "hung.py"
+    script.write_text("import time\ntime.sleep(12)\n")
+    monkeypatch.setattr(pure_signer, "resolve_node", lambda: sys.executable)
+    monkeypatch.setattr(pure_signer, "SIGN_TIMEOUT_SECONDS", .15)
+    signer = pure_signer.PersistentSigner(script)
+    proc = signer._proc
+    monkeypatch.setattr(signer, "_send_subprocess", lambda data: _ok_line("https://x/g"))
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        try:
+            started = time.monotonic()
+            future = executor.submit(signer, "https://x/g", body="x" * 2_000_000)
+            assert future.result(timeout=3).endswith("&a_bogus=abc")
+            assert time.monotonic() - started < 3
+            assert proc.poll() is not None and signer.pending_count == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            signer.close()
+
+
+def test_full_fallback_queue_and_spawn_error_cannot_hang(monkeypatch):
+    signer = _signer(monkeypatch)
+    monkeypatch.setattr(pure_signer, "SIGN_TIMEOUT_SECONDS", .02)
+    monkeypatch.setattr(pure_signer, "_FALLBACK_SEM", threading.Semaphore(0))
+    monkeypatch.setattr(signer, "_start", lambda: (_ for _ in ()).throw(OSError("spawn failed")))
+    with pytest.raises(RuntimeError, match="fallback queue timeout"):
+        signer("https://x/f")

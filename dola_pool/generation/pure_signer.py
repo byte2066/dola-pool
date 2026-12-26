@@ -27,7 +27,7 @@ log = logging.getLogger("dola_pure.signer")
 SIGN_RETRIES = 2
 SIGN_FAIL_LOG_INTERVAL = 300
 # 单次签名的等待上限：长驻 node 卡住时不能无限等（否则持锁不放，整个服务被拖死）
-SIGN_TIMEOUT_SECONDS = float(os.getenv("DOLA_SIGN_TIMEOUT", "15"))
+SIGN_TIMEOUT_SECONDS = float(os.getenv("DOLA_SIGN_TIMEOUT", "5"))
 # 长驻进程签名这么多次后主动重启一次，避免长时间运行累积状态/内存
 SIGN_RECYCLE_AFTER = int(os.getenv("DOLA_SIGN_RECYCLE_AFTER", "500"))
 # 熔断窗口调小：以前 60~300 秒内所有任务都会直接失败，代价太大
@@ -55,7 +55,6 @@ def _extract_id(line: str) -> str:
         return ""
 
 _ACCOUNT = contextvars.ContextVar("dola_signer_account", default="shared")
-_circuit_until = 0.0
 _fail_log_at = 0.0
 
 
@@ -100,7 +99,15 @@ def use_account(account_id: str) -> Iterator[None]:
         _ACCOUNT.reset(token)
 
 
+class _DaemonTimeout(RuntimeError):
+    """本轮只切换本地计算进程，不重发网络请求。"""
+
+
 class PersistentSigner:
+    _circuit_until = 0.0
+    _draining = False
+    _writer = None
+
     def __init__(self, script: Path, name: str = "signer", env: dict[str, str] | None = None):
         self.script = Path(script)
         self.name = name
@@ -126,7 +133,12 @@ class PersistentSigner:
         env = os.environ.copy()
         env.update(self.env)
         env["DOLA_SIGNER_DAEMON"] = "1"
+        if self._writer is not None:
+            self._writer.put(None)
+            self._writer = None
         self._queue = queue.Queue()
+        self._draining = False
+        self._timeouts = self._sign_count = 0
         self._stderr_tail.clear()
         self._generation += 1
         self._proc = subprocess.Popen(
@@ -146,6 +158,26 @@ class PersistentSigner:
                          daemon=True).start()
         threading.Thread(target=self._drain_stderr, args=(self._proc,), daemon=True).start()
 
+    def _write_stdin(self, proc, requests, generation):
+        # stdin 也可能阻塞（子进程停止读取或管道写满）。不能在调度锁中写管道。
+        while (job := requests.get()) is not None:
+            rid, payload, sink = job
+            if rid:
+                with self._pending_lock:
+                    if self._pending.get(rid) != (sink, generation):
+                        continue
+            try:
+                proc.stdin.write(payload + "\n")
+                proc.stdin.flush()
+            except (OSError, ValueError):
+                self._mark_draining(generation)
+                sink.put(None)
+
+    def _mark_draining(self, generation):
+        with self._lock:
+            if generation == self._generation:
+                self._draining = True
+
     def _read_stdout(self, proc: subprocess.Popen[str], sink: "queue.Queue[str | None]",
                      generation: int = 0) -> None:
         """把长驻进程的输出按请求 id 路由回各自的等待者；无 id 的走历史共享通道。
@@ -164,12 +196,13 @@ class PersistentSigner:
                     continue
                 with self._pending_lock:
                     slot = self._pending.get(rid)
-                if slot is not None:
+                if slot is not None and slot[1] == generation:
                     slot[0].put(line)
                 # id 不在册（该请求已超时放弃/属于别的进程）：直接丢弃，绝不污染别人
         except Exception:
             pass
         finally:
+            self._mark_draining(generation)
             with self._pending_lock:
                 stale = [(rid, q) for rid, (q, gen) in self._pending.items() if gen == generation]
                 for rid, _q in stale:
@@ -212,19 +245,23 @@ class PersistentSigner:
 
     def close(self) -> None:
         with self._lock:
+            if self._writer is not None:
+                self._writer.put(None)
+                self._writer = None
             if self._proc and self._proc.poll() is None:
                 self._proc.terminate()
                 try:
                     self._proc.wait(timeout=5)
-                except Exception:
-                    pass
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    self._proc.wait(timeout=5)
             self._proc = None
 
     def _trip_circuit(self, exc: Exception) -> None:
-        global _circuit_until, _fail_log_at
+        global _fail_log_at
         self._fail_streak += 1
         wait = min(SIGN_CIRCUIT_MAX_SECONDS, SIGN_CIRCUIT_BASE_SECONDS * self._fail_streak)
-        _circuit_until = time.time() + wait
+        self._circuit_until = time.time() + wait
         now = time.time()
         if now - _fail_log_at < SIGN_FAIL_LOG_INTERVAL:
             return
@@ -232,7 +269,7 @@ class PersistentSigner:
         log.warning(
             "bdms signer unavailable for %ss: %s",
             wait,
-            str(exc).replace("\n", " ")[:300],
+            type(exc).__name__,
         )
 
     def _sign_once(
@@ -273,49 +310,49 @@ class PersistentSigner:
     def _send_daemon(self, payload: str) -> str:
         """把一行请求喂给长驻进程，按请求 id 取回自己那一行。
 
-        关键点：超时只让**当前这一个**请求失败，不动进程、不牵连别的请求。
-        真正卡死的判定交给 _recover_after_failure（连续超时若干次才回收）。
+        读写共用一个时限。坏进程先停止接单，其他在途请求清空后再回收。
         """
         rid = _extract_id(payload)
         with self._lock:
+            if self._draining:
+                if self.pending_count:
+                    raise _DaemonTimeout("BDMS signer draining")
+                self._restart()
             self._recycle_if_idle()
             if self._proc is None or self._proc.poll() is not None:
                 self._start()
-            assert self._proc and self._proc.stdin
-            generation = self._generation
-            pending: queue.Queue | None = queue.Queue() if rid else None
-            if pending is not None:
+            proc, generation = self._proc, self._generation
+            assert proc and proc.stdin
+            if self._writer is None:
+                self._writer = queue.Queue()
+                threading.Thread(target=self._write_stdin, args=(proc, self._writer, generation),
+                                 daemon=True).start()
+            sink = queue.Queue() if rid else self._queue
+            if rid:
                 with self._pending_lock:
-                    self._pending[rid] = (pending, generation)
-            try:
-                self._proc.stdin.write(payload + "\n")
-                self._proc.stdin.flush()
-            except Exception as exc:
-                if rid:
-                    with self._pending_lock:
-                        self._pending.pop(rid, None)
-                raise RuntimeError(f"BDMS signer stdin broken: {exc}") from exc
-        sink = pending if pending is not None else self._queue
+                    if rid in self._pending:
+                        raise RuntimeError("BDMS signer duplicate request id")
+                    self._pending[rid] = (sink, generation)
+            self._writer.put((rid, payload, sink))
         try:
             line = sink.get(timeout=SIGN_TIMEOUT_SECONDS)
         except queue.Empty as exc:
-            self._timeouts += 1
-            raise RuntimeError(
-                f"BDMS signer timeout after {SIGN_TIMEOUT_SECONDS:.0f}s "
-                f"(stderr: {' | '.join(self._stderr_tail) or 'empty'})"
-            ) from exc
+            with self._lock:
+                if generation == self._generation:
+                    self._timeouts += 1
+                    self._draining = True
+            raise _DaemonTimeout(f"BDMS signer timeout after {SIGN_TIMEOUT_SECONDS:g}s") from exc
         finally:
             if rid:
                 with self._pending_lock:
-                    self._pending.pop(rid, None)
-        self._timeouts = 0
+                    if self._pending.get(rid) == (sink, generation):
+                        del self._pending[rid]
         if line is None:
-            code = self._proc.poll() if self._proc else None
-            raise RuntimeError(
-                f"BDMS signer produced no output (exit={code}, "
-                f"stderr: {' | '.join(self._stderr_tail) or 'empty'})"
-            )
-        self._sign_count += 1
+            raise RuntimeError(f"BDMS signer produced no output (exit={proc.poll()})")
+        with self._lock:
+            if generation == self._generation:
+                self._timeouts = 0
+                self._sign_count += 1
         return str(line)
 
     def _recover_after_failure(self) -> None:
@@ -326,13 +363,17 @@ class PersistentSigner:
         """
         proc = self._proc
         dead = proc is None or proc.poll() is not None
-        if dead or self._timeouts >= SIGN_MAX_CONSECUTIVE_TIMEOUTS:
+        if dead or ((self._draining or self._timeouts >= SIGN_MAX_CONSECUTIVE_TIMEOUTS) and not self.pending_count):
             self._restart()
 
     def _send_subprocess(self, payload: str) -> str:
         """兜底：按请求起一次性 node（不依赖长驻进程的状态）。"""
-        with _FALLBACK_SEM:
+        if not _FALLBACK_SEM.acquire(timeout=SIGN_TIMEOUT_SECONDS):
+            raise _DaemonTimeout("BDMS signer fallback queue timeout")
+        try:
             return self._send_subprocess_locked(payload)
+        finally:
+            _FALLBACK_SEM.release()
 
     def _send_subprocess_locked(self, payload: str) -> str:
         """真正的一次性 node 调用；由 _FALLBACK_SEM 限制并发（防进程风暴）。"""
@@ -376,23 +417,25 @@ class PersistentSigner:
         body: Any = "{}",
         cookies: dict[str, str] | None = None,
     ) -> str:
-        global _circuit_until
         now = time.time()
-        if now < _circuit_until:
+        if now < self._circuit_until:
             raise RuntimeError("BDMS signer cooling down after empty/failed output")
         last_exc: Exception | None = None
         for attempt in range(1, SIGN_RETRIES + 1):
             try:
                 signed = self._sign_once(url, method=method, headers=headers, body=body, cookies=cookies)
                 self._fail_streak = 0
-                _circuit_until = 0.0
+                self._circuit_until = 0.0
                 return signed
             except Exception as exc:
                 last_exc = exc
-                with self._lock:
-                    self._recover_after_failure()
-                if attempt < SIGN_RETRIES:
-                    continue
+                try:
+                    with self._lock:
+                        self._recover_after_failure()
+                except OSError:
+                    break  # 子进程启动异常仍走受限兜底
+                if isinstance(exc, _DaemonTimeout):
+                    break  # 避免同一调用在卡住的进程上再耗一个完整超时
         # 长驻进程两轮都失败时兜底用一次性 node（实测这条通路最稳），
         # 别因为签名器状态坏了就让 60~180 秒内所有任务直接失败。
         try:
@@ -411,9 +454,9 @@ class PersistentSigner:
             )
             signed = self._parse(self._send_subprocess(payload), url)
             log.warning("bdms signer 走了兜底一次性进程（长驻进程失败: %s）",
-                        str(last_exc)[:200])
+                        type(last_exc).__name__)
             self._fail_streak = 0
-            _circuit_until = 0.0
+            self._circuit_until = 0.0
             return signed
         except Exception as fallback_exc:
             last_exc = fallback_exc
@@ -468,7 +511,7 @@ class SignerPool:
             for i in range(n):
                 idx = (self._turn + i) % n
                 sig = self._signers[idx]
-                load = sig.pending_count
+                load = (time.time() < sig._circuit_until, sig._draining and sig.pending_count > 0, sig.pending_count)
                 if best is None or load < best_load:
                     best, best_load, best_idx = sig, load, idx
             self._turn = (best_idx + 1) % n
