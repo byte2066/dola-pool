@@ -14,6 +14,7 @@ import requests
 
 import config
 from dola_pool.dialogue import doubao_plan
+from dola_pool.generation import video_trace
 from dola_pool.network.account_transport import redact_error
 
 
@@ -28,7 +29,8 @@ _slots = BoundedSemaphore(6)
 async def task_scope():
     token = _current.set(None)
     try:
-        yield
+        with video_trace.scope():
+            yield
     finally:
         _current.reset(token)
 
@@ -158,6 +160,16 @@ def submit(stage, dp, session, *args, **kwargs):
     events = attempt.setdefault("requests", [])
     index = len(events)
     events.append({**entry, "pending": True})
+    result = None
+    video = stage in ("视频提交", "视频确认", "补充确认")
+    if video:
+        video_trace.record("发起请求", request=stage, references=len(kwargs.get("images") or []),
+                           followup=bool(kwargs.get("conversation_id")), last_index=kwargs.get("last_message_index"),
+                           short_confirm=kwargs.get("prompt") == "确认生成")
+        if "video_ability" in kwargs or "payload_hook" in kwargs:
+            hook = video_trace.payload_hook(kwargs.get("payload_hook"), stage)
+            if hook:
+                kwargs["payload_hook"] = hook
     try:
         result = dp.submit_chat_completion(session, *args, **kwargs)
     except Exception as exc:
@@ -183,3 +195,37 @@ def submit(stage, dp, session, *args, **kwargs):
                 entry["probe"] = "failed"
         if attempt.get("outcome") == "running":
             events[index] = entry
+            if video:
+                video_trace.response(entry, result, kwargs.get("conversation_id"))
+
+
+def note_confirmation_guard(reason):
+    """仅保存有限类别，不复制对话、卡片或验证码。"""
+    attempt = _current.get()
+    if (isinstance(attempt, dict) and attempt.get("outcome") == "running"
+            and reason in ("payment_card", "consent_card", "interactive", "transaction", "identity",
+                           "consent", "other_action", "not_generation")):
+        attempt["confirmation_guard"] = reason
+
+
+def note_upload_trial(account, tag, reason):
+    """只在本次调用已绑定的尝试中保存验证来源，不使用上一个订单的账号信息。"""
+    attempt = _current.get()
+    if (isinstance(attempt, dict) and attempt.get("outcome") == "running" and attempt.get("account") == account
+            and tag and reason in ("watch", "probed", "expired")):
+        attempt["upload_trial"] = dict(tag=tag, reason=reason)
+
+
+def upload_transport(session, exc=None):
+    """与尝试共用现有写入事务。只记录整批上传的结果，绝不额外请求出口服务。"""
+    from dola_pool.network.upload_probe import failure_phase, transfer_metadata, transport_tag
+
+    attempt = _current.get()
+    if not isinstance(attempt, dict) or attempt.get("outcome") != "running":
+        return
+    proxies = getattr(session, "proxies", None)
+    tag = transport_tag(proxies.get("https")) if isinstance(proxies, dict) else ""
+    phase = failure_phase(exc) if exc is not None else "uploaded"
+    metadata = transfer_metadata(exc)
+    if attempt.get("outcome") == "running":
+        attempt["upload_transport"] = dict(tag=tag, at=time.time(), phase=phase, **metadata)

@@ -38,9 +38,10 @@ IMAGE_TIMEOUT = 180
 class ImageReplyError(PureApiError):
     """原话单独交给管理面板，避免把长回复作为限流判据或写入日志。"""
 
-    def __init__(self, message: str, reply: str = ""):
+    def __init__(self, message: str, reply: str = "", *, throttle_signal: str = ""):
         super().__init__(message)
         self.reply = reply
+        self.throttle_signal = throttle_signal
 
 
 class ImageTextOnlyError(ImageReplyError):
@@ -184,7 +185,7 @@ def _content_refused(text: str, code: str = "") -> bool:
 
 def _check_text_reply(chain, account: str, reply: str, generation_seen: bool, *, has_images: bool) -> str:
     """保留助手正文。只有会话明确结束且只有文字时才提前换号。"""
-    from dola_pool.generation.doubao_gen import _iter_raw_messages
+    from dola_pool.generation.doubao_gen import _iter_raw_messages, throttle_signal
     messages = _iter_raw_messages(chain)
     if not messages or str(messages[-1].get("user_type")) != "2":
         return reply
@@ -207,6 +208,10 @@ def _check_text_reply(chain, account: str, reply: str, generation_seen: bool, *,
     latest = text or reply
     if has_images or str(ext.get("is_finish")).lower() not in ("1", "true"):
         return latest
+    if limited := throttle_signal(ext.get("ai_creation_res_code"), ""):
+        signal = "HTTP 429" if limited == "429" else limited
+        raise ImageUnconfirmedError(f"{account} 生图会话受限（{signal}），未重复提交", latest,
+                                    throttle_signal=signal)
     if str(ext.get("ai_creation_res_code")) in upstream_reply.CONTENT_CODES:
         raise ImageRefusedError(f"{account} 生图被拒绝：{reply[:300] or '内容审核未通过'}", latest)
     if not plain:
@@ -283,14 +288,28 @@ def _request_drawing(dp, session, ctx, headers, conversation_id, target, model, 
         conversation_id=conversation_id, section_id=section, last_message_index=index, payload_hook=hook)
 
 
+def _http_throttle(exc):
+    """首发与续绘共用，HTTP 错误正文可能包含豆包业务码。"""
+    from dola_pool.generation.doubao_gen import throttle_signal
+    message = str(exc)
+    if not message.startswith("chat/completion HTTP "):
+        return ""
+    code = throttle_signal(None, message)
+    return "HTTP 429" if code == "429" else code or ""
+
+
+def _has_submission_evidence(result):
+    return (getattr(result, "question_id", "") or getattr(result, "query_question_ids", None)
+            or getattr(result, "query_message_indexes", None) or getattr(result, "message_index", None) is not None
+            or _reply_text(result) or _image_state([e.get("data") for e in getattr(result, "events", None) or []
+                                                    if isinstance(e, dict)])[1])
+
+
 def _rejected_followup(dp, session, ctx, conversation_id, follow, messages):
     """只有明确的限流错误且原会话未变化才允许调度器重试。"""
     from dola_pool.generation.doubao_gen import _iter_raw_messages
     if (str(follow.error_code) not in {"710022004", "710022002"}
-            or follow.conversation_id != conversation_id or getattr(follow, "question_id", "")
-            or getattr(follow, "query_question_ids", None) or getattr(follow, "query_message_indexes", None)
-            or getattr(follow, "message_index", None) is not None or _reply_text(follow)
-            or _image_state([e.get("data") for e in follow.events])[1]):
+            or follow.conversation_id != conversation_id or _has_submission_evidence(follow)):
         return False
     try:
         current = dp.fetch_single_chain(session, ctx, conversation_id)
@@ -343,9 +362,9 @@ def generate_image(*, account: str, prompt: str, model: str, cookie_state_path,
     dp = _site_module(site)
     session, ctx, headers = _session(dp, site, state_file, proxy)
     try:
+        from dola_pool.generation.doubao_gen import _submission_throttle, ensure_no_watermark
         no_watermark = None
         if site == sites.DOUBAO:
-            from dola_pool.generation.doubao_gen import ensure_no_watermark
             no_watermark = ensure_no_watermark(dp, session, ctx, account)
         uploaded = []
         for path in (dp.normalize_image_paths(reference_image_paths) if reference_image_paths else []):
@@ -354,10 +373,21 @@ def generate_image(*, account: str, prompt: str, model: str, cookie_state_path,
             except Exception as exc:  # noqa: BLE001
                 raise PureApiError(f"参考图上传失败（{path.name}）: {str(exc)[:200]}") from exc
         started = time.time()
-        result = request_audit.submit("生图提交", dp,
-            session, ctx, headers, images=uploaded, audios=[], prompt=prompt, duration=5, model="",
-            ratio=None, timeout_sec=int(timeout or IMAGE_TIMEOUT), video_ability=False,
-            payload_hook=image_payload_hook(prompt, upstream, ratio_value))
+        try:
+            result = request_audit.submit("生图提交", dp,
+                session, ctx, headers, images=uploaded, audios=[], prompt=prompt, duration=5, model="",
+                ratio=None, timeout_sec=int(timeout or IMAGE_TIMEOUT), video_ability=False,
+                payload_hook=image_payload_hook(prompt, upstream, ratio_value))
+        except RuntimeError as exc:
+            if signal := _http_throttle(exc):
+                raise ImageThrottledError(f"{account} 生图提交被限流（{signal}）", throttle_signal=signal) from None
+            raise
+        if limited := _submission_throttle(result):
+            signal = "HTTP 429" if limited == "429" else limited
+            if getattr(result, "conversation_id", "") or _has_submission_evidence(result):
+                raise ImageUnconfirmedError(f"{account} 生图提交受限（{signal}），受理未确认，未重复提交",
+                                            throttle_signal=signal)
+            raise ImageThrottledError(f"{account} 生图提交被限流（{signal}）", throttle_signal=signal)
         if result.error:
             msg = f"{result.error_code or 'upstream'}: {result.error}"
             if any(k in msg.lower() for k in ("login", "登录", "未登录", "anonymous", "710012001")):
@@ -402,13 +432,17 @@ def generate_image(*, account: str, prompt: str, model: str, cookie_state_path,
                             follow = _request_drawing(dp, session, ctx, headers, conversation_id,
                                                       target, upstream, ratio_value, remaining, uploaded)
                         except Exception as err:
-                            raise ImageUnconfirmedError(f"{account} 续绘提交结果未确认", first_reply) from err
-                        if follow.error and _rejected_followup(dp, session, ctx, conversation_id, follow, messages):
+                            raise ImageUnconfirmedError(f"{account} 续绘提交结果未确认", first_reply,
+                                                        throttle_signal=_http_throttle(err)) from err
+                        limited = _submission_throttle(follow)
+                        signal = "HTTP 429" if limited == "429" else limited or ""
+                        if limited and _rejected_followup(dp, session, ctx, conversation_id, follow, messages):
                             raise ImageThrottledError(f"{account} 续绘被限流（{follow.error_code}），确认未受理",
-                                                      first_reply) from None
-                        if follow.error or follow.conversation_id != conversation_id:
+                                                      first_reply, throttle_signal=signal) from None
+                        if limited or follow.error or follow.conversation_id != conversation_id:
                             raise ImageUnconfirmedError(f"{account} 续绘回执未确认（{follow.error_code}）",
-                                                        _join_replies(first_reply, follow.error)) from None
+                                                        _join_replies(first_reply, follow.error),
+                                                        throttle_signal=signal) from None
                         reply = _reply_text(follow)
                         images, generation_seen = _image_state([e.get("data") for e in follow.events])
                         generation_seen |= bool(_GENERATING.search(reply))

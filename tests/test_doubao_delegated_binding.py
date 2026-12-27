@@ -168,12 +168,16 @@ CHECKLIST = """# 视频创作智能体｜生成参数核对清单
 请确认，确认后才提交生成。"""
 
 
-def test_general_checklist_preserves_uploaded_images_and_confirms_once(tmp_path, monkeypatch):
+@pytest.mark.parametrize("notice", ["", "本次加收五元，", "本次另收服务费，", "需付三块钱，", "请确认付费，"])
+def test_general_checklist_preserves_uploaded_images_and_confirms_once(tmp_path, monkeypatch, notice):
+    from dola_pool.generation import doubao_gen
+
+    monkeypatch.setattr(doubao_gen.config, "DOUBAO_ALLOW_PAID", False)
     first = chain(bot(10, "请先确认视频参数。"))
-    offer = chain(bot(14, CHECKLIST))
+    offer = chain(bot(14, CHECKLIST.replace("请确认，", notice + "请确认，")))
     dp = Flow([first, first, offer, offer, chain(parent())], [chain(video())])
     result = run(dp, tmp_path, monkeypatch, duration=14)
-    assert not result["validation_error"] and result["local_path"]
+    assert not result["validation_error"] and result["local_path"] and not result["doubao_paid"]
     assert dp.submits == 1 and dp.replies == ["确认生成"]
 
 
@@ -182,11 +186,8 @@ def test_general_checklist_preserves_uploaded_images_and_confirms_once(tmp_path,
     CHECKLIST.replace("不改成", "改用"), CHECKLIST.replace("不替换", "替换图1"),
     CHECKLIST.replace("不改成纯文字生成", "改为文生视频 text_to_video"),
     CHECKLIST.replace("不改成纯文字生成", "改为文生视频"),
-    CHECKLIST.replace("请确认，", "本次加收五元，请确认，"),
-    CHECKLIST.replace("请确认，", "本次另收服务费，请确认，"),
-    CHECKLIST.replace("请确认，", "需付三块钱，请确认，"),
     CHECKLIST.replace("请确认，", "请同意扣款，请确认，"),
-    CHECKLIST.replace("不更换", "更换"), CHECKLIST.replace("请确认，", "请确认付费，"),
+    CHECKLIST.replace("不更换", "更换"),
     CHECKLIST.replace("请确认，", "请确认授权，"),
     CHECKLIST.replace("不联网搜图", "将联网搜图"), CHECKLIST.replace("14 秒", "13 秒"),
     CHECKLIST.replace("720p", "1080p"), CHECKLIST.replace("9:16", "16:9"),
@@ -212,7 +213,7 @@ MULTI_OFFER = """将按上传顺序使用 4 张参考图，逐图对应角色、
 
 @pytest.mark.parametrize("constraint", [
     "不增删或替换素材", "不会替换、增删参考图", "不更换、替换或增删原图", "不替换任何参考图",
-    "禁止联网搜图、替换/增删参考图、禁止纯文字生成", "严禁增删或替换原始参考图",
+    "不增删或替换素材，另收五元", "禁止联网搜图、替换/增删参考图、禁止纯文字生成", "严禁增删或替换原始参考图",
 ])
 def test_negated_image_changes_dont_request_a_second_plan(tmp_path, monkeypatch, constraint):
     offer = chain(bot(13, MULTI_OFFER.replace("不增删或替换素材", constraint)))
@@ -224,7 +225,7 @@ def test_negated_image_changes_dont_request_a_second_plan(tmp_path, monkeypatch,
 
 @pytest.mark.parametrize("constraint", [
     "替换素材", "不增删，但替换素材", "不增删或替换素材，另行替换图2", "不能不替换素材",
-    "不替换参考图但要切换模型", "不替换参考图，改用文生视频", "不增删或替换素材，另收五元",
+    "不替换参考图但要切换模型", "不替换参考图，改用文生视频",
     "不替换参考图，增删角色素材", "不增删或替换素材，但只使用前两张参考图",
 ])
 def test_negation_must_not_hide_an_independent_change(tmp_path, monkeypatch, constraint):
@@ -291,9 +292,10 @@ PLAIN_HANDOFF = """收到，已按要求提交给视频创作智能体：
 正在渲染，等待生成完成。"""
 
 
-def test_multiline_promise_is_not_a_receipt(tmp_path, monkeypatch):
+@pytest.mark.parametrize("notice", ["", "需要支付五元，"])
+def test_multiline_promise_is_not_a_receipt(tmp_path, monkeypatch, notice):
     first = chain(bot(3, "已收到原分镜", agent="豆包"))
-    promise = chain(bot(8, PLAIN_HANDOFF, agent="豆包"))
+    promise = chain(bot(8, notice + PLAIN_HANDOFF, agent="豆包"))
     offer = chain(bot(13, MULTI_OFFER))
     dp = Flow([first]*3 + [promise]*3 + [offer]*2 + [chain(parent())], [chain(video())])
     result = run(dp, tmp_path, monkeypatch, duration=14)

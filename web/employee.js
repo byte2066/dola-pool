@@ -3,10 +3,62 @@ const EmployeePanel=(()=>{
   const base='/api/admin/employee';
   const labels={view:'账号管理页面',add:'添加账号',edit:'修改名称和备注',verify:'验证与重新登录',delete:'单个删除'};
   const message=e=>{if(e.message!=='unauthorized')alert(dialogText`${e.message}`);};
-  let version=0;
+  let version=0,phoneWindows=false;
   async function manage(host){
     const {users}=await api('/api/admin/users',{fresh:true});
     renderStaff(host,users.filter(u=>u.role==='employee'));
+  }
+  function additionRow(x){
+    const when=x.created_at?fmt(x.created_at)+':'+String(new Date(x.created_at*1000).getSeconds()).padStart(2,'0'):'时间未知';
+    const changed=(current,original)=>current&&current!==original?`<span class="tiny">现名 ${noTr(current)}</span>`:'';
+    const actor=x.employee_name||x.current_employee;
+    return `<div class="addition-row">
+      <div><time>${when}</time>${x.backfilled?'<span class="tiny">历史补录</span>':''}</div>
+      <div class="addition-actor">${actor?noTr(actor):'员工名未知'}${x.current_employee?changed(x.current_employee,actor):'<span class="tiny">员工已删除</span>'}</div>
+      <div>${accountNumber(x)}${noTr(x.original_name)}${x.current_name?changed(x.current_name,x.original_name):'<span class="tiny">账号已删除</span>'}</div>
+    </div>`;
+  }
+  function additions(){
+    showDlg(`<section id="additionLog">
+      <header><h2>员工新增日志</h2><button class="btn" onclick="hide('dlg')">关闭</button></header>
+      <form><input type="search" id="additionQuery" aria-label="搜索新增日志" maxlength="100" placeholder="员工名、账号名或 #序号">
+        <button class="btn btn-p" type="submit">查询</button></form>
+      <div id="additionRows" aria-live="polite"></div>
+      <footer><span class="tiny" id="additionPage"></span><div class="row">
+        <button class="btn" id="additionPrev">上一页</button><button class="btn" id="additionNext">下一页</button>
+      </div></footer></section>`);
+    const epoch=dialogEpoch,limit=50,rows=q('#additionRows'),page=q('#additionPage');
+    const search=q('#additionQuery'),prev=q('#additionPrev'),next=q('#additionNext');
+    let request=0;
+    async function showPage(index){
+      const id=++request,term=search.value.trim();
+      prev.disabled=next.disabled=true;
+      page.textContent='正在查询…';
+      try{
+        const params=new URLSearchParams({search:term,limit,offset:index*limit});
+        const {additions,has_more}=await api('/api/admin/employee-additions?'+params,{fresh:true});
+        if(id!==request||epoch!==dialogEpoch)return;
+        rows.innerHTML=additions.length?`<div class="addition-row addition-head"><span>新增时间（本地）</span>
+          <span>员工</span><span>序号 / 账号</span></div>${additions.map(additionRow).join('')}`:
+          `<div class="empty">${term?'没有匹配的新增记录':'暂无员工新增账号'}</div>`;
+        rows.scrollTop=0;
+        page.textContent='第 '+(index+1)+' 页 · '+additions.length+' 条';
+        prev.disabled=!index;next.disabled=!has_more;
+        prev.onclick=()=>showPage(index-1);
+        next.onclick=()=>showPage(index+1);
+      }catch(e){
+        if(id!==request||epoch!==dialogEpoch)return;
+        rows.textContent='日志加载失败，请重新查询。';page.textContent='';
+      }
+    }
+    q('#additionLog form').onsubmit=e=>{e.preventDefault();showPage(0);};
+    search.oninput=()=>{
+      if(!search.value)return showPage(0);
+      request++;
+      prev.disabled=next.disabled=true;
+      page.textContent='点击查询或按回车键';
+    };
+    showPage(0);
   }
   function renderStaff(host,users){
     host.innerHTML=`<h2>员工权限</h2><p class="hint">员工只能看到自己添加的豆包账号。停用登录不会删除已添加的账号。</p>
@@ -77,10 +129,14 @@ const EmployeePanel=(()=>{
         <button class="btn" onclick="logout()">注销</button></div></div>
       <div class="staff-row"><h1 class="page-title">账号管理 <span class="tiny" id="empCount"></span></h1>
       <div class="row"><button class="btn" onclick="refresh()">刷新</button>
+      <button class="btn phone-batch-action" id="empBatch" hidden>批量添加手机号</button>
       <button class="btn btn-p" id="empAdd" hidden>＋ 添加账号</button></div></div>
       <p class="hint" id="empInfo" role="status"></p>
+      <section id="phoneBatch" aria-label="待登录清单" hidden></section>
+      <section id="phoneLogins" aria-label="短信登录" hidden></section>
       <div class="pager" id="employeePager"></div><div id="empRows"></div>
       <div class="pager end" id="employeePagerEnd"></div></section>`;
+    q('#empBatch').onclick=()=>PhoneIntake.open(true);
     q('#empAdd').onclick=()=>login('');
     load();
   }
@@ -90,40 +146,51 @@ const EmployeePanel=(()=>{
       const me=await api('/api/admin/me',{fresh:true});
       if(current!==version)return;
       if(!me.permissions?.view){
-        hide('dlg');q('#empAdd').hidden=true;q('#empRows').replaceChildren();q('#empCount').textContent='';
+        if(typeof PhoneLogins!=='undefined')PhoneLogins.reset();
+        if(typeof PhoneIntake!=='undefined')PhoneIntake.reset();
+        hide('dlg');q('#empBatch').hidden=q('#empAdd').hidden=true;q('#empRows').replaceChildren();q('#empCount').textContent='';
         for(const id of ['#employeePager','#employeePagerEnd']){
           const pager=q(id);pager.replaceChildren();pager.onclick=null;pager._pager=null;
         }
         q('#empInfo').textContent='账号管理权限未开启，请联系主管理员。';return;
       }
-      const {accounts,jobs,permissions:p}=await api(base+'/accounts',{fresh:true});
+      const {accounts,jobs,permissions:p,phone_concurrency}=await api(base+'/accounts',{fresh:true});
       if(current!==version)return;
+      phoneWindows=phone_concurrency!=null&&typeof PhoneLogins!=='undefined';
+      if(typeof PhoneIntake!=='undefined'){
+        if(p.add)PhoneIntake.employeeAccounts?.(accounts);
+        else PhoneIntake.reset();
+      }
+      if(phoneWindows)PhoneLogins.sync(jobs,phone_concurrency,true,p);
+      q('#empBatch').hidden=!p.add||!phoneWindows||typeof PhoneIntake==='undefined';
       q('#empAdd').hidden=!p.add;
       q('#empCount').textContent='共 '+accounts.length+' 个';
-      q('#empInfo').textContent='仅显示你添加的豆包账号';
+      q('#empInfo').textContent='仅显示你添加的豆包账号。序号由全池统一分配，可能不连续。';
       renderAccountsPage(accounts,jobs,p);
     }catch(e){if(current===version)q('#empInfo').textContent=e.message==='unauthorized'?'登录已过期':e.message;}
   }
   function renderAccountsPage(accounts,jobs,p){
     const rows=q('#empRows');
     rows.replaceChildren();
-    const pending=Object.entries(jobs).map(([name,job])=>({name,job}));
+    const numbers=new Map(accounts.map(x=>[x.name,x.account_no]));
+    const pending=Object.entries(jobs).filter(([,job])=>!phoneWindows||job.method!=='phone')
+      .map(([name,job])=>({name,job,account_no:numbers.get(name)}));
     const records=pending.concat(accounts.filter(x=>!Object.hasOwn(jobs,x.name)));
     const page=pageRows('employee',records,()=>renderAccountsPage(accounts,jobs,p));
     for(const x of page){
       if(x.job){
         const {name,job}=x;
         const row=document.createElement('div');row.className='staff-row';
-        row.innerHTML=`<b>${noTr(name)}</b><button class="btn btn-p">继续登录</button>`;
+        row.innerHTML=`<b>${accountNumber(x)}${noTr(name)}</b><button class="btn btn-p">继续登录</button>`;
         row.querySelector('button').onclick=()=>openLoginProgress(name,job.kind==='add'?'添加账号':'重新登录',job.job_id);
         rows.append(row);
         continue;
       }
       const row=document.createElement('div');row.className='staff-row';
-      row.innerHTML=`<div><strong>${noTr(x.name)}</strong> <span class="badge ${x.login_ok===1?'b-green':'b-red'}">
+      row.innerHTML=`<div>${accountNumber(x)}<strong>${noTr(x.name)}</strong> <span class="badge ${x.login_ok===1?'b-green':'b-red'}">
         ${x.login_ok===1?'在线':x.login_ok===0?'登录失效':'待验证'}</span>
         ${x.note?'<div class="staff-note">'+noTr(x.note)+'</div>':''}
-        <div class="tiny">最近验证 ${fmt(x.login_checked_at)}</div></div><div class="row"></div>`;
+        <div class="tiny">新增 ${fmt(x.created_at)} · 最近验证 ${fmt(x.login_checked_at)}</div></div><div class="row"></div>`;
       function action(label,fn,style=''){
         const btn=document.createElement('button');btn.className='btn '+style;btn.textContent=label;
         btn.onclick=async()=>{btn.disabled=true;try{await fn();}catch(e){message(e);}finally{btn.disabled=false;}};
@@ -145,7 +212,7 @@ const EmployeePanel=(()=>{
       },'btn-danger');
       rows.append(row);
     }
-    if(!rows.children.length)rows.innerHTML='<div class="empty">暂无账号</div>';
+    if(!rows.children.length&&!Object.keys(jobs).length)rows.innerHTML='<div class="empty">暂无账号</div>';
   }
   function edit(x,path){
     showDlg(`<h2>修改账号</h2><label for="empName">账号名称</label>
@@ -167,7 +234,7 @@ const EmployeePanel=(()=>{
     showDlg(`<h2>${original?'重新登录':'添加豆包账号'}</h2>
       <div class="row"><button class="btn ${phone?'btn-p':''}" id="empPhone">手机号登录</button>
         <button class="btn ${!phone?'btn-p':''}" id="empQr">扫码登录</button></div>
-      ${phone?form.beforeName():''}
+      ${phone?form.beforeName(!!original):''}
       <label for="f_name">账号名称</label><input id="f_name" maxlength="32" autocomplete="off" value="${esc(original||draft)}" ${original?'readonly':''}>
       ${phone?form.fields():'<p class="hint">使用豆包或飞书扫码并确认登录。</p>'}
       <p class="hint">${original?'使用原代理，必须登录原来的豆包账号。':'系统将自动分配可用的国内静态代理。'}</p>
@@ -181,11 +248,17 @@ const EmployeePanel=(()=>{
       if(!validAccountName(name))return alert(accountNameHint);
       this.disabled=true;
       try{
-        const {job_id}=await api(base+'/login',{method:'POST',body:{method,name,relogin:!!original,...form.values()}});
-        if(epoch===dialogEpoch)openLoginProgress(name,original?'重新登录':'添加账号',job_id);
+        const values=form.values();
+        if(phone&&typeof PhoneIntake!=='undefined'&&!PhoneIntake.allowRequest())return;
+        const {job_id}=await api(base+'/login',{method:'POST',body:{method,name,relogin:!!original,...values}});
+        if(phone&&!original&&typeof PhoneIntake!=='undefined')PhoneIntake.accepted(values.phone);
+        if(epoch===dialogEpoch){
+          if(phone&&phoneWindows)PhoneLogins.started(name,job_id,values.phone.slice(-4),true,!!original);
+          else openLoginProgress(name,original?'重新登录':'添加账号',job_id);
+        }
         await load();
       }catch(e){message(e);}finally{this.disabled=false;}
     };
   }
-  return {mount,load,manage,assign};
+  return {mount,load,manage,assign,additions};
 })();

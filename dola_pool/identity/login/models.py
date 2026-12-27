@@ -5,6 +5,14 @@ from typing import Callable
 from pydantic import BaseModel, Field
 
 
+class DuplicateLogin(ValueError):
+    """本次没有新增账号。命中的序号仅供管理端和本地诊断使用。"""
+
+    def __init__(self, account_nos: list[int]):
+        super().__init__("该豆包账号已入池，本次未新增。按登录身份判重，账号名不代表绑定号码")
+        self.account_nos = sorted(set(account_nos))
+
+
 class LoginRequest(BaseModel):
     name: str
     site: str | None = None

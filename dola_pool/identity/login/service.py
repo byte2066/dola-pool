@@ -2,19 +2,44 @@
 import asyncio
 import os
 import time
+import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from dola_pool.network.account_transport import redact_error
+from dola_pool.scheduling.concurrency import AdjustableConcurrency
 
 from .interaction import LoginCancelled, LoginControl, LoginTimeout
-from .models import LoginActions, LoginRequest
+from .models import DuplicateLogin, LoginActions, LoginRequest
+from .phone_diagnostics import PhoneDiagnostics
 from .qr_diagnostics import QrDiagnostics
 from .registry import LoginRegistry, Provider
 
 
+class PhoneLoginQueue:
+    """同一进程的所有面板会话共用，等候中的号码也不能重复发码。"""
+
+    def __init__(self, limit: int):
+        self.slots = AdjustableConcurrency(limit)
+        self._numbers: dict[str, asyncio.Task] = {}
+
+    def busy(self, number: str) -> bool:
+        task = self._numbers.get(number)
+        return task is not None and not task.done()
+
+    def track(self, number: str, task: asyncio.Task):
+        # 任务可能在第一次运行前被取消，也可能在回调执行前已有同号新任务。
+        def release(done):
+            if self._numbers.get(number) is done:
+                self._numbers.pop(number)
+
+        self._numbers[number] = task
+        task.add_done_callback(release)
+
+
 class LoginService:
     def __init__(self, registry: LoginRegistry, actions: LoginActions, *, pool, jobs, controls,
-                 tasks, semaphore, holder):
+                 tasks, semaphore, holder, phone_queue: PhoneLoginQueue | None = None):
         self.registry = registry
         self.actions = actions
         self.pool = pool
@@ -23,6 +48,7 @@ class LoginService:
         self.tasks = tasks
         self.semaphore = semaphore
         self.holder = holder
+        self.phone_queue = phone_queue
 
     def prepare(self, body: LoginRequest) -> tuple[LoginRequest, Provider]:
         req = self.registry.normalize(body)
@@ -33,8 +59,11 @@ class LoginService:
         return req, provider
 
     def start(self, req: LoginRequest, provider: Provider, *, employee=None) -> asyncio.Task:
-        if self.jobs.get(req.name, {}).get("status") == "running":
+        phone = req.site == "doubao" and provider.key == "phone"
+        if self.jobs.get(req.name, {}).get("status") == "running" or (phone and self.holder.get("batch_name") == req.name):
             raise ValueError("账号已经在添加中")
+        if phone and self.phone_queue and self.phone_queue.busy(req.phone):
+            raise ValueError("该手机号正在登录，请勿重复获取验证码")
         self.jobs[req.name] = {
             "kind": "add", "site": req.site, "method": provider.key,
             "proxy_id": req.proxy_id,  # 失败时临时绑定可能已回滚，重试仍需原选择。
@@ -44,12 +73,18 @@ class LoginService:
             "error": "", "started_at": time.time(),
         }
 
+        if phone:
+            self.jobs[req.name]["phone_tail"] = req.phone[-4:]
+            if not employee:
+                self.jobs[req.name]["job_id"] = uuid.uuid4().hex
         if employee:
             self.jobs[req.name].update(employee.summary())
             run = self.run(req, provider, employee=employee)
         else:
             run = self.run(req, provider)
         task = asyncio.create_task(run)
+        if phone and self.phone_queue:
+            self.phone_queue.track(req.phone, task)
         if employee and employee.reservation:
             # 当任务尚未运行便被取消，协程内部的 finally 不会执行。
             task.add_done_callback(lambda _: employee.release())
@@ -57,7 +92,7 @@ class LoginService:
         return task
 
     async def execute(self, req: LoginRequest, provider: Provider, control: LoginControl):
-        """调用者持有加号锁。批量登录也可在自己的队列中复用。"""
+        """调用者持有对应的登录名额。批量登录也可在自己的队列中复用。"""
         name = req.name
         bind = req.proxy_id and provider.bind_before_login
         previous = self.actions.get_proxy(name) if bind else None
@@ -103,36 +138,56 @@ class LoginService:
         self.pool.set_login_status(name, result.verified)
         return result
 
+    @asynccontextmanager
+    async def _slot(self, req, provider, control):
+        if self.phone_queue and req.site == "doubao" and provider.key == "phone":
+            slots = self.phone_queue.slots
+            if slots.limit and slots.active >= slots.limit:
+                control.stage("排队中，等待空闲的手机号登录窗口", "pending")
+            async with slots:
+                yield
+            return
+        if self.semaphore.locked():
+            control.stage("排队中：前面还有 " + (self.holder["what"] or "其他加号任务"), "pending")
+        async with self.semaphore:
+            self.holder["what"] = f"{req.name} 加号"
+            try:
+                yield
+            finally:
+                self.holder["what"] = ""
+
     async def run(self, req: LoginRequest, provider: Provider, *, employee=None):
         name = req.name
         job = self.jobs[name]
         trace = QrDiagnostics() if req.site == "doubao" and provider.key == "qr" else None
+
+        phone = None
+        if req.site == "doubao" and provider.key == "phone":
+            phone = PhoneDiagnostics(req.phone, employee.proxy_id if employee else req.proxy_id,
+                                     employee=bool(employee), relogin=job["kind"] == "relogin", attempt=job["job_id"])
 
         def update(**fields):
             # Do not accept late browser callbacks after the terminal record.
             if "finished_at" in job:
                 return
             job.update({k: v for k, v in fields.items() if k != "qr_request_failed"})
-            if job["status"] == "running":
+            if phone:
+                phone.observe(fields)
+            if trace and job["status"] == "running":
                 return trace.observe(job, fields)
 
         if trace:
             trace.observe(job, {})
-        control = LoginControl(update if trace else job.update)
+        control = LoginControl(update if trace or phone else job.update)
+        control.phone_trace = phone
         self.controls[name] = control
         try:
-            if self.semaphore.locked():
-                control.stage("排队中：前面还有 " + (self.holder["what"] or "其他加号任务"), "pending")
-            async with self.semaphore:
-                self.holder["what"] = f"{name} 加号"
-                try:
-                    control.stage("准备登录环境", "initializing")
-                    if employee:
-                        result = await employee.execute(req, provider, control, self.actions)
-                    else:
-                        result = await self.execute(req, provider, control)
-                finally:
-                    self.holder["what"] = ""
+            async with self._slot(req, provider, control):
+                control.stage("准备登录环境", "initializing")
+                if employee:
+                    result = await employee.execute(req, provider, control, self.actions)
+                else:
+                    result = await self.execute(req, provider, control)
             job.update(status="success", phase="success", verified=result.verified)
         except asyncio.CancelledError:
             job.update(status="cancelled", phase="cancelled")
@@ -141,6 +196,10 @@ class LoginService:
             job.update(status="cancelled", phase="cancelled")
         except LoginTimeout as exc:
             job.update(status="failed", phase="timeout", error=str(exc))
+        except DuplicateLogin as exc:
+            # 沿用终态契约。没有创建新账号，也不能把原账号标为刚刚通过验证。
+            job.update(status="failed", phase="duplicate", error=str(exc),
+                       duplicate_account_nos=exc.account_nos)
         except Exception as exc:
             message = redact_error(exc)
             for secret in (req.password, req.totp, req.cookies, req.phone):
@@ -156,6 +215,8 @@ class LoginService:
             job.update(cancellable=False, stage="", finished_at=time.time())
             if trace:
                 trace.observe(job, {})
+            if phone:
+                phone.finish(job)
             if self.controls.get(name) is control:
                 self.controls.pop(name)
             self._finish(name, job, asyncio.current_task())

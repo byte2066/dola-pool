@@ -12,6 +12,7 @@ from test_doubao import _pool, _run
 from test_doubao_delegated_binding import STARTED, FINISHED, generic_receipts
 from test_doubao_fast_route import FIRST, CAPABILITY, PLAIN, fake
 from test_doubao_general_confirmation import Flow, OFFER, bound_video, offline, run
+from test_doubao_public_dplus import admin, api, upstream, wait_recovery
 from test_doubao_receipts import attached
 from test_doubao_threads import FAST, bot, chain, parent, recover
 
@@ -76,53 +77,53 @@ def test_initial_throttle_does_not_retry_or_disappear_on_login(tmp_path, monkeyp
     assert pool.egress_throttle_remaining("db1") > 0
 
 
-def test_repeated_submit_rejection_still_paused_after_one_hour_and_restart(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reason", ["710022004", "710022002", "HTTP 429", "当前服务访问频繁", "rate limited"])
+def test_explicit_throttle_ends_at_configured_reset_even_after_restart(tmp_path, monkeypatch, reason):
+    from datetime import datetime, timezone
     b, pool = _pool(tmp_path, monkeypatch, dola=(), doubao=("db1",))
-    now = [g.time.time()]
+    monkeypatch.setattr(g.config, "LIMIT_RESET_TZ", "Asia/Shanghai")
+    monkeypatch.setattr(g.config, "LIMIT_RESET_HOUR", 5)
+    monkeypatch.setattr(g.config, "THROTTLE_ACCOUNT_COOLDOWN_SECONDS", 0)
+    reset = datetime(2026, 12, 25, 21, tzinfo=timezone.utc).timestamp()
+    now = [reset - 14 * 3600]
     monkeypatch.setattr(b.time, "time", lambda: now[0])
-    monkeypatch.setattr(g.config, "THROTTLE_ACCOUNT_COOLDOWN_SECONDS", 1800)
-    monkeypatch.setattr(g.config, "THROTTLE_ACCOUNT_COOLDOWN_MAX_SECONDS", 28800)
-    reason = str(g._submit_throttle("710022004"))
-    assert pool.note_account_throttle("db1", reason) == 1800
-    now[0] += 45 * 60
+    assert pool.note_account_throttle("db1", reason) == 14 * 3600
+    now[0] += 3600
     pool = b.BrowserPool(accounts_dir=pool.accounts_dir, db_path=g.config.POOL_DB_PATH)
-    assert pool.note_account_throttle("db1", reason) == 7200
-    now[0] += 68 * 60
     pool._persist_probe("db1", {"ok": True, "status": "ok", "reason": "豆包登录有效"})
     assert pool.list_accounts()[0]["group"] in pool.BLOCKED_GROUPS
-    pool._generate_effective = lambda *a, **kw: pytest.fail("连续拒绝后的暂停期内不应再提交")
+    pool._generate_effective = lambda *a, **kw: pytest.fail("暂停期内不应再提交")
     result = _run(pool.test_generate("db1", "p", "9:16", 10, FAST))
     assert not result["ok"] and "上游限流" in result["error"] and not pool.used_today("db1")
-    assert pool.note_account_throttle("db1", reason) == 52 * 60
-    assert pool._meta("db1")["throttle_streak"] == 2
-    now[0] += 53 * 60
-    assert pool.list_accounts()[0]["group"] not in pool.BLOCKED_GROUPS
-    for _ in range(3):
-        assert pool.note_account_throttle("db1", reason) == 28800
-        with pytest.raises(ValueError, match="冷却"):
-            pool.recover_account("db1", "abnormal")
-        now[0] += 28801
-        assert pool.list_accounts()[0]["throttle_review"]
+    assert pool.note_account_throttle("db1", reason) == 13 * 3600
+    assert pool._meta("db1")["throttle_streak"] == 1
+    with pytest.raises(ValueError, match="上游限流"):
         pool.recover_account("db1", "abnormal")
-    now[0] += g.config.THROTTLE_ACCOUNT_STREAK_RESET_SECONDS
-    assert pool.note_account_throttle("db1", reason) == 1800
+    now[0] = reset - 1
+    pool._mark_abnormal("db1", "晚到的短时错误", seconds=15)
+    assert pool._meta("db1")["abnormal_until"] == reset
+    now[0] = reset - .1
+    assert not pool.available
+    now[0] = reset
+    assert pool.available
+    assert pool.note_account_throttle("db1", reason) == 86400
+    pool.reset_daily_quotas(scheduled=True)
+    assert not pool.available  # 定时器稍晚执行，不能解除新一天刚写入的限流
 
 
-@pytest.mark.parametrize("name,first,second,expected", [
-    ("db1", "710022004", "710022004", 3000),
-    ("db1", "HTTP 429", "710022004", 2000),
-    ("db1", "710022004", "710022002", 2000),
-    ("db1", "710022004", "17100220040", 2000),
-    ("acc1", "710022004", "710022004", 2000),
+@pytest.mark.parametrize("name,reason", [
+    ("db1", "服务繁忙，请稍后重试"),
+    ("db1", "17100220040"),
+    ("acc1", "710022004"),
 ])
-def test_extra_backoff_requires_consecutive_doubao_rejections(tmp_path, monkeypatch, name, first, second, expected):
+def test_non_throttle_or_dola_keeps_short_backoff(tmp_path, monkeypatch, name, reason):
     b, pool = _pool(tmp_path, monkeypatch)
     now = g.time.time()
     monkeypatch.setattr(g.config, "THROTTLE_ACCOUNT_COOLDOWN_SECONDS", 1000)
     monkeypatch.setattr(g.config, "THROTTLE_ACCOUNT_COOLDOWN_MAX_SECONDS", 3000)
-    assert pool.note_account_throttle(name, first) == 1000
+    assert pool.note_account_throttle(name, reason) == 1000
     monkeypatch.setattr(b.time, "time", lambda: now + 1100)
-    assert pool.note_account_throttle(name, second) == expected
+    assert pool.note_account_throttle(name, reason) == 2000
 
 
 def test_classify_rejection_and_notification():
@@ -225,6 +226,109 @@ def test_recovery_checks_late_handoff_read_only(tmp_path, monkeypatch):
     assert result["local_path"] and not dp.replies and not dp.submits
 
 
+def creator_and_chat(promise, question="确认后我再开始生成视频。"):
+    offer = bot(4, "模型：Seedance 2.0 Fast，时长：11 秒，比例：9:16。"
+                   "剧情：护士说明她已付清费用离开；女孩道谢。" + question,
+                agent="Agent-Creation", ai_creation_res_code="710082041", is_creation_clarifying="1")
+    echo = dict(bot(7, "确认生成", agent=""), user_type=1, create_time="1798304819")
+    plain = bot(8, promise, agent="豆包", agent_intention="seed_main")
+    refs = attached("ref0", "ref1", "ref2", "ref3")
+    return chain(refs, offer), chain(refs, offer, echo, plain)
+
+
+def test_creator_handoff_public_recovery_is_atomic(api, monkeypatch):
+    api.pool.set_source("db1", "cookie")
+    api.pool.set_source("db2", "cookie")
+    monkeypatch.setattr(g.config, "DOUBAO_FAST_DPLUS", False)
+    monkeypatch.setattr(g.config, "RECOVER_TIMEOUT_SECONDS", 60)
+    monkeypatch.setattr(g.config, "RECOVER_INTERVAL_SECONDS", 1)
+    dp = upstream(monkeypatch, direct=True)
+    offer, chat = creator_and_chat("收到，马上按确认好的规格生成。")
+    chat["messages"][-2]["create_time"] = str(int(g.time.time()))
+    dp.mains = [offer, offer, chat, chat, chat, chain(*chat["messages"], bound_video())]
+    original = api.store.update_chat_attempt
+    states = []
+
+    def observe(*args, **kw):
+        original(*args, **kw)
+        if kw.get("status") == "failed":
+            states.append(api.store.get(args[0])["recover_state"])
+
+    monkeypatch.setattr(api.store, "update_chat_attempt", observe)
+    row = _run(wait_recovery(api))
+    assert states == ["watching"] and row["status"] == "completed" and row["recover_state"] == "recovered"
+    assert dp.submits == len(dp.replies) == len(dp.downloaded) == 1
+
+
+@pytest.mark.parametrize("restored", [False, True])
+@pytest.mark.parametrize("question", ["确认后我再开始生成视频。", "需要我现在帮你生成这个视频吗？"])
+def test_creator_then_plain_recovers_late_video_without_resubmitting(tmp_path, monkeypatch, restored, question):
+    offer, chat = creator_and_chat("收到，马上按确认好的规格生成。视频生成需要一点时间，做好之后发给你。", question)
+    dp = Flow([offer, offer, chat, chat, chat], [])
+    monkeypatch.setattr(g.config, "DOUBAO_HANDOFF_SECONDS", 90)
+    monkeypatch.setattr(g, "time", SimpleNamespace(time=lambda: 1798304826., sleep=lambda _: None))
+    with pytest.raises(g.DoubaoHandoffTimeout):
+        run(dp, tmp_path, monkeypatch)
+    watch = g.doubao_threads.Delegation()
+    watch.confirmed = restored
+    waiting = recover(dp, tmp_path, monkeypatch, delegation=watch, reference_count=4)
+    assert not waiting["final"] and waiting["status"] == "pending"
+    dp.mains = [chain(*chat["messages"], bound_video())]
+    result = recover(dp, tmp_path, monkeypatch, delegation=watch, reference_count=4)
+    assert result["local_path"] and result["doubao_receipt"]["binding"] == "verified"
+    assert dp.submits == 1 and dp.replies == ["确认生成"] and len(dp.downloaded) == 1
+
+
+@pytest.mark.parametrize("restored", [False, True])
+@pytest.mark.parametrize("question", ["确认后我再开始生成视频。", "需要我现在帮你生成这个视频吗？"])
+def test_creator_handoff_timeout_is_not_a_tool_failure(tmp_path, monkeypatch, restored, question):
+    _, chat = creator_and_chat("收到，现在按确认好的方案发起生成。生成完成后会给到你视频结果，请稍等。", question)
+    dp = Flow([chat], [])
+    monkeypatch.setattr(g.config, "DOUBAO_HANDOFF_SECONDS", 90)
+    monkeypatch.setattr(g, "time", SimpleNamespace(time=lambda: 1798304910., sleep=lambda _: None))
+    watch = g.doubao_threads.Delegation()
+    watch.confirmed = restored
+    result = recover(dp, tmp_path, monkeypatch, delegation=watch)
+    assert result["final"] and result["status"] == "acceptance_unconfirmed"
+    assert "护士" not in result["detail"] and "视频工具" in result["detail"]
+    assert not dp.submits and not dp.replies
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_creator_handoff_stops_without_quoting_script(tmp_path, monkeypatch, resume):
+    from test_auto_recover import FakePool, _server
+
+    _, chat = creator_and_chat("收到，马上按确认好的规格生成。")
+    dp = Flow([chat], [])
+    pool = FakePool([])
+    server = _server(tmp_path, monkeypatch, pool)
+    monkeypatch.setattr(g, "_site", lambda: dp)
+    monkeypatch.setattr(pool, "fetch_conversation_video",
+                        lambda account, conv, **kw: g.fetch_conversation_video(tmp_path/"state", conv, **kw))
+    monkeypatch.setattr(g.config, "DOUBAO_HANDOFF_SECONDS", 90)
+    monkeypatch.setattr(g, "time", SimpleNamespace(time=lambda: 1798304910., sleep=lambda _: None))
+    attempt = dict(account="acc1", conversation_id="conv1", doubao_receipt={"agent": "Agent-Creation"})
+    server.store.update("video_t1", model=FAST, execution_mode="chat", attempt_history=json.dumps([attempt]),
+                        error="确认回复被普通对话接走", recover_state="" if resume else "watching",
+                        recover_until=server.time.time() + 600)
+    if resume:
+        _run(server._resume_pure_conversation(server.store.get("video_t1")))
+    else:
+        _run(server._recover_loop("video_t1"))
+    row = server.store.get("video_t1")
+    assert row["status"] == "failed" and receipts.failure_stage(row) == "acceptance_unconfirmed"
+    assert "视频工具" in row["error"] and "最终状态" not in row["error"] and "护士" not in row["error"]
+    assert not pool.claimed and not dp.replies and not dp.submits
+
+
+def test_creator_handoff_does_not_hide_refusal(tmp_path, monkeypatch):
+    _, chat = creator_and_chat("内容审核不通过，无法生成视频，请更换输入内容。")
+    monkeypatch.setattr(g, "time", SimpleNamespace(time=lambda: 1798304826., sleep=lambda _: None))
+    dp = Flow([chat], [])
+    result = recover(dp, tmp_path, monkeypatch)
+    assert result["final"] and result["status"] == "failed" and not dp.replies
+
+
 @pytest.mark.parametrize("case", ["new_task", "new_reply", "parallel_tool"])
 def test_changed_or_incomplete_failure_is_not_final(tmp_path, monkeypatch, case):
     def failure(key):
@@ -315,6 +419,8 @@ def test_fast_failure_stages_are_scoped_and_do_not_change_status(tmp_path, monke
     attempt = dict(account="acc1", conversation_id="conv1", doubao_receipt={"agent": "普通助手"})
     assert query(model=FAST, execution_mode="chat", error="视频创作智能体未接管",
                  attempt_history=json.dumps([attempt])) == "acceptance_unconfirmed"
+    attempt["doubao_receipt"] = {"agent": "Agent-Creation", "confirmed": True}
+    assert query(error="确认回复被普通对话接走", attempt_history=json.dumps([attempt])) == "acceptance_unconfirmed"
     assert query(recover_state="watching") == "recovering"
     assert query(recover_state="gave_up", conversation_id="other") is None
     assert query(error="【提交受限】", failure_code="710022004") == "rate_limited"
@@ -420,3 +526,67 @@ def test_earlier_rate_limit_frame_survives_later_message_on_confirmation(tmp_pat
     assert e.value.reply_throttled and not e.value.allow_account_retry
     assert upstream_error.failure_fields(e.value)["failure_code"] == "710022004"
     assert dp.submits == 1 and confirmations == ["conv1"] and "secret" not in str(e.value)
+
+
+def test_mini_throttled_offer_does_not_confirm_or_switch(tmp_path, monkeypatch):
+    from test_doubao_general_confirmation import mini_offer
+    _, pool = _pool(tmp_path, monkeypatch, dola=())
+    model = "doubao-seedance-2.0-mini"
+    dp = Flow([mini_offer(ai_creation_res_code="710022002")], [])
+
+    async def generate(name, *args, **kwargs):
+        return run(dp, tmp_path, monkeypatch, model=model, duration=6, count=3)
+
+    pool._generate_effective = generate
+    with pytest.raises(TimeoutError, match="710022002"):
+        _run(pool.generate_video("山", "9:16", 6, model))
+    assert dp.submits == 1 and not dp.replies
+    assert pool._meta("db1")["abnormal_until"] == pool.next_quota_reset_at()
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+@pytest.mark.parametrize("code", ["710022002", "429", ""])
+def test_clarification_preserves_throttle_without_leaking_it_in_timeout(tmp_path, monkeypatch, fixed, code):
+    _, pool = _pool(tmp_path, monkeypatch, dola=())
+    monkeypatch.setattr(g.config, "THROTTLE_ACCOUNT_COOLDOWN_SECONDS", 0)
+    monkeypatch.setattr(g.config, "EGRESS_THROTTLE_SECONDS", 0)
+    calls = []
+
+    def reject(*args, **kwargs):
+        calls.append(kwargs["stage"])
+        raise g._reply_failure(code, limited=True)
+
+    async def generate(name, *args, **kwargs):
+        receipt = SimpleNamespace(trial={}, report={})
+        g._confirm_clarification(None, None, {}, {}, "conv1", {}, receipt, 2, lambda *a, **kw: True)
+
+    monkeypatch.setattr(g, "_post_reply", reject)
+    pool._generate_effective = generate
+    if fixed:
+        result = _run(pool.test_generate("db1", "山", "9:16", 10, FAST))
+        assert result["recoverable"] and "仅查询原会话" in result["error"]
+    else:
+        with pytest.raises(g.DoubaoReadTimeout, match="仅查询原会话"):
+            _run(pool.generate_video("山", "9:16", 10, FAST))
+    assert calls == ["补充确认"]
+    assert pool._meta("db1")["abnormal_until"] == pool.next_quota_reset_at()
+    assert (code or "rate limited") in pool._meta("db1")["abnormal_reason"]
+
+
+def test_work_throttle_one_minute_before_reset_does_not_add_slider_cooldown(tmp_path, monkeypatch):
+    b, pool = _pool(tmp_path, monkeypatch, dola=(), doubao=("db1",))
+    monkeypatch.setattr(g.config, "EGRESS_THROTTLE_SECONDS", 0)
+    reset = pool.next_quota_reset_at()
+    now = [reset - 60]
+    monkeypatch.setattr(b.time, "time", lambda: now[0])
+
+    async def reject(*args, **kwargs):
+        raise b.RiskControlError("工作模式提交被限流（HTTP 429），请稍后重试")
+
+    pool._generate_effective = reject
+    with pytest.raises(RuntimeError, match="429"):
+        _run(pool.generate_video("山", "9:16", 10, FAST, max_attempts=1, execution_mode="work"))
+    assert pool._meta("db1")["abnormal_until"] == reset
+    assert not pool._meta("db1")["cooldown_until"]
+    now[0] = reset
+    assert pool.available and not pool._recently_failed("db1")

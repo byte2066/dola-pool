@@ -44,6 +44,47 @@ const document = {
     assert result.returncode == 0, result.stderr
 
 
+def test_dashboard_estimates_quota_per_site_before_pagination_and_on_refresh():
+    _run_list_script(r"""
+for(const id of ['statCards','poolGroups','perAccount','chart','groupBar','accountPoints']){
+  elements['#'+id]={querySelectorAll:()=>[]};
+}
+const doubao={site:'doubao',group:'满额',scheduling:true,limit:3,remaining:3};
+const excluded=[{scheduling:false},{duplicate_of:'owner'},{cooling:true},{group:'冷却'},
+  {group:'异常'},{group:'风控'},{group:'待激活'},{group:'生成中',rate_limited:true},
+  {group:'生成中',quota_blocked:true}].map(fields=>({...doubao,...fields}));
+const stats={per_day:[],total_remaining:0,remaining_points:999,available_accounts:2,
+  per_account:[...excluded,{...doubao,remaining:1},{...doubao,limit:6,remaining:5}]};
+api=async path=>{assert.equal(path,'/api/admin/stats');return stats;};
+const text=id=>q('#'+id).innerHTML.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ');
+(async()=>{
+  await loadDash();
+  assert.match(text('statCards'),/预计剩余额度 豆包 6 条/);
+  assert.match(text('poolGroups'),/豆包预计剩余 6 条/);
+  assert.doesNotMatch(text('statCards')+text('poolGroups'),/点|999/);
+  stats.per_account=[...excluded,{...doubao,remaining:0,group:'冷却'}];
+  await loadDash();
+  assert.match(text('statCards'),/豆包 0 条/);
+  const dola={site:'dola',scheduling:true,group:'半额',remaining:3,limit:4};
+  stats.per_account=[...Array(51).fill(doubao),dola,{...dola,remaining:4,credit_balance:3}];
+  await loadDash();
+  assert.match(text('statCards'),/豆包 153 条 Dola 6 点/);
+  for(const id of ['poolGroups','accountPoints']){
+    if(id==='accountPoints')renderGroupBar({accounts:stats.per_account});
+    assert.match(text(id),/豆包预计剩余 153 条/);
+    assert.match(text(id),/Dola 剩余 6 点 按 2 点\/条约 2 条/);
+  }
+  stats.per_account=[dola];
+  await loadDash();
+  assert.match(text('statCards'),/预计剩余额度 Dola 3 点/);
+  assert.doesNotMatch(text('statCards'),/豆包/);
+  stats.per_account=[];
+  await loadDash();
+  assert.match(text('statCards'),/预计剩余额度 —/);
+})().catch(e=>{console.error(e);process.exit(1)});
+""")
+
+
 def test_dashboard_trend_handles_empty_days_and_preserves_both_counts():
     _run_list_script(r"""
 const week = Array.from({length:7}, (_,i)=>({day:'12-'+(20+i),completed:0,failed:0}));
@@ -294,12 +335,12 @@ api=async url=>{
 
 def test_account_list_keeps_pending_actions_and_limits_cross_page_selection():
     _run_list_script(r"""
-for(const id of ['accountCount','accountRows','accountsPager','accountSortName','accountSortTime',
+for(const id of ['accountCount','accountRows','accountsPager','accountSortName','accountSortTime','accountSortRate',
                  'accountSortSmall','groupBar','accountPoints','batchCaption','batchScope','selAll']){
   elements['#'+id]={children:[]};
 }
 const accounts=Array.from({length:51},(_,i)=>({
-  name:'user'+i,group:i?'满额':'异常',created_at:i+1,remaining:2,limit:4,
+  name:'user'+i,account_no:51-i,group:i?'满额':'异常',created_at:i+1,remaining:2,limit:4,
   site:'doubao',login_ok:1,scheduling:true
 }));
 const first=accounts[0];
@@ -315,6 +356,9 @@ assert.equal(accountRows.length,51);
 assert.match(q('#accountRows').innerHTML,/retryAddJob/);
 assert.doesNotMatch(q('#accountRows').innerHTML,/deleteAddJob|deleteSelectedAccounts|exportAccountCookies/);
 const pending=accountDetailContent(accountRows[0]);
+assert.doesNotMatch(pending,/account-no/);
+assert.match(accountRow(first),/>#51<\/span>user0/);
+assert.match(accountDetailContent(first),/>#51<\/span>user0/);
 assert.match(pending,/&lt;失败原因&gt;/);
 assert.match(pending,/deleteAddJob/);
 selPage();
@@ -336,6 +380,71 @@ for(const part of ['测试浏览器','重复登录','rotateIp','备注&lt;正文
 setSearch('accounts','找不到的账号');
 assert.equal(selAccounts.size,0);
 assert.equal(q('#selAll').disabled,true);
+setGroupFilter('all');
+setSearch('accounts','#5');
+assert.deepEqual(filteredNames,['user46']);
+setSearch('accounts','');
+sortAccounts('number');
+assert.equal(filteredAccounts[0].account_no,1);
+sortAccounts('number');
+assert.equal(filteredAccounts[0].account_no,51);
+accountSnapshot.j.jobs={'13800000000':{kind:'add',method:'phone',label:'手机号登录',status:'failed',
+  phase:'duplicate',duplicate_account_nos:[51],error:'该豆包账号已入池，本次未新增'}};
+setSearch('accounts','13800000000');
+assert.deepEqual(filteredNames,[first.name]);
+assert.equal(accountRows.length,2);
+const existing=accountRows[0];
+assert.match(accountDetailContent(existing),/账号名不代表绑定号码/);
+for(const html of [accountRow(existing),accountDetailContent(existing)]){
+  assert.match(html,/登录身份匹配/);
+  assert.match(html,/已入池/);
+  assert.match(html,/#51/);
+  assert.doesNotMatch(html,/加号失败|retryLogin|deleteAddJob|查看截图/);
+}
+setSearch('accounts','无关名称');
+assert.equal(accountRows.length,0);
+setSearch('accounts','#51');
+assert.deepEqual(filteredNames,[first.name]);
+assert.equal(accountRows.length,1);
+""")
+
+
+def test_employee_addition_log_pages_searches_and_ignores_stale_responses():
+    _run_list_script((ROOT / "web/employee.js").read_text(encoding="utf-8") + r"""
+for(const id of ['additionRows','additionPage','additionQuery','additionPrev','additionNext','additionLog form']){
+  elements['#'+id]={value:''};
+}
+showDlg=html=>{assert.match(html,/员工新增日志/);dialogEpoch++;};
+const pending=[];
+api=url=>new Promise(resolve=>pending.push({url,resolve}));
+const row={account_no:8,employee_name:'李<一>',current_employee:'小李',original_name:'样例号',
+  current_name:null,created_at:1700000000,backfilled:1};
+const respond=async(index,data)=>{
+  pending[index].resolve(data);
+  await Promise.resolve();
+};
+(async()=>{
+  EmployeePanel.additions();
+  const rows=q('#additionRows'),next=q('#additionNext'),input=q('#additionQuery');
+  await respond(0,{additions:[row],has_more:true});
+  for(const s of ['#8','李&lt;一&gt;','小李','样例号','账号已删除','历史补录',fmt(row.created_at)]){
+    assert.ok(rows.innerHTML.includes(s),s);
+  }
+  assert.equal(next.disabled,false);
+  next.onclick();
+  assert.match(pending[1].url,/offset=50/);
+  input.value='#54';
+  input.oninput();
+  q('#additionLog form').onsubmit({preventDefault(){}});
+  assert.match(pending[2].url,/search=%2354.*offset=0/);
+  await respond(2,{additions:[],has_more:false});
+  await respond(1,{additions:[row],has_more:false});
+  assert.match(rows.innerHTML,/没有匹配/);
+  input.value='';
+  input.oninput();
+  await respond(3,{additions:[],has_more:false});
+  assert.match(rows.innerHTML,/暂无员工新增账号/);
+})().catch(e=>{console.error(e);process.exit(1)});
 """)
 
 
@@ -673,3 +782,43 @@ def test_browser_assistant_reply_reaches_task_callback():
 def test_confirmed_costs(model, duration, cost):
     import config
     assert config.credit_cost(model, duration) == cost
+
+
+def test_account_generation_sort_empty_history_filters_and_stale_response():
+    _run_list_script(r"""
+const none={name:'none',generation_stats:{total:0,completed:0,failed:0,success_rate:null}};
+const poor={name:'low',generation_stats:{total:3,completed:0,failed:3,success_rate:0}};
+const good={name:'A&B',generation_stats:{total:4,completed:3,failed:1,success_rate:75}};
+for(const dir of ['asc','desc']){
+  const rows=[none,poor,good].sort((x,y)=>compareAccounts(x,y,{key:'rate',dir}));
+  assert.deepEqual(rows,dir==='asc'?[poor,good,none]:[good,poor,none]);
+}
+assert.match(generationCell(none),/暂无记录/);
+assert.match(generationCell(poor),/>0%<.*[\s\S]*失败 3/);
+assert.match(generationCell(good),/成功 3/);
+assert.match(generationCell(good),/A&amp;B/);
+assert.match(generationSection(good),/查看明细/);
+const calls=[],renders=[];
+api=url=>new Promise(resolve=>calls.push({url,resolve}));
+syncListDetail=()=>renders.push(generationSection(good));
+listDetail={kind:'accounts',id:good.name};
+(async()=>{
+  const first=loadGenerationPage(2,'failed','image');
+  assert.equal(calls[0].url,'/api/admin/accounts/A%26B/generations?limit=10&offset=10&status=failed&task_type=image');
+  const second=loadGenerationPage();
+  calls[1].resolve({records:[{id:'test_1',model:'<b>',attempt:2,status:'failed',error:'<原因>'}],has_more:true});
+  await second;
+  assert.match(renders.at(-1),/&lt;原因&gt;/);
+  assert.match(renders.at(-1),/下一页/);
+  assert.match(renders.at(-1),/测试生成/);
+  const count=renders.length;
+  calls[0].resolve({records:[]});
+  await first;
+  assert.equal(renders.length,count);
+  const third=loadGenerationPage();
+  listDetail=null;
+  calls[2].resolve({records:[]});
+  await third;
+  assert.equal(renders.length,count+1);
+})().catch(e=>{console.error(e);process.exit(1)});
+""")

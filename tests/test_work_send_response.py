@@ -162,3 +162,13 @@ def test_doubao_button_click_without_request_is_not_mistaken_for_submission(monk
     with pytest.raises(agent.PreSubmissionParametersError, match='尚未提交生成'):
         _run(item.send(PROMPT))
     assert page.clicks == 1 and not item.sent and not item.went_out()
+
+
+@pytest.mark.parametrize("status,code", [(200, 710022004), (200, "429"), (429, 1234)])
+def test_doubao_work_limit_survives_json_response(monkeypatch, status, code):
+    agent, item, _ = send_session(monkeypatch)
+    item.site = agent.sites.DOUBAO
+    _run(item.read_send_response(Response(status, {"code": code})))
+    expected = "HTTP 429" if status == 429 or code == "429" else str(code)
+    with pytest.raises(agent.RiskControlError, match=expected):
+        item.raise_if_send_failed()

@@ -43,7 +43,7 @@ def test_cookie_first_probe_uses_selected_proxy(tmp_path, monkeypatch, proxy_id)
     from dola_pool.identity import cookie_login
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(config, "COOKIE_RUNTIME", "pure")
-    monkeypatch.setattr(cookie_login, "browser_backend_available", lambda: (False, "test"))
+    monkeypatch.setattr(cookie_login, "browser_backend_available", lambda: pytest.fail("豆包入池不应启动 Node 探测"))
     events = []
     monkeypatch.setattr(selection, "bind_selected_proxy", lambda n, p, **kwargs: events.append(("bind", n, p)))
     expected_proxy = "http://chosen:8080" if proxy_id else "http://default:8080"

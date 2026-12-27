@@ -141,7 +141,7 @@ async def doubao_qr(req, control, actions):
 
 
 async def doubao_phone(req, control, actions):
-    control.stage("正在打开豆包官网")
+    control.stage("正在准备豆包登录线路")
     cookies = await actions.phone(req.name, req.phone, control)
     return await _save_doubao(req, control, actions, cookies)
 

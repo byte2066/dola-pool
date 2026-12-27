@@ -455,6 +455,8 @@ class _WorkSession:
         elif status == 429:
             self.send_response_error = RiskControlError(
                 f"{self.account} 工作模式提交被限流（HTTP 429），请稍后重试")
+            if self.site == sites.DOUBAO:
+                return  # 错误响应体的通用业务码不能覆盖明确的 HTTP 限流。
         elif 400 <= status < 500:
             self.send_response_error = PreSubmissionParametersError(
                 f"{self.account} 工作模式提交被拒绝（HTTP {status}），未建立会话")
@@ -467,6 +469,14 @@ class _WorkSession:
         if not isinstance(data, dict):
             return
         code = data.get("code")
+        if self.site == sites.DOUBAO:
+            from dola_pool.generation.doubao_gen import throttle_signal
+            signal = (throttle_signal(data.get("error_code"), data.get("error_msg"))
+                      or throttle_signal(code, data.get("msg") or data.get("message")))
+            if signal:
+                detail = "HTTP 429" if signal == "429" else signal
+                self.send_response_error = RiskControlError(f"{self.account} 工作模式提交被限流（{detail}）")
+                return
         if isinstance(code, bool) or not isinstance(code, (int, str)) or not re.fullmatch(r"\d{1,12}", str(code)):
             return
         code = int(code)

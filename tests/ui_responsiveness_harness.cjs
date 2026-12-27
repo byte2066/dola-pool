@@ -58,6 +58,12 @@ const reply = (index,data,status=200) => requests[index].resolve({ok:status===20
   assert(node('#dlgBox').innerHTML.includes('disabled'));
   assert.equal(execute("addSite+':'+addMode"),'doubao:phone');
   assert.match(node('#dlgBox').innerHTML,/id="f_phoneTerms" checked/);
+  ctx.PhoneIntake={};
+  const addPhone=execute('loginForms.phone.beforeName()');
+  assert.match(addPhone,/class="btn phone-batch-action"[^>]*PhoneIntake\.open[\s\S]*批量添加手机号[\s\S]*每批最多 32 个/);
+  assert(addPhone.indexOf('phone-batch-action')<addPhone.indexOf('id="f_phone"'));
+  assert(!execute('loginForms.phone.beforeName(true)').includes('phone-batch-action'));
+  delete ctx.PhoneIntake;
   execute("setAddSite('dola')");
   node('#f_email').value='still-typing@example.test';
   reply(4,{default_proxy:'http://example.invalid:7890',proxies:[{id:'p1',name:'Proxy one',enabled:true}]});await loading;

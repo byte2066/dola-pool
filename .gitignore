@@ -4,6 +4,7 @@
 *.pem
 *.pfx
 /qr_diagnostics/
+/phone_diagnostics/
 /data/
 cookies.txt
 *.log

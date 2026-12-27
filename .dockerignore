@@ -17,6 +17,7 @@ refs/
 thumbs/
 debug/
 qr_diagnostics/
+phone_diagnostics/
 *.pem
 *.pfx
 *.env

@@ -271,13 +271,21 @@ def test_initial_limit_without_conversation_counts_as_route_evidence():
     assert receipts.route_rank(healthy, 2, multi=True) < receipts.route_rank({}, 0, multi=True)
 
 
-def test_repeat_limit_expires_into_review_not_auto_dispatch(tmp_path, monkeypatch):
+def _legacy_review(pool, name, now):
+    """旧版连续三次 710022004 后，已进入待人工复核的存量账号。"""
+    pool._conn.execute(
+        "UPDATE accounts_meta SET throttle_streak=3, throttle_last=?, abnormal_until=?, "
+        "abnormal_reason='上游限流 710022004 上游拒绝提交' WHERE name=?",
+        (now, now + 28800, name))
+    pool._conn.commit()
+
+
+def test_existing_manual_review_survives_upgrade(tmp_path, monkeypatch):
     b, pool = _pool(tmp_path, monkeypatch, dola=(), doubao=("db1",))
     now = [gen.time.time()]
     monkeypatch.setattr(b.time, "time", lambda: now[0])
-    for delay in (1800, 7200, 28800):
-        assert pool.note_account_throttle("db1", "710022004") == delay
-        now[0] += delay + 1
+    _legacy_review(pool, "db1", now[0])
+    now[0] += 28801
     pool = b.BrowserPool(accounts_dir=pool.accounts_dir, db_path=gen.config.POOL_DB_PATH)
     pool._persist_probe("db1", {"ok": True, "status": "ok", "reason": "豆包登录有效"})
     pool.set_preferred("db1")
@@ -303,8 +311,8 @@ def test_pending_throttle_review_survives_other_failures(tmp_path, monkeypatch):
     b, pool = _pool(tmp_path, monkeypatch, dola=(), doubao=("db1",))
     now = [gen.time.time()]
     monkeypatch.setattr(b.time, "time", lambda: now[0])
-    for _ in range(3):
-        now[0] += 1 + pool.note_account_throttle("db1", "710022004")
+    _legacy_review(pool, "db1", now[0])
+    now[0] += 28801
     now[0] += gen.config.THROTTLE_ACCOUNT_STREAK_RESET_SECONDS + 1
     now[0] += 1 + pool.note_account_throttle("db1", "HTTP 429")
     pool._mark_abnormal("db1", "后续异常")
@@ -320,7 +328,9 @@ def test_same_user_cannot_reset_pause_by_changing_preferred_entry(tmp_path, monk
     _doubao_login(pool, "db2", "123456789101112", "b" * 32)
     now = [gen.time.time()]
     monkeypatch.setattr(b.time, "time", lambda: now[0])
-    for name, other, delay in [("db1", "db2", 1800), ("db2", "db1", 7200), ("db1", "db2", 28800)]:
+    now[0] = pool.next_quota_reset_at() - 60
+    for name, other in [("db1", "db2"), ("db2", "db1"), ("db1", "db2")]:
+        delay = 60
         assert pool.note_account_throttle(name, "710022004") == delay
         pool.set_preferred(other)
         rows = {a["name"]: a for a in pool.list_accounts()}
@@ -329,10 +339,10 @@ def test_same_user_cannot_reset_pause_by_changing_preferred_entry(tmp_path, monk
         assert pool.note_account_throttle(other, "710022004") == delay
         result = _run(pool.test_generate(other, "分镜", "9:16", 11, FAST))
         assert not result["ok"] and "限流" in result["error"]
-        now[0] += delay + 1
-    assert all(a["throttle_review"] for a in pool.list_accounts() if a["name"] != "db3")
-    pool.recover_account("db2", "abnormal")
-    assert not any(a["throttle_review"] for a in pool.list_accounts())
+        now[0] += delay
+        rows = {a["name"]: a for a in pool.list_accounts()}
+        assert pool._schedulable(rows[other]) and not rows[other]["throttle_review"]
+        now[0] += 86400 - delay
 
 
 def test_old_twin_success_cannot_release_newer_review(tmp_path, monkeypatch):
@@ -342,8 +352,6 @@ def test_old_twin_success_cannot_release_newer_review(tmp_path, monkeypatch):
     _doubao_login(pool, "db2", "123456789101112", "b" * 32)
     now = [gen.time.time()]
     monkeypatch.setattr(b.time, "time", lambda: now[0])
-    for _ in range(2):
-        now[0] += pool.note_account_throttle("db1", "710022004") + 1
     calls = []
 
     async def generate(*args, **kw):
@@ -351,7 +359,8 @@ def test_old_twin_success_cannot_release_newer_review(tmp_path, monkeypatch):
         if len(calls) == 1:
             # B 已在生成，A 的拒绝先返回，B 的旧视频在暂停到期后才到达。
             now[0] += 1
-            now[0] += 1 + pool.note_account_throttle("db1", "710022004")
+            _legacy_review(pool, "db1", now[0])
+            now[0] += 28801
         return dict(delivery="link", video_url="https://example.invalid/test.mp4")
 
     pool._generate_effective = generate

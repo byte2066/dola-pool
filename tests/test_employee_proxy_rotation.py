@@ -123,3 +123,70 @@ def test_concurrent_reservations_balance_then_rotate_in_commit_order(nodes):
     assert [row[0] for row in assigned] == [ids[0], ids[2], ids[3]] + ids * 2
     with pytest.raises(ValueError, match="暂无可用"):
         proxies.reserve_employee_proxy("overflow", "alice")
+
+
+def test_timeout_swap_prefers_empty_node_over_next_partially_used_node(nodes):
+    a, b, c = nodes(3)
+    proxies.set_account_proxy("existing", b, site="doubao")
+    previous = proxies.reserve_employee_proxy("one", "alice")
+    assert previous[0] == a
+    assert proxies.reserve_employee_proxy("one", "alice", replace=previous) == (c, previous[1])
+    assert proxies.reserve_employee_proxy("two", "bob")[0] == a
+
+
+def test_timeout_swap_honors_owner_token_and_duplicate_endpoints(nodes):
+    a, b, c, d = nodes(4)
+    proxies.update_proxy(b, port=9000)  # 与 A 重复
+    proxies.update_proxy(c, auto_assign=False)
+    node, token = proxies.reserve_employee_proxy("one", "alice")
+    assert node == a
+    for owner, old in (("other", (a, token)), ("alice", (a, "wrong")), ("alice", (b, token))):
+        with pytest.raises(ValueError, match="预留已变化"):
+            proxies.reserve_employee_proxy("one", owner, replace=old)
+        assert proxies.get_account_proxy("one")["id"] == a
+    assert proxies.reserve_employee_proxy("one", "alice", replace=(a, token)) == (d, token)
+    assert proxies.get_account_proxy("one")["id"] == d
+    proxies.release_reservation("one", token)
+    assert proxies.get_account_proxy("one") is None
+    assert proxies.reserve_employee_proxy("next", "bob")[0] == a
+
+
+def test_timeout_swap_concurrent_last_slot(nodes, monkeypatch):
+    a, b, c = nodes(3)
+    monkeypatch.setattr(config, "DOUBAO_PROXY_ACCOUNT_LIMIT", 1)
+    bindings = {name: proxies.reserve_employee_proxy(name, "alice") for name in ("x", "y")}
+    # 不让另一名申请者拿到刚被释放的旧节点。
+    proxies.update_proxy(a, auto_assign=False)
+    proxies.update_proxy(b, auto_assign=False)
+    barrier = threading.Barrier(2)
+
+    def swap(name):
+        barrier.wait(timeout=5)
+        try:
+            return proxies.reserve_employee_proxy(name, "alice", replace=bindings[name])[0]
+        except ValueError as exc:
+            assert "暂无其他可用代理" in str(exc)
+            return None
+
+    with ThreadPoolExecutor(2) as executor:
+        results = list(executor.map(swap, bindings))
+    assert results.count(c) == results.count(None) == 1
+    for name, result in zip(bindings, results):
+        assert proxies.get_account_proxy(name)["id"] == (result or bindings[name][0])
+        proxies.release_reservation(name, bindings[name][1])
+    assert all(p["reserved_count"] == 0 for p in proxies.list_proxies())
+
+
+def test_timeout_swap_rollback_and_late_cancel(nodes):
+    a, b = nodes(2)
+    previous = proxies.reserve_employee_proxy("one", "alice")
+    with sqlite3.connect(proxies.DB_PATH) as db:
+        db.execute("""CREATE TRIGGER fail_swap BEFORE UPDATE ON employee_proxy_cursor
+                      BEGIN SELECT RAISE(ABORT, 'cursor failure'); END""")
+    with pytest.raises(sqlite3.IntegrityError):
+        proxies.reserve_employee_proxy("one", "alice", replace=previous)
+    assert proxies.get_account_proxy("one")["id"] == a
+    proxies.release_reservation("one", previous[1])
+    with pytest.raises(ValueError, match="预留已变化"):
+        proxies.reserve_employee_proxy("one", "alice", replace=previous)
+    assert proxies.get_account_proxy("one") is None

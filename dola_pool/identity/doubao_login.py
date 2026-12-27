@@ -5,7 +5,7 @@ import hashlib
 import inspect
 import os
 import re
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
 from pathlib import Path
 
@@ -94,6 +94,10 @@ class DoubaoLoginError(RuntimeError):
     """仅向面板返回固定提示，避免暴露浏览器请求内容。"""
 
 
+class ProxyOpenTimeout(DoubaoLoginError):
+    """仅代表走代理打开首页时的首响超时，不包含短信请求或后续页面操作。"""
+
+
 class WindowClosed(DoubaoLoginError, LoginCancelled):
     pass
 
@@ -122,7 +126,8 @@ async def _open_login(page, stage, *, via_proxy: bool):
                 ) from None
             if (isinstance(exc, TimeoutError) or getattr(exc, "name", None) == "TimeoutError"
                     or "ERR_TIMED_OUT" in detail or "ERR_CONNECTION_TIMED_OUT" in detail):
-                raise DoubaoLoginError(
+                error = ProxyOpenTimeout if via_proxy else DoubaoLoginError
+                raise error(
                     f"{route}等待豆包首页响应超时（上限 {FIRST_RESPONSE_SECONDS} 秒）。{suggestion}"
                 ) from None
             if "ERR_NAME_NOT_RESOLVED" in detail:
@@ -131,6 +136,8 @@ async def _open_login(page, stage, *, via_proxy: bool):
                 raise DoubaoLoginError(f"{route}与豆包建立 HTTPS 安全连接失败。{suggestion}") from None
             raise
     if response and response.status >= 400:
+        if via_proxy and response.status == 504:
+            raise ProxyOpenTimeout(f"代理等待豆包首页超时（HTTP 504）。{suggestion}")
         if response.status == 407:
             raise DoubaoLoginError("代理认证失败，请检查代理凭据或出口 IP 白名单")
         raise DoubaoLoginError(f"豆包登录页返回 HTTP {response.status}。{suggestion}")
@@ -157,7 +164,7 @@ async def _try_login_dialog(page, *, click_login: bool, prefer_qr: bool = True):
             if not await _safe_visible(button):
                 return False
             await button.click(timeout=3000)
-            # 按钮可能先于页面事件绑定出现。点击后要确认弹窗确实可见（慢代理需留足渲染时间）。
+            # 首屏的登录入口可能先于事件绑定出现。短信流程只重查入口，不重试发码按钮。
             await page.locator('[data-testid="login_content"]:visible').first.wait_for(
                 state="visible", timeout=8000
             )
@@ -491,9 +498,45 @@ async def doubao_login_flow(name: str, stage, *, on_qr=None, refresh_requested=N
                                      invalidate_qr=invalidate_qr)
 
 
+async def _limit_login_media(context, page, *, phone: bool):
+    if phone and hasattr(context, "new_cdp_session"):
+        # 整页 route 会关闭 HTTP 缓存，并让数百个脚本、样式和接口逐个等待 Python 放行。
+        # 在 Chromium 端按资源类型筛选，只把音视频交给 Python，不按文件名猜测。
+        try:
+            session = await context.new_cdp_session(page)
+
+            async def abort_media(event):
+                try:
+                    await session.send("Fetch.failRequest", {
+                        "requestId": event["requestId"], "errorReason": "Failed",
+                    })
+                except Exception:
+                    pass  # 导航或窗口关闭时，原请求可能已被取消。
+
+            session.on("Fetch.requestPaused", abort_media)
+            await session.send("Fetch.enable", {"patterns": [{"resourceType": "Media"}]})
+            return
+        except Exception as exc:
+            if _is_closed_error(exc):
+                raise
+            # 旧内核不支持此命令时沿用原有的媒体过滤。
+    await _route_login_media(page)
+
+
+async def _route_login_media(page):
+    """沿用扫码入口的逐请求过滤。整页路由也会禁用 HTTP 缓存。"""
+    if hasattr(page, "route"):
+        async def _abort_media(route):
+            if route.request.resource_type == "media":
+                await route.abort()
+            else:
+                await route.fallback()
+        await page.route("**/*", _abort_media)
+
+
 @asynccontextmanager
-async def doubao_page(name: str, stage, *, method: str, on_page=None, relogin=False):
-    """复用独立窗口和代理，仅扫码登录监听二维码。浏览器错误不透传给面板。"""
+async def doubao_page(name: str, stage, *, method: str, on_page=None, relogin=False, window_timeout=None):
+    """登录监听器可返回异步清理函数，在关闭独立浏览器前执行。"""
     if not relogin and (Path("accounts") / name).exists():
         raise DoubaoLoginError("账号资料目录已存在，请使用新的账号名")
     failure = "无法获取豆包登录代理，请检查账号代理配置和可用节点"
@@ -508,23 +551,24 @@ async def doubao_page(name: str, stage, *, method: str, on_page=None, relogin=Fa
                 window_kwargs["headless"] = use_headless()
         except (TypeError, ValueError):
             pass
-        async with login_window(DOUBAO, proxy, **window_kwargs) as context:
+        phone = method == "手机号"
+        if phone:
+            stage("正在启动豆包登录浏览器")
+        async with login_window(DOUBAO, proxy, **window_kwargs) as context, AsyncExitStack() as cleanup:
             page = await context.new_page()
+            await _limit_login_media(context, page, phone=phone)
+            if phone:
+                stage("正在打开豆包官网")
             if on_page:
-                on_page(page)
-            if hasattr(page, "route"):
-                async def _abort_media(route):
-                    if route.request.resource_type == "media":
-                        await route.abort()
-                    else:
-                        # 保留上下文已有的路由规则（包括离线测试的本地响应）。
-                        await route.fallback()
-                await page.route("**/*", _abort_media)
+                detach = on_page(page)
+                if detach:
+                    cleanup.push_async_exit(detach)
             failure = "无法加载豆包登录页，请检查服务主机的网络和代理"
             await _open_login(page, stage, via_proxy=bool(proxy))
             failure = f"豆包{method}登录页面发生变化或通信中断，请重新添加"
             try:
-                async with asyncio.timeout(LOGIN_SECONDS):
+                async with window_timeout or asyncio.timeout(None) as limit:
+                    limit.reschedule(asyncio.get_running_loop().time() + LOGIN_SECONDS)
                     yield context, page
             except TimeoutError:
                 raise LoginTimeout(f"豆包{method}等待超时，请重新添加") from None

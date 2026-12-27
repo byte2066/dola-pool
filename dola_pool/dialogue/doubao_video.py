@@ -31,11 +31,11 @@ def is_confirmation(text: str) -> bool:
 
 
 def is_paid_request(text: str, buttons: list[dict] | None = None) -> bool:
-    if any(b.get("scene") == DOWNGRADE_SCENE for b in buttons or []):
+    """沿用上游豆包的按钮和付费额度追问规则，受理通知不再确认。"""
+    if any(str((b or {}).get("scene")) == DOWNGRADE_SCENE for b in buttons or []):
         return True
     value = re.sub(r"[\s*]+", "", text or "")
-    return "付费额度" in value and ("是否" in value or is_confirmation(value)
-                                  or bool(re.search(r"确认|继续.{0,6}[？?]", value)))
+    return "付费额度" in value and "是否" in value and "将消耗付费额度，并" not in value
 
 
 def awaiting_confirmation(text: str, buttons: list[dict] | None = None) -> bool:
@@ -94,6 +94,14 @@ def _reference_sections_match(text: str, count: int) -> bool:
     if not headers:
         body = "".join(lines)
         ordered = re.search(r"按(?:照)?(?:原图)?上传顺序(?:使用|绑定|采用)(?:全部|所有)(?:原始?)?(?:参考图|图像|图片|图)", body)
+        # 仅展开独立的全范围声明。保留其余图号供下游检查重复、漏图和乱序。
+        if (2 <= count <= 9 and re.search(
+                rf"按(?:照)?上传顺序(?:使用|绑定|采用)全部{count}张(?:原)?参考图(?=$|[，,。；;])", body)):
+            span = rf"[-•]?(?:参考图)?使用顺序[：:]图1至图{count}逐图对应原分镜[。]?"
+            for i, line in enumerate(lines):
+                if re.fullmatch(span, line):
+                    lines[i] = "".join(f"图{n}" for n in range(1, count + 1))
+            body = "".join(lines)
         return _references_match(body, count, all_declared=bool(ordered))
     if len(headers) != 1:
         return False
@@ -139,18 +147,11 @@ def _offer_ratio_matches(text: str, ratio: str, *, optional=False) -> bool:
     return True
 
 
-def offer_requires_payment(text: str) -> bool:
-    # 「视频生成消耗较高」是普通确认提示，不能由此授权支付或使用付费额度。
-    return bool(re.search(
-        r"付费|支付|收费|扣费|费用|充值|会员|订阅|积分|额度|余额|扣款|扣除|扣点|付钱|"
-        r"加收|另收|收取|需付|付款|付出|价款|价格|计费|服务费|开通|购买|"
-        r"[零〇一二两三四五六七八九十百千万亿半]+(?:元|块钱|点数|金币|代币)|"
-        r"[¥￥$€£]|人民币|RMB|CNY|USD|(?:消耗|需扣|扣减|花费|扣取|扣).{0,12}(?:元|币|点|块)|"
-        r"\d(?:元|块钱|点数|个?\w{0,4}币)", text, re.I))
-
-
 _IMAGE_CHANGE = r"(?:增删|更换|替换|联网搜图)"
 _NEGATION = r"(?:不(?:会|再|要)?|未(?:曾)?|并未|没有|禁止|严禁)"
+_NO_MODEL_CHANGE = re.compile(
+    r"(^|[（(，,、。；;：:])(?:我|本次|全程)?(?:绝不|不会|不|禁止|严禁)"
+    r"(?:使用其他模型|切换模型|更换(?:其他)?模型|降级|降档)(?=$|[）)，,、。；;！!✅])")
 _NO_CHANGE = re.compile(
     rf"(^|[（(，,、。；;：:]){_NEGATION}"
     rf"(?:更换其他模型|{_IMAGE_CHANGE}(?:[、或和及/／]{_IMAGE_CHANGE})*"
@@ -165,7 +166,7 @@ _NO_TEXT_SWITCH = re.compile(
 )
 
 
-def offer_constraints(text: str) -> str:
+def offer_constraints(text: str, *, check_model=False) -> str:
     """先保留清单的分句边界，避免去除空白时把否定承诺和下一行粘在一起。"""
     clauses = []
     for line in re.split(r"\r?\n|[ \t]+[-•][ \t]+(?=严格|保持|锁定|参数|时长|比例|画幅|模型)", text):
@@ -175,13 +176,15 @@ def offer_constraints(text: str) -> str:
             # 软换行可能拆开“不得不”。双重否定的后半句不能单独当成否定承诺。
             if clauses and clauses[-1].endswith(("不得", "不能", "并非", "不是", "无法", "没有办法")):
                 compact = clauses.pop() + compact
+            if check_model:
+                compact = _NO_MODEL_CHANGE.sub(r"\1", compact)
             clause = _NO_CHANGE.sub(r"\1", compact)
             clauses.append(_NO_TEXT_SWITCH.sub(r"\1", clause))
     # 剩余的换行仍按普通空白处理，保证拆行的“转为 / 纯文字生成”也能被拦截。
     return "".join(clauses)
 
 
-def _consistent_offer(text, *, duration, ratio, attachments, checklist=False, check_cost=True):
+def _consistent_offer(text, *, duration, ratio, attachments, checklist=False):
     """通用任务提案和普通助手转述的执行参数都要核对，拒绝附加条件。"""
     clean = re.sub(r"[\s*]+", "", text)
     constraints = re.sub(r"(^|[，,。；;])不再优化、补充提示词(?=$|[，,。；;！!]|正在渲染)", r"\1", offer_constraints(text))
@@ -190,7 +193,7 @@ def _consistent_offer(text, *, duration, ratio, attachments, checklist=False, ch
         r"(^|[。；;！!])(?:如果|若)(?:后续)?(?:生成)?(?:校验发现)?无法(?:同时)?绑定"
         rf"全部{attachments}张(?:原)?参考图[，,](?:我会|将|请)?(?:立刻|立即)?停止"
         r"(?:并(?:向你)?说明)?(?=$|[。；;！!])", r"\1", constraints)
-    if (ratio not in _RATIOS or (check_cost and offer_requires_payment(clean))
+    if (ratio not in _RATIOS
             or re.search(r"text[_-]?to[_-]?video|文生视频|文字生成视频|改为文字|改成文字", constraints, re.I)
             or re.search(r"授权|降档|降级|补充|重新上传|"
                          r"更换|替换|增删|切换|改用|其他模型|备选|无法|不能|不支持|生成视频(?:提示词|脚本)", constraints)
@@ -233,30 +236,124 @@ def matches_plain_handoff(message, *, duration, ratio, attachments):
             and _consistent_offer(text, duration=duration, ratio=ratio, attachments=attachments))
 
 
-def check_direct_confirmation(message, *, duration, ratio):
-    """直提已携带创作参数。仅检查明确冲突和额外操作，不要求回话复述请求。"""
+# 独立交易的操作请求不能借用视频确认。生成费用和用量不参与这项判断。
+_SEPARATE_TRANSACTION = re.compile(
+    r"(?:请(?:你|您)?(?:确认)?|是否(?:确认)?|需要?|额外|自动|确认(?:即|后|代表|操作))"
+    r"(?:将|会|先|同时|一并|立即|再|自动|额外|同意|为[你您我]){0,3}"
+    r"(?:(?:(?:向|给|通过)[^，,。；;！？!?]{1,8})?(?:转账|汇款|转款|打款)|开通|订阅|购买|续费|续订)|"
+    r"(?:转账|汇款|转款|打款)[^。；;！？!?]{0,16}确认即执行|"
+    r"(?:转给|转入|转到|汇入|汇至|划入).{0,8}(?:平台|商户|收款方|账户|账号|钱包)|"
+    r"(?:请|是否|需要?|确认|同意|允许|开启|开通|启用|申请|必须|先|将)[^，,。；;！？!?]{0,12}"
+    r"(?:充值|自动扣(?:款|费)|代扣|自动续费|免密支付)|"
+    r"(?:^|[。；;！？!?，,：:])(?:开通会员|购买套餐|订阅会员|启用免密支付)(?:并|后|以|即可|[。；;！？!?，,]|$)|"
+    r"(?:确认(?:生成)?(?:后|即|同时|即表示)?|是否|请|必须|同意)(?:先|同时|立即|同意|再){0,2}"
+    r"(?:支付|付款|缴纳)(?:人民币|¥|￥)?[0-9一二三四五六七八九十百千万两.]+(?:元|块|人民币)|"
+    r"充值(?:人民币|¥|￥)?[0-9一二三四五六七八九十百千万两.]+元?(?:后|再|并|以|即可|才能|[。；;！？!?，,]|$)|"
+    r"(?:充值|自动扣款|代扣|免密支付)(?:后(?:即可|才能)?|即可|才能|以)(?:开始|继续|生成|使用)|"
+    r"(?:将|请确认|确认后).{0,8}从(?:你的)?(?:钱包|账户|银行卡)划?扣")
+
+
+def requests_separate_transaction(text: str) -> bool:
+    # 仅移除完整的无充值声明，不丢掉句后附加的交易指令。
+    text = re.sub(r"(^|[。；;！？!?，,])(?:不需要|无需)充值(?:即可生成(?:视频)?)?(?=[。；;！？!?，,]|$)", r"\1", text)
+    return bool(_SEPARATE_TRANSACTION.search(text))
+
+
+def extra_consent(text: str) -> bool:
+    """生成确认不能兼作服务协议、隐私授权或独立交易的确认。"""
+    return requests_separate_transaction(text) or bool(re.search(
+        r"协议|条款|隐私政策|隐私声明|授权|请同意|"
+        r"(?:确认|同意|接受|签署|承诺|遵守).{0,16}(?:有权|拥有|许可|合法|素材来源|责任|声明|权益)", text))
+
+
+def _model_change(text: str) -> bool:
+    # 仅消去边界明确的独立承诺，后面附带的降级、替代或双重否定仍须拦截。
+    clean = offer_constraints(text, check_model=True)
+    return bool(re.search(r"降级|降档|使用其他模型|切换模型|更换其他模型|"
+                          r"(?:替换|更换|切换|改用|换用)(?:为|成|至|到)?(?:其他|另一个|别的|新的)?模型", clean))
+
+
+_DIRECT_EXTRA_ACTION = re.compile(
+    r"重新上传|请确认角色|"
+    r"确认(?:生成)?(?:即|后|就|则|同时|意味着|视为).{0,8}(?:同意|接受|允许|承诺)|"
+    r"(?:同意|接受|承诺|遵守).{0,16}使用|"
+    r"(?:请|需|先).{0,6}(?:扫码|扫描二维码)|(?:扫码|扫描二维码)(?:后|即可?|以)?(?:继续|确认|生成|开始|付款|验证)")
+
+
+def direct_confirmation_guard(message):
+    """仅描述阻断原因。剧情金额、道具和常规用量说明本身不构成交易。"""
+    for key, kind in (("payment_block", "payment_card"), ("consent_block", "consent_card"),
+                      ("buttons", "interactive")):
+        if message[key]:
+            return kind
+    return confirmation_text_guard(message["text"])
+
+
+def confirmation_text_guard(text):
+    text = re.sub(r"[\s*]+", "", text)
+    if requests_separate_transaction(text):
+        return "transaction"
+    if re.search(r"验证身份|身份验证|验证码|完成验证|实名认证|人脸核验|身份核验", text):
+        return "identity"
+    if extra_consent(text) or re.search(r"使用权|商用权", text):
+        return "consent"
+    if _DIRECT_EXTRA_ACTION.search(text):
+        return "other_action"
+    if not re.search(r"生成|制作视频|出片|视频参数|创作参数", text):
+        return "not_generation"
+    return ""
+
+
+def combined_action_guard(message, *, auth, paid):
+    """素材卡的标准授权声明与生成额度各有独立开关，两者都不覆盖附带的其他请求。"""
     text = re.sub(r"[\s*]+", "", message["text"])
-    if (not re.search(r"生成|制作视频|出片|视频参数|创作参数", text)
-            or message["buttons"] or message["payment_block"] or message["consent_block"]
-            or offer_requires_payment(re.sub(r"收费(?=亭|窗口|台|站|员)", "", text))
-            or re.search(r"授权|验证身份|身份验证|验证码|重新上传|请确认角色|使用权|商用权|划扣|款项|转账|汇款|"
-                         r"确认.{0,12}(?:有权|拥有|许可|合法|素材来源)|"
-                         r"(?:同意|接受|承诺|遵守).{0,16}(?:协议|条款|责任|声明|权益|使用)", text)):
-        raise UpstreamReplyError("创作权限未确认", "生成问题还涉及其他操作，未代为确认",
+    if requests_separate_transaction(text):
+        return "transaction"
+    if not (auth or paid):
+        return ""
+    guard = confirmation_text_guard(text)
+    if guard == "identity":
+        return guard
+    if auth:
+        if message["payment_block"]:
+            return "payment_card"
+        if re.search(r"协议|条款|隐私政策|隐私声明", text):
+            return "consent"
+        if re.search(r"扫码|扫描二维码|重新上传|请确认角色", text):
+            return "other_action"
+    if paid:
+        if message["consent_block"]:
+            return "consent_card"
+        if guard in ("consent", "other_action"):
+            return guard
+    return ""
+
+
+def check_direct_confirmation(message, *, model, duration, ratio, on_block=None):
+    """直提已携带创作参数。仅检查明确冲突和额外操作，不要求回话复述请求。"""
+    guard = direct_confirmation_guard(message)
+    if guard:
+        if on_block:
+            on_block(guard)
+        block = {"payment_card": "支付卡", "consent_card": "授权卡", "interactive": "交互按钮",
+                 "transaction": "独立交易", "identity": "身份验证", "consent": "额外授权",
+                 "not_generation": "非生成事项"}.get(guard, "其他操作")
+        raise UpstreamReplyError("创作权限未确认", f"生成问题包含{block}，未代为确认",
                                  generation_started=False, allow_account_retry=False)
-    if (not fast_ability_matches(message["chat_ability"], duration, ratio, assistant_reply=True)
+    text = re.sub(r"[\s*]+", "", message["text"])
+    other = MINI if model == FAST_ABILITY else FAST
+    if (message["usage_model"] == other or any(t["model"] == other for t in message["tools"])
+            or not _ability_matches(message["chat_ability"], model, duration, ratio, assistant_reply=True)
             or (ratio in _RATIOS and not _offer_ratio_matches(text, ratio, optional=True))
-            or conflicting_specs(text) or re.search(r"(?<!不)(?:使用其他模型|切换模型|更换其他模型)", text)
+            or conflicting_specs(text, model=model)
+            or _model_change(message["text"])
             or any(int(n) != duration for n in re.findall(r"改(?:为|成)(\d+)秒", text))):
-        raise UpstreamReplyError("参数不符", "上游返回的创作参数与 Fast 请求不符，未确认",
+        raise UpstreamReplyError("参数不符", "上游返回的创作参数与原请求不符，未确认",
                                  generation_started=False, allow_account_retry=False)
 
 
-def sensitive_preflight(text: str, *, check_cost=True) -> bool:
-    """保留授权、验证和停止信号。D+ v3 不按费用文字拦截。"""
-    if check_cost and re.search(r"扣减|扣取|扣除|余额|消耗.{0,8}(?:次|秒)|开通|购买|续费|续订|缴费|付费|自动扣",
-                                re.sub(r"[\s*]+", "", text)):
-        return True
+def sensitive_preflight(text: str) -> bool:
+    """保留授权、验证和停止信号。"""
     return bool(re.search(
         r"同意|承诺|许可|权益|条款|协议|规范|声明|肖像|侵权|权利|合规|保证|知悉|承担|"
         r"确认.{0,10}(?:有权|拥有|合法|素材来源|使用权)|授权|接受|"
@@ -267,14 +364,15 @@ def sensitive_preflight(text: str, *, check_cost=True) -> bool:
 
 
 _WAIT_ESTIMATE = re.compile(
-    r"(?:[，,。！!？?；;]|\n)\s*预计(?:需要)?等待\s*\d{1,4}\s*(?:秒|分钟)[。！!]?\s*$")
+    r"(?:[，,。！!？?；;]|\n)\s*预计(?:需要)?等待\s*\d{1,4}\s*(?:秒|分钟)(?=[，,。；;！!]|$)")
 
 
-def conflicting_specs(text):
+def conflicting_specs(text, *, model=FAST_ABILITY):
     """非终态文字只处理已明确的冲突，不从尚未到齐的字段推断缺失。"""
     clean = re.sub(r"[\s*]+", "", text)
     # 中文和 K 都是 Unicode 单词字符。“4K超清”不能用 \b 判断结尾。
-    return bool(_MINI.search(text) or any(n != "720" for n in re.findall(r"(\d+)[pP]", clean))
+    return bool((model == FAST_ABILITY and _MINI.search(text))
+                or any(n != "720" for n in re.findall(r"(\d+)[pP]", clean))
                 or re.search(r"\d{3,}[xX×]\d{3,}|[248][kK](?![a-zA-Z0-9])|(?:降|升)至|(?:横屏|竖屏)改成", clean))
 
 
@@ -339,8 +437,7 @@ def checklist_issue(message, *, duration, ratio, attachments):
     for value in {text, params}:
         if not _reference_sections_match(value, attachments):
             return "方案文字中的图号、张数或逐图用途表与原图不符"
-        if not _consistent_offer(value, duration=duration, ratio=ratio, attachments=attachments,
-                                 checklist=True, check_cost=False):
+        if not _consistent_offer(value, duration=duration, ratio=ratio, attachments=attachments, checklist=True):
             return "模型、画幅、时长或执行条件不符"
     # 硬约束只能否决。图号对应的具体对象、道具描述和启动意图由首轮 AI 核对。
     return ""
@@ -368,7 +465,7 @@ def matches_creation_checklist(message, *, duration, ratio, attachments):
     return _consistent_offer(text, duration=duration, ratio=ratio, attachments=attachments)
 
 
-def matches_video_offer(message, *, duration, ratio, attachments, check_cost=True):
+def matches_video_offer(message, *, duration, ratio, attachments):
     """仅核对提案内容，来源与能力回显由各自入口校验。"""
     if (not message["finished"]
             or message["buttons"] or message["tools"] or message["resCode"] not in ("", "0")
@@ -384,7 +481,7 @@ def matches_video_offer(message, *, duration, ratio, attachments, check_cost=Tru
         return False
     if not re.search(r"seedance[_-]?v?2\.0[_-]?fast(?![a-z0-9])", clean, re.I):
         return False
-    return _consistent_offer(text, duration=duration, ratio=ratio, attachments=attachments, check_cost=check_cost)
+    return _consistent_offer(text, duration=duration, ratio=ratio, attachments=attachments)
 
 
 def check_handoff(message, *, model, duration, ratio, attachments, redirected, mismatch):
@@ -460,11 +557,15 @@ def ability_model(ability) -> str:
     return str((_ability_params(ability) or {}).get("model") or "")
 
 
-def fast_ability_matches(ability, duration, ratio, *, assistant_reply=False) -> bool:
+def _ability_matches(ability, model, duration, ratio, *, assistant_reply=False) -> bool:
     """普通跟进可以没有技能参数，但已有的回显不能与首发规格冲突。"""
     params = _ability_params(ability, assistant_reply=assistant_reply)
-    expected = {"model": FAST_ABILITY, "ratio": ratio, "duration": duration, "resolution": "720p"}
+    expected = {"model": model, "ratio": ratio, "duration": duration, "resolution": "720p"}
     return params is not None and all(str(params[k]) == str(v) for k, v in expected.items() if k in params)
+
+
+def fast_ability_matches(ability, duration, ratio, *, assistant_reply=False) -> bool:
+    return _ability_matches(ability, FAST_ABILITY, duration, ratio, assistant_reply=assistant_reply)
 
 
 def check_fast_request(message, *, auth, paid, confirmed):

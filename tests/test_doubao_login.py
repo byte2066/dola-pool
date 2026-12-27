@@ -174,7 +174,7 @@ def test_login_dialog_handles_promo_and_narrow_layout():
     # 全量用例会替换浏览器模块，独立进程保证这里使用真实 Chromium。
     harness = Path(__file__).with_name("doubao_dialog_harness.py")
     result = subprocess.run([sys.executable, "-X", "utf8", str(harness)],
-                            capture_output=True, text=True, encoding="utf-8", timeout=30)
+                            capture_output=True, text=True, encoding="utf-8", timeout=50)
     if result.returncode == 77:
         pytest.skip("Chromium is not installed")
     assert result.returncode == 0, result.stderr

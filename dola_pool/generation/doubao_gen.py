@@ -4,7 +4,7 @@
 dola 那边的 30 秒拼接 / 时长吸附 / 额度点数一概不碰：
 
 1. 提交「生成视频：<提示词>，<N>s」+ chat_ability（模型/比例/时长）。豆包从文字里读时长。
-2. 豆包先回「请先确认参数……确认后我再开始生成视频」→ 核对时长、模型都对，回「确认生成」。
+2. 豆包追问是否开始生成时核对规格。带图 Fast 首轮创作追问明确确认原方案，其他场景按原流程回复。
 3. 免费额度用完时再问一次「今日视频生成免费额度已用完，本次将消耗付费额度。是否继续生成？」
    → DOUBAO_ALLOW_PAID 开着就再回「确认生成」，关着就判这个号今天额度用完、换号。
 4. 免费号请求会员模型（2.0 标准版 / 2.5）时回「当前无法使用 Seedance 2.5 模型……是否改用 Mini？」
@@ -38,7 +38,7 @@ from dola_pool.dialogue.doubao_video import (
 )
 from dola_pool.dialogue import dola_responder
 from dola_pool.dialogue.prompt_context import AI_REFERENCE_NOTE
-from dola_pool.generation import doubao_handoff, doubao_receipts, doubao_threads, request_audit, sites
+from dola_pool.generation import doubao_handoff, doubao_receipts, doubao_threads, request_audit, sites, video_trace
 from dola_pool.identity import doubao_account
 from dola_pool.network.account_transport import redact_error
 from dola_pool.dialogue.generation_errors import (
@@ -80,6 +80,48 @@ def _timed_request(stage, on_poll):
         elapsed = monotonic() - started
         if elapsed >= 15:
             _emit_note_text(on_poll, f"豆包：{stage}耗时 {elapsed:.1f} 秒")
+
+
+class DoubaoTransferEOF(PureApiError):
+    """首轮视频提交前的二进制上传断连。不能据此重复同一个素材 POST。"""
+
+
+def _upload_error(exc, index):
+    """仅落库步骤和错误类型。上传地址含对象键，申请和提交地址含查询参数。"""
+    from urllib.parse import urlsplit, parse_qs
+    from requests.exceptions import RequestException, SSLError
+
+    stage = "unknown"
+    request = exc.request if isinstance(exc, RequestException) else None
+    if request is None:
+        # 协议错误的正文可能是带授权参数的 JSON。仅识别本地协议封装生成的标签。
+        labels = {"prepare_upload": "prepare", "ApplyImageUpload": "apply",
+                  "TOS upload": "transfer", "CommitImageUpload": "commit"}
+        for prefix, label in labels.items():
+            if str(exc).startswith(prefix + " "):
+                stage = label
+                break
+    else:
+        try:
+            url = urlsplit(request.url or "")
+        except ValueError:
+            return PureApiError(f"参考图上传失败（第{index}张）: unknown InvalidURL")
+        action = parse_qs(url.query).get("Action", [""])[0]
+        if request.method == "POST" and url.path.startswith("/upload/v1/"):
+            stage = "transfer"
+        elif url.path == "/alice/resource/prepare_upload":
+            stage = "prepare"
+        elif action in ("ApplyImageUpload", "CommitImageUpload"):
+            stage = "apply" if action == "ApplyImageUpload" else "commit"
+    kind = type(exc).__name__
+    if isinstance(exc, SSLError) and "SSLEOFError(" in str(exc):
+        kind = "SSLError(SSLEOFError)"
+    error = DoubaoTransferEOF if stage == "transfer" and kind == "SSLError(SSLEOFError)" else PureApiError
+    failure = error(f"参考图上传失败（第{index}张）: {stage} {kind}")
+    if isinstance(failure, DoubaoTransferEOF):
+        from dola_pool.network.upload_probe import transfer_metadata
+        failure.storage_target = transfer_metadata(exc).get("target")
+    return failure
 
 
 class DoubaoQuotaError(PureApiError):
@@ -362,6 +404,7 @@ def _messages(chain: Any) -> list[dict]:
                                       or bool(finished_blocks) and all(finished_blocks))),
             # 哪个智能体回的：视频创作是 Agent-Creation（带 use_creation），普通对话是 seed_main
             "agent_intention": str(ext.get("agent_intention") or ""),
+            "input_skill": video_trace.input_skill(ext.get("input_skill")),
             "agent_name": str(ext.get("agent_name") or ""),
             "creation": bool(str(ext.get("use_creation") or "") == "1" or str(ext.get("has_video_gen") or "") == "1"
                              or str(ext.get("agent_name") or "") == "Agent-Creation"),
@@ -428,6 +471,10 @@ def _video_snapshot(dp, session, ctx, conversation_id, main, delegation):
         raise TimeoutError("原会话标识不符，只读复查，不重新提交")
     children = delegation.read(dp, session, ctx, conversation_id, main)
     groups = [_messages(source) for source in [main, *children]]
+    _remember_creator_acceptance(groups[0], delegation)
+    if delegation.receipt.direct_accepted:
+        delegation.execution_seen = True
+        delegation.confirmed = True
     msgs = [m for group in groups for m in group]
     _observe_video_receipts(delegation, msgs)
     vids = list(dict.fromkeys(v for m in msgs if m["bot"] for v in m["vids"]))
@@ -626,6 +673,57 @@ def plain_chat_reply(message: dict) -> bool:
                     or message.get("agent_intention") == "seed_main"))
 
 
+def _fast_confirmation_offer(text):
+    return wants_creation_confirmation(text) or looks_like_confirm_request(text)
+
+
+def _creator_exchange(msgs, delegation):
+    """只匹配主会话末轮的原方案、确认回显和后续回复。"""
+    if len(msgs) < 3 or delegation.active or delegation.receipt.trial:
+        return False
+    offer, echo, last = msgs[-3:]
+    return (offer["bot"] and offer["agent_name"] == "Agent-Creation" and _fast_confirmation_offer(offer["text"])
+            and echo["user_type"] == "1"
+            and echo["text"] in (CONFIRM_REPLY, doubao_handoff.creator_reply(delegation.receipt))
+            and offer["index"] < echo["index"] < last["index"]
+            and len({m["section"] for m in (offer, echo, last) if m["section"]}) <= 1
+            and all(m["thread_id"] in ("", "0") for m in (offer, echo, last)))
+
+
+def _remember_creator_acceptance(msgs, delegation):
+    """明确的受理回执可能只出现一轮。仅用于等待，不能作为工具、委派、绑定或成片凭据。"""
+    if not _creator_exchange(msgs, delegation):
+        return
+    offer, echo, last = msgs[-3:]
+    submitted = re.fullmatch(r"(?:本次)?视频生成已提交(?:[，,]请确认接收提醒)?[。！!]?", _compact(last["text"]))
+    if (last["bot"] and last["agent_name"] == "Agent-Creation" and last["finished"]
+            and offer["section"] and offer["section"] == echo["section"] == last["section"]
+            and not (last["buttons"] or last["payment_block"] or last["consent_block"] or last["vids"])
+            and not (wants_authorization(last) or reply_failure(last["text"]) or reference_failure(last["text"])
+                     or looks_like_quota_exhausted(last["text"]) or doubao_video.extra_consent(last["text"])
+                     or (not submitted and doubao_video.awaiting_confirmation(last["text"])))
+            and not looks_like_plan_unavailable(last["text"])
+            and (submitted or last["generating"]
+                 or any(t["status"] in (1, 2, 3, 4) for t in last["tools"]))):
+        delegation.receipt.direct_accepted = True
+        delegation.confirmed = True
+
+
+def _creator_handoff_at(dp, msgs, delegation):
+    """只读取回时从本轮确认回显计时，不能把首轮普通对话或已受理任务判成未接管。"""
+    if delegation.execution_seen or delegation.receipt.direct_accepted or not _creator_exchange(msgs, delegation):
+        return 0
+    echo, last = msgs[-2:]
+    if (last["bot"] and plain_chat_reply(last) and not last["buttons"] and not last["tools"]
+            and not last["payment_block"] and not last["consent_block"]
+            and not reply_failure(last["text"]) and not material_refusal(last["text"])
+            and not dp.looks_like_content_refusal(last["text"]) and not reference_failure(last["text"])
+            and not looks_like_quota_exhausted(last["text"]) and not looks_like_paid_prompt(last["text"])
+            and not any(m["bot"] and _creation_accepted(m) for m in msgs)):
+        return quota_message_time(echo["created_at"]) or quota_message_time(last["created_at"])
+    return 0
+
+
 def reference_failure(text: str) -> str:
     """A required image was rejected, unavailable, or explicitly dropped from creation."""
     if doubao_receipts.denies_originals(text):
@@ -660,12 +758,13 @@ def wants_creation_confirmation(text: str) -> bool:
 _REFUSES_VIDEO = r"(?:无法|不能|没办法|没法|不支持|暂不支持|没有).{0,16}(?:(?:生成|导出|发起|调用).{0,10}视频|视频.{0,6}(?:生成|执行能力))"
 
 
-def plain_skill_handoff_candidate(text: str) -> bool:
+def plain_skill_handoff_candidate(text: str, *, fast=False) -> bool:
     """普通助手在催促后仍自称无视频生成能力、且不含会员/付费限制时，可用「确认生成」触发 multi_agent 切入创作代理。"""
     value = _compact(text)
     if re.search(r"升级|开通|会员|付费|购买|套餐|充值|订阅", value):
         return False
-    return bool(re.search(_REFUSES_VIDEO, value) or dola_responder._CANT.search(value))
+    return bool(re.search(_REFUSES_VIDEO, value) or dola_responder._CANT.search(value)
+                or (fast and re.search(r"(?:无法|不能|没有|没法|没办法).{0,32}(?:调度|唤起|调用|触发|执行|渲染|出片)", value)))
 
 
 _OFFERS_LAUNCH = r"(?:要不要|是否|需要我|要我|你想|想要).{0,16}(?:出片|发起|开始生成|生成(?:这个|这条|该)?视频(?!提示词))"
@@ -691,8 +790,9 @@ def _fast_plain_reply(message, *, pushed, ratio, duration, attachments):
     text = message["text"]
     value = _compact(text)
     if (message["buttons"] or message["tools"] or message["resCode"] or message["usage_model"]
-            or doubao_video.offer_requires_payment(value)
-            or re.search(r"升级|套餐|授权|降档|降级", value)
+            or message["payment_block"] or message["consent_block"]
+            or looks_like_paid_prompt(text) or doubao_video.extra_consent(value)
+            or re.search(r"升级|套餐|降档|降级", value)
             or re.search(r"请(?:你|您)?(?:重新|补充|再次|先)?上传|缺少素材", value)):
         raise UpstreamReplyError("创作权限未确认", "普通助手未提供可核实的 Fast 创作回执，未确认或重提",
                                  generation_started=False, allow_account_retry=False)
@@ -706,8 +806,7 @@ def _fast_plain_reply(message, *, pushed, ratio, duration, attachments):
         return CONFIRM_REPLY
     if pushed:
         # 原会话中也有「已提交」的纯文字承诺。真正的工具、用量、委派及成片在外层优先处理。
-        if (plain_skill_handoff_candidate(text)
-                or re.search(r"(?:无法|不能|没有|没法|没办法).{0,32}(?:调度|唤起|调用|触发|执行|渲染|出片)", value)
+        if (plain_skill_handoff_candidate(text, fast=True)
                 or (doubao_video.FAST in doubao_video.stated_models(text)
                     and re.search(r"(?:已|现在|现已|直接).{0,12}提交.{0,18}(?:生成|渲染)", value))):
             return CONFIRM_REPLY
@@ -748,20 +847,29 @@ def _iter_raw_messages(chain: Any) -> list[dict]:
     return found
 
 
-def _uploaded_sequence(chain: Any) -> list[str]:
-    uris = []
+def _uploaded_sequence(chain: Any, *, include_missing=False) -> list[str]:
+    """只有主线程单条用户消息能证明原图集合；不同消息不能拼成一份完整提交。"""
+    batches = []
     for raw in _iter_raw_messages(chain):
-        if str(raw.get("user_type")) == "2":
+        if (str(raw.get("user_type")) != "1" or str(raw.get("thread_id") or "") not in ("", "0")
+                or not doubao_receipts.complete_message(raw)):
             continue
+        uris = []
         for block in raw.get("content_block") or []:
             if not isinstance(block, dict):
                 continue
             attachments = ((block.get("content") or {}).get("attachment_block") or {}).get("attachments") or []
             for att in attachments:
-                uri = str(((att or {}).get("image") or {}).get("uri") or "").strip()
-                if uri:
-                    uris.append(uri)
-    return uris
+                image = att.get("image") if isinstance(att, dict) else None
+                value = image.get("uri") if isinstance(image, dict) else None
+                uri = value.strip() if isinstance(value, str) else ""
+                uris.append(uri)
+        if uris:
+            batches.append(uris)
+    if len(batches) != 1:
+        # 仅记录疑似回显的条目数，显式保留证据不完整，不能退化为无回显。
+        return [""] * sum(map(len, batches)) if include_missing else []
+    return batches[0] if include_missing or all(batches[0]) else []
 
 
 def uploaded_reference_uris(chain: Any) -> set[str]:
@@ -784,7 +892,7 @@ _REVIEW_REASONS = {
     "generation": "纯文字视频生成方案通过核对",
     "awaiting_ai": "基础参数已核实，等待 AI 核对首轮方案",
     "authorization": "涉及素材授权或权益声明，需人工核对",
-    "payment": "包含独立交易操作，未代答",
+    "payment": "要求确认使用付费额度或涉及独立交易，未代答",
     "downgrade": "包含降档选项，未代答",
     "unknown_card": "无法核实按钮或非文字内容，未代答",
     "sensitive": "涉及验证或敏感信息，未代答",
@@ -869,6 +977,8 @@ def _remember_trial_blocks(receipt, msgs):
         proposal = doubao_plan.checklist_for_review(m, receipt.duration) if v3 else m
         text = proposal["text"]
         kind = doubao_plan.safety_kind(proposal) if v3 else ""
+        if not kind and looks_like_paid_prompt(m["text"], m["buttons"]):
+            kind = "payment"
         issue = ""
         if m["resCode"] in THROTTLE_CODES:
             trial["confirmation_block"] = "rate_limited"
@@ -881,8 +991,9 @@ def _remember_trial_blocks(receipt, msgs):
             trial.setdefault("confirmation_block", kind)
         elif kind and kind != "unknown_card":
             trial.setdefault("confirmation_block", "permission_or_payment")
-        elif (m["buttons"] or (not v3 and (doubao_video.offer_requires_payment(text)
-              or looks_like_paid_prompt(text, m["buttons"]) or (dplus and doubao_video.sensitive_preflight(text))))):
+        elif (m["buttons"] or m["payment_block"] or m["consent_block"]
+              or (not v3 and doubao_video.extra_consent(_compact(text)))
+              or (dplus and not v3 and doubao_video.sensitive_preflight(text))):
             trial.setdefault("confirmation_block", "permission_or_payment")
         elif (m["resCode"] not in ("", "0") and not preflight) or reply_failure(text) or material_refusal(text):
             trial.setdefault("confirmation_block", "refusal_or_error")
@@ -891,7 +1002,7 @@ def _remember_trial_blocks(receipt, msgs):
             trial.setdefault("confirmation_block", "execution_signal")
         elif kind == "unknown_card" and (m["finished"] or m["other_block"]):
             trial.setdefault("confirmation_block", "permission_or_payment")
-        elif (doubao_plan.conflicting_text(text, check_cost=not v3) or (v3 and doubao_video.conflicting_specs(text))
+        elif (doubao_plan.conflicting_text(text) or (v3 and doubao_video.conflicting_specs(text))
               or not doubao_plan.ability_matches(m["chat_ability"], trial["strategy"], receipt.duration, receipt.ratio)
               or confirm_mismatch(text, duration=receipt.duration, model_display=doubao_video.FAST, ratio=receipt.ratio)):
             trial.setdefault("confirmation_block", "conflict")
@@ -918,15 +1029,12 @@ def _remember_trial_blocks(receipt, msgs):
 def _report_receipt(watch, chain, msgs, vid="", on_poll=None):
     receipt = watch.receipt
     receipt.confirmed = watch.confirmed
-    echoed = _uploaded_sequence(chain)
-    if receipt.trial and echoed and receipt.upload_order:
-        receipt.trial["echo_count"] = len(echoed)
-        receipt.trial["echo_order"] = doubao_plan.reference_sequence(echoed, receipt.upload_order)
-        if receipt.trial["echo_order"] != "same" and not receipt.trial.get("intent_at"):
-            receipt.trial.setdefault("confirmation_block", "reference_conflict")
-    receipt.expect(set(echoed), 0)
+    # 子线程可重复主消息，不把它的用户附件拼入主会话，也不靠成片列表推断上传顺序。
+    primary = chain[0] if watch.active and isinstance(chain, list) and chain else chain
+    receipt.observe_echo(_uploaded_sequence(primary, include_missing=True))
     _remember_trial_blocks(receipt, msgs)
     report = receipt.observe(_iter_raw_messages(chain), msgs, watch.active, vid)
+    video_trace.snapshot("会话回执", msgs, report, creator_reply=doubao_handoff.creator_reply(receipt))
     _notify_receipt(receipt, on_poll)
     return report
 
@@ -1107,22 +1215,26 @@ def _hidden_resend(base, *, ability: dict | None, extra_ext: dict):
     return hook
 
 
+def throttle_signal(code, message):
+    """仅识别明确的上游限流，排除笼统的服务繁忙、稍后重试。"""
+    if str(code) in THROTTLE_CODES:
+        return str(code)
+    text = str(message or "").strip()
+    if match := re.search(r"(?<!\d)(71002200[24])(?!\d)|\bHTTP\s+(429)\b", text, re.I):
+        return match[1] or match[2]
+    # Dola 的 status=rate_limited 也用于余额不足的报价，不能单凭该状态停调。
+    if re.search(r"\b(?:rate limited|rate limit exceeded|too many requests)\b"
+                 r"|(?:请求|访问)(?:过于|太)?频繁|上游限流", text, re.I):
+        return "rate limited"
+
+
 def _submission_throttle(result):
     """只看上游错误字段。错误帧可能不带描述，也可能被后续帧覆盖。"""
-    def signal(code, message):
-        if str(code) in THROTTLE_CODES:
-            return str(code)
-        text = str(message or "").strip()
-        if match := re.search(r"(?<!\d)(71002200[24])(?!\d)|\bHTTP\s+(429)\b", text, re.I):
-            return match[1] or match[2]
-        if re.search(r"\b(?:rate limited|rate limit exceeded|too many requests)\b|(?:请求|访问)(?:过于|太)?频繁", text, re.I):
-            return "rate limited"
-
-    found = signal(getattr(result, "error_code", ""), getattr(result, "error", ""))
+    found = throttle_signal(getattr(result, "error_code", ""), getattr(result, "error", ""))
     for event in getattr(result, "events", None) or []:
         data = event.get("data") if isinstance(event, dict) else None
         if isinstance(data, dict) and found not in THROTTLE_CODES:
-            found = signal(data.get("error_code"), data.get("error_msg")) or found
+            found = throttle_signal(data.get("error_code"), data.get("error_msg")) or found
     return found
 
 
@@ -1171,6 +1283,7 @@ def _reply(dp, session, ctx, headers, conversation_id: str, text: str = CONFIRM_
     try:
         chain = dp.fetch_single_chain(session, ctx, conversation_id)
     except Exception as exc:
+        video_trace.record("确认前读链失败", exception=type(exc).__name__)
         raise TimeoutError(f"豆包确认前读取原会话失败（{type(exc).__name__}），保留原会话核对，未重复提交") from None
     # 等待 AI 或二次读链期间可能已经受理、拒稿或收到新参数，不能拿旧确认去答新问题。
     if _wrong_conversation(chain, conversation_id):
@@ -1185,6 +1298,22 @@ def _reply(dp, session, ctx, headers, conversation_id: str, text: str = CONFIRM_
                  or sum(m["references"] for m in current if not m["bot"]) != delegation.receipt.count)):
         trial.setdefault("confirmation_block", "reference_conflict")
     _report_receipt(delegation, chain, current, on_poll=on_poll if trial.get("version") == 3 else None)
+    if expected_pair and not plan_strategy:
+        if any(row["vids"] or _creation_accepted(row) for row in current if row["bot"]):
+            delegation.execution_seen = True
+            video_trace.record("确认前已有执行信号", read_only=True)
+            return False
+        if delegation.read_only:
+            return False
+        # 明确确认会引用首轮原图及分镜。不可在重读时退回短确认，或把旧方案套给新一轮。
+        if (current != expected_pair or len(_iter_raw_messages(chain)) != len(current)
+                or dp.find_latest_section_id(chain) != expected_turn["section"]
+                or dp.find_latest_message_index(chain) != expected_turn["index"]
+                or _uploaded_sequence(chain) != delegation.receipt.upload_order):
+            video_trace.record("创作确认已取消", status="stale_creator_offer", read_only=True)
+            raise TimeoutError("确认前首轮消息、原图或会话位置变化，取消原方案确认，只读核对原会话")
+        video_trace.record("创作确认已核对", status="creator_specs", offer=expected_turn["index"],
+                           refs=delegation.receipt.count)
     if (delegation.read_only or not current or current[-1] != expected_turn or final_failure(current)
             or (expected_pair and (expected_pair != current or len(_iter_raw_messages(chain)) != len(expected_pair)))
             or any(row["vids"] or _creation_accepted(row) for row in current if row["bot"])):
@@ -1357,6 +1486,7 @@ def _confirm_authorization(send, msgs: list[dict], card: dict, *, authorized: bo
                                              generation_started=False, allow_account_retry=False)
             return send(card, request, button_ext={"creation_btn_rely_info": rely}, ability=ability, images=images)
         why = "卡片缺少确认凭据，无法按按钮方式确认"
+    request_audit.note_confirmation_guard("consent_card")
     raise UpstreamReplyError(
         "素材授权待确认", f"豆包要求确认参考图素材（含人物肖像）已获授权后才开始生成；尚未生成，{why}。上游原文：{text[:800]}",
         generation_started=False, allow_account_retry=False)
@@ -1766,18 +1896,50 @@ def _check_login(dp, session, ctx) -> tuple[bool, str]:
 
 def probe_employee_login(state_file, proxy: str) -> bool | None:
     """只检查登录，代理/请求异常时保留上次状态。重登核对期间不修改上游偏好。"""
+    return inspect_employee_login(state_file, proxy)[0]
+
+
+def _compare_mobile(mobile, expected: str) -> str:
+    """仅比较官方资料里可见的数字。掩码相符不能确认完整手机号。"""
+    if not isinstance(mobile, str):
+        return "unavailable"
+    value = re.sub(r"[ ()-]", "", mobile).removeprefix("+86")
+    if not re.fullmatch(r"[0-9]{3}[0-9*]{6}[0-9]{2}", value):
+        return "unavailable"
+    if any(a != "*" and a != b for a, b in zip(value, expected, strict=True)):
+        return "mismatch"
+    return "partial_match" if "*" in value else "full_match"
+
+
+def inspect_employee_login(state_file, proxy: str, expected_phone: str = "") -> tuple[bool | None, str]:
+    """用本次登录的同一会话核对绑定号码，不上传申请号码，不返回用户资料。"""
     if not proxy:
-        return None
+        return None, "not_checked"
     session = None
     try:
         dp = _site()
         session, ctx, _ = _session(dp, state_file, proxy)
         ok, _ = _check_login(dp, session, ctx)
-        return ok
+        if not ok or not expected_phone:
+            return ok, "not_checked"
+        try:
+            response = dp.dola_api_post_response(
+                session, ctx, "/alice/user/get_account_info", {}, label="employee_account_info",
+                referer=f"{dp.BASE}/chat/", timeout=5)
+            data = dp.request_json(response, "employee_account_info")
+            if str(data.get("code")) in LOGIN_EXPIRED_CODES:
+                return False, "not_checked"
+            if str(data.get("code")) == "0":
+                mobile = data["data"]["base_account_info"]["mobile"]
+                return True, _compare_mobile(mobile, expected_phone)
+        except Exception:
+            # 不把请求异常或原始账号资料写入诊断。资料不可读不等于号码匹配。
+            pass
+        return True, "unavailable"
     except PureLoginExpired:
-        return False
+        return False, "not_checked"
     except Exception:
-        return None
+        return None, "not_checked"
     finally:
         if session is not None:
             session.close()
@@ -1884,10 +2046,16 @@ def generate_doubao_video(
     timeout = int(timeout or config.PURE_API_TIMEOUT)
     poll = max(3, int(poll_interval or config.DOUBAO_POLL_INTERVAL))
     state_file = Path(cookie_state_path)
-    _load_state(state_file)
-
-    dp = _site()
-    session, ctx, headers = _session(dp, state_file, proxy)
+    video_trace.record("初始化", strategy=doubao_strategy, model=display, duration=duration,
+                       ratio=ratio if re.fullmatch(r"[0-9]{1,2}:[0-9]{1,2}", str(ratio)) else None,
+                       references=len(reference_image_paths or []), proxy=bool(proxy), poll_seconds=poll)
+    try:
+        _load_state(state_file)
+        dp = _site()
+        session, ctx, headers = _session(dp, state_file, proxy)
+    except Exception as exc:
+        video_trace.record("初始化失败", exception=type(exc).__name__)
+        raise
     delegation = doubao_threads.Delegation()
     diagnostic = {}
     try:
@@ -1912,10 +2080,17 @@ def generate_doubao_video(
         no_watermark = ensure_no_watermark(dp, session, ctx, account, settings=settings)
         images: list[dict[str, Any]] = []
         for path in (dp.normalize_image_paths(reference_image_paths) if reference_image_paths else []):
+            upload_start = monotonic()
             try:
                 images.append(dp.upload_image(session, ctx, headers, path))
             except Exception as exc:  # noqa: BLE001
-                raise PureApiError(f"参考图上传失败（{path.name}）: {redact_error(exc, limit=200)}") from None
+                video_trace.record("上传失败", index=len(images) + 1, exception=type(exc).__name__,
+                                   ms=int((monotonic() - upload_start) * 1000))
+                request_audit.upload_transport(session, exc)
+                raise _upload_error(exc, len(images) + 1) from None
+            video_trace.record("上传完成", index=len(images), ms=int((monotonic() - upload_start) * 1000))
+        if images:
+            request_audit.upload_transport(session)
         log.info("doubao references account=%s requested=%s uploaded=%s", account,
                  len(reference_image_paths or []), len(images))
         _emit_note_text(on_poll, f"豆包：准备提交视频创作，参考图 {len(images)} 张")
@@ -1965,8 +2140,9 @@ def generate_doubao_video(
         delegation.receipt.submitted_count = len(expected_uris)
         submitted_at = time.time()
         deadline = submitted_at + timeout
-        if trial:
+        if trial or display == doubao_video.FAST:
             delegation.receipt.upload_order = [str(img["uri"]).strip() for img in images]
+        if trial:
             delegation.receipt.trial = dict(strategy=doubao_strategy, version=doubao_version,
                                             conversation_at=submitted_at)
         if on_conversation_id:
@@ -1998,6 +2174,8 @@ def generate_doubao_video(
         render_started = False
         creation_confirmation = False
         handoff_rechecked = False
+        creator_recheck = False
+        creator_sent = False
         video_pushed = False      # 已要求普通助手直接生成视频
         skill_handoff = False     # 催促后普通助手仍自称无法生成视频时，已用「确认生成」尝试切入创作代理
         plain_pushes = 0          # 普通助手只给文字时已催过几次（AI 优先最多两次：AI 一次 + AI 换说法一次）
@@ -2030,12 +2208,14 @@ def generate_doubao_video(
                     with _timed_request("查询原会话", on_poll):
                         chain = dp.fetch_single_chain(session, ctx, conversation_id)
                 except dp.DolaNoDataError as exc:
+                    video_trace.record("轮询无数据", read_only=delegation.read_only)
                     if not delegation.read_only:
                         if before_submit:
                             raise TimeoutError("暂未取得原会话内容，仅续查原会话") from None
                         raise PureApiError(f"{account} 豆包会话已失效: {redact_error(exc, limit=200)}") from None
                     chain = {}  # 主会话暂不可读也继续查询之前发现的线程
                 except Exception as exc:  # noqa: BLE001
+                    video_trace.record("轮询异常", exception=type(exc).__name__, read_only=delegation.read_only)
                     log.info("doubao 轮询异常 %s（继续等）: %s", account, redact_error(exc, limit=160))
                     if not delegation.read_only:
                         time.sleep(poll)
@@ -2047,7 +2227,8 @@ def generate_doubao_video(
                 diagnostic = next((m["upstream_error"] for m in reversed(msgs) if m["bot"]), {})
                 was_accepted = accepted
                 observed = [m for m in msgs if not _followup_question(delegation.receipt.trial, m)]
-                accepted = accepted or delegation.active or any(m["bot"] and _creation_accepted(m) for m in observed)
+                accepted = (accepted or delegation.active or delegation.execution_seen
+                            or any(m["bot"] and _creation_accepted(m) for m in observed))
                 if accepted and not was_accepted:
                     log.info("doubao creation account=%s accepted=true references=%s", account, len(images))
                     if v3 and not delegation.receipt.tools and not vids:
@@ -2120,6 +2301,9 @@ def generate_doubao_video(
                                                    allow_account_retry=False)
                         error.doubao_quota = quota
                         raise error
+                    if creator_recheck and not (accepted or delegation.receipt.tools or delegation.receipt.models):
+                        raise DoubaoHandoffTimeout(
+                            f"{account} 确认回复被普通对话接走，保留原会话核对，未重复提交")
                     receipt = delegation.receipt
                     info = receipt.trial
                     stage = doubao_receipts.observed_stage(receipt.report)
@@ -2255,18 +2439,21 @@ def generate_doubao_video(
                         continue
 
                     mismatch = confirm_mismatch(text, duration=duration, model_display=display, ratio=ratio)
-                    paid_prompt = not v3 and looks_like_paid_prompt(text, m["buttons"])
+                    paid_prompt = looks_like_paid_prompt(text, m["buttons"])
                     if not plain_chat_reply(m) and looks_like_plan_unavailable(text):
                         raise DoubaoPlanUnavailableError(f"{account} 豆包套餐不支持创作：{visible[:300]}")
                     if not plain_chat_reply(m) and looks_like_model_locked(text):
                         raise DoubaoModelLockedError(f"{account} 用不了 {display}（豆包：{visible[:160]}）")
                     if label == "需要补充信息":
                         raise UpstreamReplyError(label, visible[:1000], generation_started=False, allow_account_retry=False)
+                    if not trial and m["resCode"] in THROTTLE_CODES:
+                        raise _submit_throttle(m["resCode"], established=True)
                     if display == doubao_video.FAST:
-                        if not trial and m["resCode"] in THROTTLE_CODES:
-                            raise _submit_throttle(m["resCode"], established=True)
                         doubao_video.check_fast_request(m, auth=auth_card, paid=paid_prompt, confirmed=confirms > 0)
-                    if display == doubao_video.FAST and images:
+                    # 通用助手也能直接提出有效的 Mini 生成方案，无需先要求它切换助手、暂停生成。
+                    mini_offer = (display == doubao_video.MINI and m["agent_name"] == "Agent-GeneralTask"
+                                  and looks_like_confirm_request(text))
+                    if (display == doubao_video.FAST or mini_offer) and images:
                         doubao_receipts.guard_offer(text, len(images))
                         if delegation.receipt.search or delegation.receipt.input_conflict:
                             raise UpstreamReplyError("参考图不可用", "上游已搜图或原图回显不符，未确认或重提",
@@ -2283,8 +2470,7 @@ def generate_doubao_video(
                                                                  doubao_version)):
                             if (plain_chat_reply(m) and m["index"] not in plain_seen and not (
                                     auth_card or paid_prompt or mismatch or label or m["buttons"] or m["tools"]
-                                    or looks_like_confirm_request(text) or looks_like_quota_exhausted(text)
-                                    or (not v3 and doubao_video.offer_requires_payment(text)))):
+                                    or looks_like_confirm_request(text) or looks_like_quota_exhausted(text))):
                                 plain_seen.add(m["index"])
                                 handled.discard(m["index"])
                                 continue
@@ -2316,23 +2502,50 @@ def generate_doubao_video(
                                 original_offer = msgs
                             _emit_note_text(on_poll, "豆包：方案确认已收到回复回执，只读等待视频工具或成片")
                         continue
+                    guard = doubao_video.combined_action_guard(m, auth=auth_card, paid=paid_prompt)
+                    if guard:
+                        request_audit.note_confirmation_guard(guard)
+                        what = "独立交易" if guard == "transaction" else "额外授权或验证"
+                        raise UpstreamReplyError("创作权限未确认", f"追问包含{what}，未代为确认",
+                                                 generation_started=False, allow_account_retry=False)
                     if auth_card or paid_prompt:
                         if mismatch or redirected or m["agent_name"] == "Agent-GeneralTask":
                             raise UpstreamReplyError("参数不符", mismatch or f"尚未核实 {display}，不确认授权或付费",
                                                      generation_started=False, allow_account_retry=False)
                     elif not looks_like_quota_exhausted(text):
-                        # 和原版一样，仅在原会话回答生成问题。无需指定助手、方案清单或 AI 审核。
-                        if (display == doubao_video.FAST and not redirected and "模型" not in mismatch
+                        if creator_sent and not plain_chat_reply(m):
+                            # 已明确确认过原方案。除单独的授权、付费卡外，不纠偏、不再交给代答。
+                            if _fast_confirmation_offer(text):
+                                raise TimeoutError("豆包反复要求确认，已确认过原方案，只读核对原会话")
+                            continue
+                        # 仅在原会话回答生成问题。已确认后普通助手的回复只做取回判断。
+                        fast_offer = (display == doubao_video.FAST and "模型" not in mismatch
+                                      and _fast_confirmation_offer(text))
+                        if ((fast_offer or mini_offer) and not redirected
                                 and not (paid or authorized)
-                                and (wants_creation_confirmation(text) or looks_like_confirm_request(text))
                                 and not (plain_chat_reply(m) and (confirms or creation_confirmation))):
                             if confirms >= 2:
                                 raise TimeoutError(f"{account} 豆包反复要求确认，保留原会话核对：{text[:200]}")
                             if mismatch:
                                 raise UpstreamReplyError("参数不符", mismatch, generation_started=False,
                                                          allow_account_retry=False)
-                            doubao_video.check_direct_confirmation(m, duration=duration, ratio=ratio)
-                            if send(m):
+                            doubao_video.check_direct_confirmation(
+                                m, model=upstream_model, duration=duration, ratio=ratio,
+                                on_block=request_audit.note_confirmation_guard)
+                            if (fast_offer and doubao_handoff.clarification(m) and not confirms
+                                    and any(not row["bot"] and not doubao_video.fast_ability_matches(
+                                        row["chat_ability"], duration, ratio) for row in msgs)):
+                                raise UpstreamReplyError("参数不符", "首轮输入规格与 Fast 请求不符，未确认",
+                                                         generation_started=False, allow_account_retry=False)
+                            contextual = (fast_offer and not confirms and not creation_confirmation
+                                          and doubao_handoff.direct_creator_offer(msgs, delegation.receipt, conversation_id))
+                            if contextual:
+                                reply = doubao_handoff.creator_reply(delegation.receipt)
+                                sent = send(m, reply, expected_pair=msgs)
+                            else:
+                                sent = send(m)
+                            if sent:
+                                creator_sent = contextual
                                 if plain_chat_reply(m):
                                     creation_confirmation = True
                                     video_pushed = True
@@ -2340,7 +2553,7 @@ def generate_doubao_video(
                                     confirms += 1
                                 _emit_note_text(on_poll, "豆包：已在原会话确认生成，等待视频创作回执")
                             continue
-                        correction = doubao_video.check_handoff(
+                        correction = "" if creator_sent else doubao_video.check_handoff(
                             m, model=display, duration=duration, ratio=ratio, attachments=len(images),
                             redirected=redirected, mismatch=mismatch)
                         if correction:
@@ -2356,6 +2569,15 @@ def generate_doubao_video(
                     if display == doubao_video.FAST and plain_chat_reply(m):
                         if confirms or creation_confirmation or authorized or paid:
                             # 普通助手的结束语可能先于创作代理到达。只复查一轮，绝不重发接管请求。
+                            if (confirms and not (authorized or paid or creator_recheck)
+                                    and _creator_handoff_at(dp, msgs, delegation)):
+                                # 创作确认回显后普通助手可能抢先到达。冻结发送再读一次；
+                                # 即使随后换成了新方案或授权卡，也绝不再代答。
+                                creator_recheck = delegation.confirmed = True
+                                video_trace.record("确认回显后普通助手回复", status="plain_after_creator", read_only=True)
+                                _report_receipt(delegation, chain, msgs, on_poll=on_poll)
+                                _emit_note_text(on_poll, "豆包：创作确认已回显，只读复查视频工具和委派回执")
+                                continue
                             if creation_confirmation and not (confirms or authorized or paid):
                                 if not handoff_rechecked:
                                     handoff_rechecked = True
@@ -2386,6 +2608,7 @@ def generate_doubao_video(
                         _emit_note_text(on_poll, f"豆包：普通助手未调用视频工具，{note}，等待创作回执")
                         continue
                     if auth_card and paid_prompt:
+                        request_audit.note_confirmation_guard("consent_card")
                         raise UpstreamReplyError("创作权限未确认", "素材授权和付费确认同时出现，未自动确认",
                                                  generation_started=False, allow_account_retry=False)
                     if auth_card:
@@ -2671,6 +2894,8 @@ def generate_doubao_video(
             "credits_left": None,
         }
     except Exception as exc:
+        video_trace.record("生成异常", exception=type(exc).__name__, read_only=delegation.read_only,
+                           codes=upstream_error.normalize(getattr(exc, "upstream_error", None) or diagnostic))
         if (v3 and isinstance(exc, DoubaoHandoffTimeout)
                 and not delegation.receipt.trial.get("clarification_blocked_at")):
             delegation.receipt.note_handoff("handoff_stalled_at", time.time())
@@ -2725,18 +2950,26 @@ def fetch_conversation_video(cookie_state_path, conversation_id: str, *, proxy: 
         for check in range(2):
             try:
                 main = dp.fetch_single_chain(session, ctx, conversation_id)
-            except Exception:
+            except Exception as exc:
+                video_trace.record("取回读链异常", exception=type(exc).__name__, read_only=True)
                 if not delegation.read_only:
                     raise
                 main = {}
             chain, msgs, all_vids, failed = _video_snapshot(dp, session, ctx, conversation_id, main, delegation)
             target = str(expected_vid or "").strip() or (all_vids[0] if len(all_vids) == 1 else "")
+            handoff_at = (_creator_handoff_at(dp, msgs, delegation)
+                          if expected_model == doubao_receipts.FAST_ID and not (failed or all_vids or expected_vid) else 0)
+            # 取回时兼容旧短确认和原方案确认。前台仍须处理创作助手随后发出的授权卡。
+            if handoff_at:
+                delegation.confirmed = True
             receipt = _report_receipt(delegation, chain, msgs, target)
             latest = next((m for m in reversed(msgs) if m["bot"]), {})
             uncertain = None
             observation = None
             if failed and not failed["code"] and failed["category"] == "上游生成失败":
                 uncertain = failed["identity"]
+            elif handoff_at:
+                uncertain = (handoff_at, latest["message_id"], latest["index"], latest["text"])
             elif not all_vids and not failed and not expected_vid and delegation.read_only:
                 observation = _after_ack_observation(msgs, delegation)
                 uncertain = observation
@@ -2839,6 +3072,13 @@ def fetch_conversation_video(cookie_state_path, conversation_id: str, *, proxy: 
         plain_chat = plain_chat_reply(latest) and not any(m["bot"] and _creation_accepted(m) for m in msgs)
         if plain_chat:
             plan_unavailable = False
+        if handoff_at and not (receipt["tool"] or receipt["model"] or receipt["has_video"] or delegation.usage_models):
+            # 普通助手口头承诺后，真实工具卡可能迟到。重启和首次取回使用同一时间窗。
+            expired = 0 < config.DOUBAO_HANDOFF_SECONDS <= time.time() - handoff_at
+            video_trace.record("核对创作接管", elapsed_seconds=round(time.time() - handoff_at, 1),
+                               window_seconds=config.DOUBAO_HANDOFF_SECONDS, expired=expired, read_only=True)
+            return {"status": "acceptance_unconfirmed" if expired else "pending", "final": expired,
+                    "local_path": "", "detail": _NO_HANDOFF, "conversation_id": conversation_id}
         # 确认请求断线后，旧提案可能还停留在原处。等待迟到的工具卡，不能推断已确认。
         trial = delegation.receipt.trial
         if (trial.get("intent_at") and not delegation.read_only and not failed and latest

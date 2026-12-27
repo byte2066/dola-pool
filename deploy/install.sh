@@ -98,7 +98,7 @@ elif [ -n "$SRC_DIR" ]; then
       --exclude=.git --exclude=.venv --exclude=.browsers --exclude=accounts --exclude='*.db' \
       --exclude=downloads --exclude=thumbs --exclude=refs --exclude='*.env' --exclude='.env*' \
       --exclude='*.key' --exclude='*.pem' --exclude='*.db-*' --exclude=creds.json --exclude=data \
-      --exclude=debug --exclude=qr_diagnostics --exclude=update --exclude=cookies.txt --exclude=run.sh \
+      --exclude=debug --exclude=qr_diagnostics --exclude=phone_diagnostics --exclude=update --exclude=cookies.txt --exclude=run.sh \
       -cf - . | tar -C "$DOLA_DIR" -xf -
 else
   c_info "从 GitHub 拉取代码（$DOLA_VERSION）..."

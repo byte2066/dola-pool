@@ -1,18 +1,16 @@
 """豆包扫码诊断。只追加白名单字段，绝不序列化任务、异常或上游原文。"""
-import json
 import logging
-import os
 import re
 import time
 import uuid
 from datetime import datetime, timezone
 
-from dola_pool.network import proxy_store
+from .diagnostic_log import append_diagnostic
 
 logger = logging.getLogger(__name__)
 
 _PHASES = ("pending", "initializing", "authorizing", "waiting_user", "verifying",
-           "success", "failed", "cancelled", "timeout")
+           "success", "duplicate", "failed", "cancelled", "timeout")
 
 
 def _response(value):
@@ -26,22 +24,6 @@ def _response(value):
     if re.fullmatch(r"-?[0-9]{1,10}", code):
         result["code"] = code
     return result
-
-
-def _append(record):
-    directory = proxy_store.DB_PATH.parent / "qr_diagnostics"
-    directory.mkdir(mode=0o700, exist_ok=True)
-    if directory.is_symlink():
-        raise OSError("invalid diagnostic directory")
-    path = directory / (record["at"][:7] + ".log")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-    data = (json.dumps(record, separators=(",", ":")) + "\n").encode()
-    fd = os.open(path, flags, 0o600)
-    try:
-        if os.write(fd, data) != len(data):
-            raise OSError("short write")
-    finally:
-        os.close(fd)
 
 
 class QrDiagnostics:
@@ -98,7 +80,7 @@ class QrDiagnostics:
         else:
             event = "state"
         issued = job.get("qr_updated_at")
-        _append({
+        append_diagnostic("qr_diagnostics", {
             "at": datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="milliseconds"),
             "attempt": self.attempt, "event": event, "source": "service",
             "elapsed_ms": round((now - job["started_at"]) * 1000),

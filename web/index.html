@@ -230,7 +230,7 @@ main>section>*+*{margin-top:var(--gap)}
 }
 
 /* 今日概况 */
-.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
+.cards{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:16px}
 .stat{--tone:#87baff;position:relative;isolation:isolate;overflow:hidden;padding:19px 22px;
   border:1px solid var(--border);border-radius:var(--radius-card);box-shadow:var(--shine);
   background:radial-gradient(ellipse 90% 135% at 100% 20%,color-mix(in srgb,var(--tone) 13%,transparent),transparent),var(--panel)}
@@ -238,6 +238,11 @@ main>section>*+*{margin-top:var(--gap)}
 .stat.s2{--tone:#ff91a5}
 .stat.s3{--tone:#68dfd1}
 .stat.s4{--tone:#bba3ff}
+.stat.s5{--tone:#ffd08c}
+.stat.s5 .v small{font-size:16px;margin-left:6px;color:var(--label)}
+.quota-pair{display:flex;flex-wrap:wrap;gap:2px 14px;margin-top:7px;color:var(--muted);font-size:13px}
+.quota-pair span{white-space:nowrap}
+.quota-pair b{color:var(--text);font-size:20px;font-weight:500}
 .stat .l{font-size:13.5px;color:var(--label);font-weight:500;letter-spacing:.02em}
 .stat .v{font-size:34px;font-weight:500;line-height:42px;margin-top:7px;letter-spacing:-.02em}
 .stat .v.long{font-size:26px}
@@ -245,10 +250,18 @@ main>section>*+*{margin-top:var(--gap)}
 .stat .l small{display:inline-block;font-size:12px;color:var(--muted);font-weight:400;margin-left:8px;letter-spacing:0}
 .stat svg{position:absolute;right:8%;bottom:15%;z-index:-1;width:min(28%,76px);color:var(--tone);stroke:currentColor;
   stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;fill:none;filter:drop-shadow(0 0 10px color-mix(in srgb,var(--tone) 32%,transparent))}
-@media(max-width:1250px){.stat{padding:16px}.stat svg{right:4%}}
+@media(max-width:1350px){.stat{padding:16px}.stat svg{right:4%}}
+@media(min-width:931px) and (max-width:1250px){
+  .cards{gap:12px}
+  .stat .v{font-size:28px}
+  .stat .v.long{font-size:21px}
+}
 @media(max-width:930px){
   .cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
   .stat svg{width:64px;bottom:15%}
+  .stat.s5{grid-column:1/-1;display:flex;align-items:center;flex-wrap:wrap;gap:4px 20px}
+  .stat.s5 :is(.v,.quota-pair){margin-top:0}
+  .stat.s5 svg{height:90%;bottom:5%}
 }
 @media(max-width:640px){
   :root{--gap:14px}
@@ -596,7 +609,7 @@ body:has(#listDetail:not([hidden])){overflow:hidden}
 #listDetail:not([hidden]){position:fixed;inset:0;z-index:85;display:flex;justify-content:flex-end;background:var(--scrim)}
 #listDetail>section{width:min(100%,584px);background:var(--surface);box-shadow:var(--float);display:flex;flex-direction:column}
 #listDetail header{border-bottom:1px solid var(--border);padding:16px 22px;gap:8px}
-#listDetail h2{font-size:18px;font-weight:600;margin-right:auto}
+#listDetail h2{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:18px;font-weight:600;margin-right:auto}
 #listDetail header .btn{padding:0 9px}
 #listClose{border:0}
 #listDetailBody{overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere;padding:0 22px 32px}
@@ -643,13 +656,33 @@ body:has(#listDetail:not([hidden])){overflow:hidden}
 #accountPoints .gbtn.points{margin-right:16px;height:auto;line-height:1.6}
 #egressWarn{overflow-wrap:anywhere}
 #egressWarn .ew{margin:8px 0;padding:7px 12px;font-size:12.5px}
-#accountsTable .a-name{width:18%}
-#accountsTable .a-source{width:126px}
-#accountsTable .a-quota{width:122px}
-#accountsTable .a-proxy{width:13%}
-#accountsTable .a-sched{width:62px;text-align:center}
-#accountsTable .a-time{width:110px}
-#accountsTable .a-actions{width:194px}
+#accountsTable .a-name{width:17%}
+.account-no{display:inline-block;margin-right:7px;font:600 12px/20px var(--mono);color:var(--accent);font-variant-numeric:tabular-nums}
+#accountSortName{font-size:12.5px}
+#accountsTable .a-source{width:106px}
+#accountsTable .a-quota{width:98px}
+#accountsTable .a-gen{width:132px}
+#accountsTable .a-proxy{width:10%}
+#accountsTable .a-sched{width:54px;text-align:center}
+#accountsTable .a-time{width:98px}
+#accountsTable .a-actions{width:190px}
+.gen-open{display:block;max-width:100%;border:0;background:none;color:inherit;padding:0;text-align:left;cursor:pointer;font:inherit;font-variant-numeric:tabular-nums}
+.gen-open:hover b,.gen-open:focus-visible b{color:var(--accent);text-decoration:underline}
+.gen-open b{display:inline-block;min-width:55px;vertical-align:middle}
+.gen-bar{display:inline-block;width:40px;height:4px;margin-left:8px;vertical-align:middle;border-radius:4px;background:var(--negative);overflow:hidden}
+.gen-bar i{display:block;height:100%;background:var(--positive)}
+.gen-counts{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 16px;font-variant-numeric:tabular-nums}
+.gen-counts .ok{color:var(--positive)}
+.gen-counts .bad{color:var(--negative)}
+.gen-filters,.gen-types,.gen-pages{display:flex;align-items:center;flex-wrap:wrap;gap:6px 14px}
+.gen-filters{justify-content:space-between;margin:10px 0 4px}
+.gen-filters .gbtn{font-size:13px;height:32px;line-height:30px}
+.gen-pages{justify-content:center;margin-top:12px}
+.gen-item{padding:11px 0;border-top:1px solid var(--border)}
+.gen-item .detail-line{gap:6px 10px;font-size:13px}
+.gen-item .record-id{margin-left:auto;max-width:100%}
+.gen-item .err{margin-top:4px}
+.gen-item .badge{flex:none}
 .a-sched .sw{vertical-align:middle;cursor:pointer}
 .a-sched .sw:has(input:focus-visible){outline:2px solid var(--accent);outline-offset:3px}
 .a-state .badge,.v-state .badge{max-width:100%;overflow:hidden;vertical-align:middle}
@@ -679,11 +712,14 @@ body:has(#listDetail:not([hidden])){overflow:hidden}
 @container(min-width:911px){#videosTable .inline-time{display:none}}
 #videosTable .v-title{width:auto}
 #videoModal video{display:block;max-height:60vh;object-fit:contain;background:#111;border-radius:8px}
-@container(max-width:1079px){
+@container(max-width:1124px){
   #accountsTable .a-proxy{display:none}
-  #accountsTable .a-name{width:20%}
-  #accountsTable .a-source{width:110px}
-  #accountsTable .a-quota{width:110px}
+}
+@container(max-width:1079px){
+  #accountsTable .a-name{width:19%}
+  #accountsTable .a-source{width:104px}
+  #accountsTable .a-quota{width:94px}
+  #accountsTable .a-gen{width:122px}
   #accountsTable .a-time{width:96px}
   #accountsTable .a-sched{width:54px}
   #groupBar{gap:12px}
@@ -692,14 +728,19 @@ body:has(#listDetail:not([hidden])){overflow:hidden}
   #videosTable .v-time{width:96px}
   #videosTable .v-spec{width:98px}
 }
-@container(max-width:910px){
+@container(max-width:1000px){
   #accountsTable .a-source{display:none}
-  #accountsTable .a-name{width:22%}
+}
+@container(max-width:875px){
+  #accountsTable .a-time{display:none}
+}
+@container(max-width:910px){
+  #accountsTable .a-name{width:20%}
   #groupBar{gap:10px}
   #groupBar .gbtn{font-size:13px;gap:4px}
   #videosTable .v-time{display:none}
   #tab-accounts .list-heading{gap:6px}
-  #tab-accounts .list-search{width:205px}
+  #tab-accounts .list-search{width:205px;min-width:0}
 }
 @container(max-width:760px){
   #tab-accounts .list-search{width:auto;flex:1 1 calc(100% - 128px)}
@@ -710,13 +751,20 @@ body:has(#listDetail:not([hidden])){overflow:hidden}
   #groupBar{display:grid;width:100%;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 6px}
   #groupBar .gbtn{height:34px;line-height:34px;justify-content:center}
   #tab-accounts .list-stats-toggle{margin-left:auto}
-  #accountSortSmall{display:flex;align-items:center;gap:12px;color:var(--muted);font-size:12.5px}
+  #accountSortSmall{display:flex;align-items:center;flex-wrap:wrap;gap:9px;color:var(--muted);font-size:12.5px}
   #accountSortSmall button{font-size:12.5px;height:32px}
   :is(#accountsTable,#videosTable) tbody tr[data-record]{display:grid;align-items:center;border-bottom:1px solid var(--border);
     height:126px;grid-template-rows:48px 58px;padding:9px 0;scroll-margin-top:8px}
   :is(#accountsTable,#videosTable) tr td[class]{width:auto;min-width:0;border:0;padding:0 4px}
-  #accountsTable tr[data-record]{grid-template-columns:28px minmax(0,1fr) 21% 108px 62px;
-    grid-template-areas:"sel name source quota sched" ". state state actions actions"}
+  #accountsTable tbody tr[data-record]{grid-template-columns:28px minmax(0,1fr) 21% 108px 62px;
+    height:auto;grid-template-rows:48px 32px 50px;
+    grid-template-areas:"sel name source quota sched" ". gen gen gen gen" ". state state actions actions"}
+  #accountsTable tr td.t-select{padding:0 2px}
+  #accountsTable .a-gen{grid-area:gen}
+  .gen-open{display:flex;align-items:center;gap:6px;font-size:13px}
+  .gen-open::before{content:"成功率";color:var(--muted)}
+  .gen-open b{min-width:0}
+  .gen-bar{margin:0 6px 0 0;flex-shrink:0}
   #accountsTable .a-source{display:table-cell;grid-area:source}
   #accountsTable .a-name{grid-area:name}
   #accountsTable .a-state{grid-area:state}
@@ -745,8 +793,9 @@ body:has(#listDetail:not([hidden])){overflow:hidden}
   #tab-videos .list-heading{gap:6px}
   #videoSelect{margin-left:auto}
   :is(#accountsTable,#videosTable) tbody tr[data-record]{height:148px;grid-template-rows:48px 40px 42px}
-  #accountsTable tr[data-record]{grid-template-columns:24px minmax(0,1fr) 38px 105px 46px;
-    grid-template-areas:"sel name name quota sched" ". state state state state" ". source actions actions actions"}
+  #accountsTable tbody tr[data-record]{grid-template-columns:24px minmax(0,1fr) 38px 105px 46px;
+    height:auto;grid-template-rows:48px 32px 34px 42px;
+    grid-template-areas:"sel name name quota sched" ". gen gen gen gen" ". state state state state" ". source actions actions actions"}
   #accountsTable .a-source{font-size:12.5px;color:var(--muted);text-overflow:ellipsis}
   #accountsTable .a-source .tiny,#videosTable .v-size{display:none}
   #accountsTable .a-state .tiny{display:inline;margin-left:6px}
@@ -765,7 +814,8 @@ body:has(#listDetail:not([hidden])){overflow:hidden}
   #tab-videos .list-heading:has(#btnStoreVideos:not([style*="none"])) .page-title{flex-basis:100%}
   #tab-videos .list-heading:has(#btnStoreVideos:not([style*="none"])) #videoSelect{margin-left:0}
   .batch-panel{grid-template-columns:1fr}
-  #accountsTable tr[data-record]{grid-template-columns:22px minmax(0,1fr) 42px 90px 40px}
+  .gen-bar{display:none}
+  #accountsTable tbody tr[data-record]{grid-template-columns:22px minmax(0,1fr) 42px 90px 40px}
   #videosTable tr[data-record]{grid-template-columns:22px minmax(0,1fr) 77px 95px}
   #videosTable .v-time .tiny{font-size:11px}
   .list-table .row-actions{gap:8px}
@@ -951,6 +1001,7 @@ a{transition:color var(--t-hover) ease}
   .rows-in .stat:nth-child(2) .v{animation-delay:60ms}
   .rows-in .stat:nth-child(3) .v{animation-delay:120ms}
   .rows-in .stat:nth-child(4) .v{animation-delay:180ms}
+  .rows-in .stat:nth-child(5) .v{animation-delay:240ms}
   /* 对话框：遮罩淡入，内容从中心轻微放大 */
   .dialog[style*="flex"]{animation:fadeIn 200ms ease both}
   .dialog[style*="flex"] .box{animation:boxIn var(--t-ui) var(--ease-out) both}
@@ -1096,6 +1147,54 @@ input[type=checkbox]:active{transform:scale(.88)}
 .proxy-password .btn{flex:none}
 .ip-probe-panel{margin:10px 0;padding:12px;background:var(--raised);border-radius:8px}
 .ip-probe-panel:empty{display:none}
+.upload-health{container-type:inline-size;background:var(--panel);font-variant-numeric:tabular-nums}
+.uh-head,.uh-title,.uh-actions,.uh-list summary,.uh-tools,.uh-history>div{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.uh-head,.uh-tools{justify-content:space-between}
+.uh-title h2{font-size:18px;font-weight:600}
+.uh-title small{color:var(--accent);font-size:12px}
+.uh-body{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(340px,1fr);gap:24px;margin-top:14px}
+.uh-body>div{min-width:0}
+.uh-body h4{font-size:14px;font-weight:600}
+.uh-tools{min-height:28px;margin-bottom:7px}
+.uh-tools label{font-size:12px;color:var(--muted);display:flex;gap:5px;align-items:center}
+.uh-list{max-height:308px;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain}
+.uh-line{border-top:1px solid var(--rule);padding:9px 0;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 10px;align-items:start}
+.uh-line summary{cursor:pointer;line-height:22px;font-size:13px}
+.uh-line summary::before{content:'›';font-size:18px;color:var(--muted);width:7px;text-align:center}
+.uh-line details[open] summary::before{transform:rotate(90deg)}
+.uh-line summary b{overflow-wrap:anywhere;font-weight:600}
+.uh-line summary small{width:100%;padding-left:15px;color:var(--muted);font-size:12px;line-height:18px}
+.uh-line .btn,.uh-actions .btn{height:28px;padding:0 9px;font-size:12.5px}
+.uh-state{font-size:12px;line-height:21px;padding:0 8px;border-radius:6px;background:var(--pill-neutral-bg);color:var(--pill-neutral-ink)}
+.uh-cooldown{color:var(--pill-negative-ink);background:var(--pill-negative-bg)}
+.uh-watch,.uh-trial{color:var(--pill-warning-ink);background:var(--pill-warning-bg)}
+.uh-healthy{color:var(--pill-positive-ink);background:var(--pill-positive-bg)}
+.uh-detail{padding:8px 10px;margin-top:8px;border-radius:8px;background:var(--raised);line-height:1.8;font-size:12px;color:var(--label)}
+.uh-history>div{gap:0 10px;border-top:1px solid var(--rule);margin-top:4px;padding-top:4px}
+.uh-warn{color:var(--warning)}
+.uh-good{color:var(--positive)}
+.uh-data{display:grid;grid-template-columns:minmax(0,1.35fr) repeat(3,minmax(0,1fr));align-items:center;text-align:right;font-size:12.5px;line-height:26px}
+.uh-data>span{border-top:1px solid var(--rule);color:var(--label);overflow-wrap:anywhere}
+.uh-data>span:nth-child(4n+1){text-align:left;color:var(--muted)}
+.uh-data>span:nth-child(4n+2){color:var(--accent);font-weight:600;background:var(--accent-soft);padding-right:7px}
+.uh-data>span:nth-child(-n+4){border:0}
+.uh-switch{display:flex;width:fit-content;margin-bottom:5px;border:1px solid var(--rule);border-radius:8px;padding:2px;gap:2px}
+.uh-switch[hidden]{display:none}
+.uh-switch button{background:none;border:0;border-radius:6px;color:var(--muted);padding:5px 10px;font:inherit;font-size:12px;cursor:pointer}
+.uh-switch button[aria-pressed=true]{background:var(--accent-soft);color:var(--accent);font-weight:600}
+.uh-compare{margin-top:5px}
+.uh-data.uh-compare>span:nth-child(4n+2){color:var(--label);background:none;font-weight:400;padding-right:0}
+.uh-data.uh-compare>span:nth-child(4n+3){font-weight:600;color:var(--accent);background:var(--accent-soft);padding-right:5px}
+.uh-data.uh-compare>span.uh-good{color:var(--positive)}
+.uh-data.uh-compare>span.uh-warn{color:var(--warning)}
+.uh-sample,.uh-recovery{font-size:12px;line-height:1.65;color:var(--muted);overflow-wrap:anywhere}
+.uh-recovery{margin-top:10px;padding:8px 10px;background:var(--raised);border-radius:8px}
+.uh-recovery b{font-weight:600;color:var(--label)}
+.uh-note{margin-top:8px}
+.uh-note summary{cursor:pointer;color:var(--accent)}
+.uh-note p{margin-top:5px}
+@container(max-width:870px){.uh-body{grid-template-columns:minmax(0,1fr);gap:16px}.uh-list{max-height:258px}}
+@container(max-width:460px){.uh-data{font-size:11.5px;grid-template-columns:minmax(0,1.6fr) repeat(3,minmax(0,1fr))}.uh-data>span:nth-child(4n+2){padding-right:4px}.uh-line{gap:5px}.uh-actions{width:100%;justify-content:space-between}.uh-line summary{gap:5px}.uh-line summary small{padding-left:0}}
 .ip-probe-results{max-height:220px;overflow:auto;margin-top:8px;overflow-wrap:anywhere}
 .dialog .row{display:flex;gap:10px;justify-content:flex-end;margin-top:22px}
 #tg_prompt{font-family:var(--font)!important;line-height:1.6}
@@ -1267,6 +1366,27 @@ input[type=checkbox]:active{transform:scale(.88)}
 .staff-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 0;border-bottom:1px solid var(--border);flex-wrap:wrap;overflow-wrap:anywhere}
 .staff-row>.row{display:flex;align-items:center;margin:0;flex-wrap:wrap;gap:8px}
 .staff-row .tiny{margin-top:4px}
+.dialog .box:has(#additionLog){width:760px}
+#additionLog header,#additionLog form,#additionLog footer{display:flex;align-items:center;justify-content:space-between;gap:10px}
+#additionLog h2{margin:0}
+#additionLog form{margin:18px 0 10px}
+#additionLog input{flex:1;min-width:0}
+#additionLog footer{padding-top:12px}
+#additionLog footer .row{margin:0}
+#additionRows{overflow:auto;max-height:48vh;overscroll-behavior:contain}
+.addition-row{display:grid;grid-template-columns:168px minmax(0,1fr) minmax(0,1.4fr);gap:14px;padding:13px 4px;
+  border-bottom:1px solid var(--border);font-size:13.5px;overflow-wrap:anywhere}
+.addition-row time{font-variant-numeric:tabular-nums;color:var(--label)}
+.addition-row .tiny{display:block;margin-top:4px}
+.addition-head{position:sticky;top:0;background:var(--raised);color:var(--muted);font-size:12.5px;padding-block:8px}
+@media(max-width:680px){
+  .dialog .box:has(#additionLog){padding:16px}
+  .addition-row{grid-template-columns:1fr;gap:4px}
+  .addition-head{display:none}
+  .addition-row time{font-size:12px}
+  .addition-actor::before{content:"员工 · ";color:var(--muted)}
+  #additionLog footer .btn{padding:0 8px}
+}
 .staff-note{margin-top:6px;white-space:pre-wrap}
 .staff-grants{margin:18px 0 8px;display:grid;gap:10px}
 .staff-grants label{display:flex;align-items:center;gap:10px;margin:0}
@@ -1276,6 +1396,104 @@ input[type=checkbox]:active{transform:scale(.88)}
 #employeeAccounts>.staff-row:nth-child(2){padding-bottom:0;border:0}
 #employeeAccounts [hidden],.set-index [hidden]{display:none!important}
 #empRows .empty{text-align:center;color:var(--sub);padding:56px 12px}
+#phoneLogins,#phoneBatch{margin:14px 0 20px;scroll-margin-block:160px 24px}
+.btn.phone-batch-action{color:#e0fffb;border-color:#39baa9;background:linear-gradient(105deg,#126366,#164c65);
+  font-weight:600;box-shadow:inset 0 1px 0 #ffffff14}
+.btn.phone-batch-action:hover{color:#fff;border-color:#78f4db;background:linear-gradient(105deg,#137977,#1d5e7a)}
+.btn.phone-batch-action:focus-visible{outline:2px solid #84f8e4;outline-offset:3px}
+.dialog .phone-batch-action{width:100%;justify-content:flex-start;gap:10px;margin-top:14px;height:48px;
+  padding:0 14px;font-size:15px;border-radius:10px}
+.dialog .phone-batch-action svg{flex:none;color:#9dffeb}
+.dialog .phone-batch-action small{font-size:12px;font-weight:400;color:#cef7f2;margin-left:auto}
+.dialog .phone-batch-action::after{content:"";width:7px;height:7px;transform:rotate(45deg);
+  border-top:2px solid currentColor;border-right:2px solid currentColor;margin-right:3px}
+@media(max-width:400px){.dialog .phone-batch-action small{display:none}.dialog .phone-batch-action::after{margin-left:auto}}
+#phoneList{width:100%;padding:10px;resize:vertical;font-family:var(--mono)}
+.sms-size{display:flex;align-items:center;gap:10px;margin:12px 0}
+.sms-size label{margin:0}
+.sms-size #phoneCount{width:76px;padding:0 8px}
+#phoneBatch [hidden],#phoneLogins [hidden]{display:none}
+.sms-consent,.sms-consent label{display:flex;align-items:center;gap:8px;margin:0}
+.sms-consent{flex-wrap:wrap;justify-content:space-between;margin-bottom:12px}
+.sms-consent label{font-size:13px;line-height:1.6;color:var(--sub);cursor:pointer}
+.sms-consent a{color:var(--accent)}
+.sms-consent input{flex-shrink:0;margin:0}
+.sms-numbers{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;max-height:min(62vh,640px);overflow:auto;container-type:inline-size}
+.sms-numbers .sms-card{display:grid;align-items:center;column-gap:12px;row-gap:4px;padding:10px 12px;
+  grid-template-columns:minmax(184px,1fr) 106px minmax(194px,1.12fr) minmax(90px,1fr) 84px;
+  grid-template-areas:"name send code stage foot" "error error error error error"}
+.sms-numbers .sms-top{grid-area:name;display:grid;grid-template-columns:auto 1fr;gap:4px 8px;align-items:center}
+.sms-numbers strong{font:15px var(--mono);white-space:nowrap}
+.sms-numbers .badge{justify-self:start;white-space:nowrap}
+.sms-numbers select{grid-column:1/-1;max-width:100%;min-width:0;font-size:12px;min-height:30px}
+.sms-numbers .sms-send{grid-area:send}
+.sms-numbers .btn{padding:0 10px;white-space:nowrap}
+.sms-numbers .sms-stage{grid-area:stage;line-height:1.35}
+.sms-numbers form{grid-area:code;gap:8px}
+.sms-numbers .sms-foot{grid-area:foot;flex-direction:column;align-items:flex-end;margin:0;gap:2px;white-space:nowrap}
+.sms-numbers .sms-error{grid-area:error}
+.sms-numbers .sms-error:empty,.sms-numbers .sms-stage:empty{display:none}
+.sms-numbers input:disabled{opacity:.58}
+.sms-retry{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.sms-retry .sms-consent{margin:0}
+.sms-numbers .sms-card.can-retry{grid-template-columns:minmax(184px,auto) auto minmax(0,1fr) auto;
+  grid-template-areas:"name retry stage foot" "error error error error"}
+.sms-numbers .sms-retry{grid-area:retry}
+.sms-card.has-mfa{border-color:var(--control-hi)}
+.sms-mfa{display:flex;flex-direction:column;align-items:center;gap:14px;text-align:center;
+  padding:14px 0;border-block:1px solid var(--border);font-size:13px;line-height:1.6}
+.sms-mfa img{width:min(248px,100%);height:auto;aspect-ratio:1;object-fit:contain;box-sizing:border-box;
+  padding:20px;background:white;border-radius:12px;flex:none;image-rendering:pixelated}
+.sms-mfa p{margin:6px 0;color:var(--sub);max-width:30em}
+.sms-mfa small{font-size:12px;color:var(--muted)}
+.sms-card .sms-mfa strong{font-family:inherit;font-weight:600;font-size:15px;line-height:1.4;white-space:normal}
+.sms-numbers .sms-card.has-mfa{grid-template-columns:minmax(190px,auto) minmax(0,1fr) auto;
+  grid-template-areas:"name stage foot" "mfa mfa mfa" "error error error"}
+.sms-numbers .sms-mfa{grid-area:mfa;flex-direction:row;text-align:left;gap:24px;
+  border-bottom:0;padding:14px 0 0;margin-top:6px}
+@container (min-width:575px) and (max-width:750px){
+  .sms-numbers .sms-card.can-retry{grid-template-columns:minmax(175px,1fr) auto auto;
+    grid-template-areas:"name retry foot" "stage stage stage" "error error error"}
+  .sms-numbers .sms-card{grid-template-columns:minmax(175px,1fr) 98px minmax(174px,1.1fr) 88px;gap:2px 8px;padding:8px;
+    grid-template-areas:"name send code foot" "stage stage stage stage" "error error error error"}
+  .sms-numbers .sms-top{gap:4px}
+  .sms-numbers strong{font-size:14px}
+}
+@container (max-width:574.99px){
+  .sms-numbers .sms-card.can-retry{grid-template-columns:minmax(0,1fr) auto;
+    grid-template-areas:"name foot" "retry retry" "stage stage" "error error"}
+  .sms-numbers .sms-card.has-mfa{grid-template-columns:minmax(0,1fr) auto;
+    grid-template-areas:"name name" "stage foot" "mfa mfa" "error error"}
+  .sms-numbers .sms-mfa{flex-direction:column;text-align:center;gap:12px}
+  .sms-numbers .sms-card{grid-template-columns:minmax(0,1fr) auto;gap:6px 8px;
+    grid-template-areas:"name send" "code code" "stage foot" "error error"}
+  .sms-numbers .sms-foot{flex-direction:row;gap:8px;flex-wrap:wrap}
+  .sms-numbers .sms-top{display:flex;justify-content:flex-start;flex-wrap:wrap}
+  .sms-numbers select{width:100%}
+}
+.sms-head,.sms-top,.sms-foot,.sms-card form{display:flex;align-items:center;gap:10px}
+.sms-head{flex-wrap:wrap;margin:0 0 10px}
+.sms-head input{max-width:100%;width:196px;padding:0 10px;font-size:13px}
+.sms-head .link-btn,.sms-foot .link-btn{margin:0 0 0 auto;flex:none}
+.sms-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,296px),1fr));gap:10px}
+.sms-card{display:flex;flex-direction:column;gap:10px;padding:14px;background:var(--raised);border:1px solid var(--border);
+  border-radius:10px;min-width:0;overflow-wrap:anywhere;scroll-margin-block:160px 24px}
+.sms-card.is-ready{border-color:var(--control-hi);background:linear-gradient(var(--accent-soft),transparent),var(--raised)}
+.sms-card:focus-within{border-color:var(--accent)}
+.sms-top{justify-content:space-between;font-size:14px;font-variant-numeric:tabular-nums}
+.sms-stage,.sms-foot,.sms-error{font-size:12.5px;color:var(--muted);line-height:1.5}
+.sms-card form{margin:0}
+.sms-card input{width:0;min-width:0;flex:1;padding:0 10px;font-size:16px;font-variant-numeric:tabular-nums}
+.sms-card input::placeholder{font-size:13px}
+.sms-foot{margin-top:auto;font-variant-numeric:tabular-nums}
+.sms-error{color:var(--negative)}
+.sms-preview{margin:auto;width:min(94vw,1000px);max-height:94vh;overflow:auto;border:1px solid var(--border);
+  background:var(--raised);color:var(--text);padding:16px;border-radius:14px}
+.sms-preview::backdrop{background:rgba(4,8,24,.72)}
+.sms-preview .row{display:flex;align-items:center;justify-content:space-between}
+.sms-preview img{display:block;width:100%;height:auto;border-radius:8px}
+.sms-preview img[hidden]{display:none}
+.sms-error:empty,.sms-foot:has(span:empty):has(button[hidden]){display:none}
 @media(max-width:760px){.employee-mode main{width:auto;margin:0;padding:16px;min-height:100vh;border:0;border-radius:0}}
 </style>
 </head>
@@ -1402,7 +1620,7 @@ input[type=checkbox]:active{transform:scale(.88)}
           <span id="accountCount" class="tiny"></span>
           <label class="list-search" for="search_accounts">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
-            <input type="search" id="search_accounts" aria-label="搜索账号" placeholder="搜索账号、邮箱、备注或代理" oninput="setSearch('accounts',this.value)">
+            <input type="search" id="search_accounts" aria-label="搜索账号" placeholder="搜索 #序号、账号、邮箱、备注或代理" oninput="setSearch('accounts',this.value)">
           </label>
           <select id="srcFilter" aria-label="账号来源" onchange="srcFilterVal=this.value;accGo(1)">
             <option value="all">全部来源</option>
@@ -1410,6 +1628,7 @@ input[type=checkbox]:active{transform:scale(.88)}
             <option value="apple">Apple 登录</option>
             <option value="cookie">Cookie 载入</option>
           </select>
+          <button class="btn" onclick="EmployeePanel.additions()">员工新增日志</button>
           <details id="accountBatch">
             <summary class="btn"><span id="batchCaption">批量操作</span> <svg class="sub-caret" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5"/></svg></summary>
             <div class="batch-panel" onclick="if(event.target.closest('button:not([data-select])'))q('#accountBatch').open=false">
@@ -1426,6 +1645,7 @@ input[type=checkbox]:active{transform:scale(.88)}
               <button class="btn" id="btnProxySel" onclick="openBatchProxy()" disabled>更改代理</button>
               <button class="btn" id="btnExportCookies" onclick="exportAccountCookies()" disabled>导出选中 Cookie</button>
               <button class="btn" onclick="resetAllQuotas()" title="立即恢复全池额度（每天按设定时点自动执行一次）">重置全池额度</button>
+              <button class="btn phone-batch-action" onclick="PhoneIntake.open(false)">批量添加手机号</button>
               <button class="btn" onclick="openBatchAdd()">批量添加</button>
               <button class="btn btn-danger" id="btnDelSel" onclick="deleteSelectedAccounts()" disabled>删除选中</button>
             </div>
@@ -1440,6 +1660,8 @@ input[type=checkbox]:active{transform:scale(.88)}
           </button>
         </div>
       </div>
+      <section id="phoneBatch" aria-label="待登录清单" hidden></section>
+      <section id="phoneLogins" aria-label="短信登录" hidden></section>
       <div class="list-stats tiny" id="accountStats" hidden>
         <div id="accountPoints"></div><div id="resetHint"></div>
       </div>
@@ -1452,7 +1674,7 @@ input[type=checkbox]:active{transform:scale(.88)}
             <th class="t-select"><input type="checkbox" id="selAll" onchange="toggleAll(this.checked)" aria-label="全选当前筛选结果的全部账号（跨页）" title="全选当前筛选结果，跨页保持"></th>
             <th class="a-name" id="accountSortName"></th><th class="a-source">来源</th>
             <th class="a-state">分组 / 状态</th><th class="a-quota">用量 / 额度</th>
-            <th class="a-proxy">代理 / 备注</th><th class="a-sched">调度</th>
+            <th class="a-gen" id="accountSortRate"></th><th class="a-proxy">代理 / 备注</th><th class="a-sched">调度</th>
             <th class="a-time" id="accountSortTime"></th><th class="a-actions">操作</th>
           </tr></thead>
           <tbody id="accountRows" onclick="listRowClick(event,'accounts')"></tbody>
@@ -1463,6 +1685,40 @@ input[type=checkbox]:active{transform:scale(.88)}
   </section>
 
   <section id="tab-proxies" style="display:none">
+    <div id="uploadHealth" class="card upload-health" aria-labelledby="uhHeading">
+      <div class="uh-head">
+        <div class="uh-title"><h2 id="uhHeading">素材上传健康</h2><small>豆包 · Fast 带图视频</small></div>
+        <div class="uh-actions">
+          <span class="hint" id="uhUpdated" role="status">正在读取…</span>
+          <button type="button" class="btn" id="uhRefresh">刷新监控</button>
+          <button type="button" class="btn" id="uhToggle" aria-expanded="true" aria-controls="uhPanel">收起</button>
+        </div>
+      </div>
+      <div id="uhPanel">
+        <div class="uh-body">
+          <div>
+            <div class="uh-tools"><h4 id="uhRoutes">静态线路</h4><label><input type="checkbox" id="uhOnly">只看异常</label></div>
+            <div id="uhList" class="uh-list" aria-labelledby="uhRoutes"></div>
+            <div class="hint uh-note" id="uhScope"></div>
+          </div>
+          <div>
+            <div class="uh-tools"><h4>订单交付</h4><span class="hint" id="uhPending"></span></div>
+            <div class="uh-switch" id="uhSwitch" role="group" aria-label="交付统计视图" hidden>
+              <button type="button" id="uhCompareTab" aria-controls="uhCompare" aria-pressed="true">基线与新增</button>
+              <button type="button" id="uhRollingTab" aria-controls="uhMetrics" aria-pressed="false">滚动统计</button>
+            </div>
+            <div id="uhCompare" hidden></div>
+            <div id="uhMetrics"></div>
+          </div>
+        </div>
+        <details class="hint uh-note"><summary>如何判定线路恢复与首次交付？</summary>
+          <p>基线取固定分界点前 24 小时的终态订单。本版统计此后新建、尝试记录完整且全部由当前版本派号的终态订单，最长回看 30 天，包含上传前失败。下方另列同期各版本至少一次有上传记录的订单。断连率分别按涉及订单和断连尝试计算，越低越好。缺少样本或提交记录不足的比率显示为「—」。两组样本构成可能不同，无法单凭差值判断优化效果。</p>
+          <p>原图核验覆盖率按成功单中已有明确结论的比例计算，包括已核实、不符和搜图。原图匹配率只算核实通过的成功单。探测后验证按连续两次探测通过后的实单上传尝试统计，分母包含上传成功、断连和其他结果。换绑线路仅统计最近登录后更换静态代理、且实际上传线路与当前绑定一致的尝试，单独观察，不计为原线路自动恢复。</p>
+          <p>同一静态 HTTP 代理下的账号归为一组。仅检查存储节点连通性，不带素材或账号身份。两次探测通过后，等待下一笔正常订单验证上传。旧记录缺少线路标记时按绑定关系推断，断连阶段不明时保留未知。</p>
+          <p>订单按完成时间统计，包含所有线路。成功和首次直接交付都以终态订单为分母。首次交付要求一次尝试、末次身份匹配且校验通过，排除找回和重试单。其中单次提交直出要求仅一次视频提交并有完成记录，占比也按终态订单计算。另列已发起追加确认的首次交付及记录不足的笔数。原图核验只看成功单的逐图绑定回执，无法核实不代表未用原图。</p>
+        </details>
+      </div>
+    </div>
     <div class="card">
       <div class="toolbar">
         <h1 class="page-title">代理列表</h1>
@@ -1470,7 +1726,7 @@ input[type=checkbox]:active{transform:scale(.88)}
           <select id="proxyScope" aria-label="代理平台" onchange="pageState('proxies').page=1;renderProxies()">
             <option value="">全部平台</option><option value="doubao">国内 · 豆包</option><option value="dola">海外 · Dola</option>
           </select>
-          <input type="search" id="search_proxies" style="padding:6px 10px;border:1px solid var(--line);border-radius:8px;font-size:13px;background:var(--bg);color:var(--text);width:220px" placeholder="搜索名称 / 地址 / 用户名 / 备注" oninput="setSearch('proxies',this.value)">
+          <input type="search" id="search_proxies" style="padding:6px 10px;border:1px solid var(--line);border-radius:8px;font-size:13px;background:var(--bg);color:var(--text);width:220px" placeholder="搜索 #编号 / 名称 / 地址 / 用户名 / 备注" oninput="setSearch('proxies',this.value)">
           <button class="btn" onclick="selAllToggle('proxies')">全选本页 / 取消</button>
           <button class="btn" onclick="EmployeePanel.assign(true)">选中参与自动分配</button>
           <button class="btn" onclick="EmployeePanel.assign(false)">取消自动分配</button>
@@ -1653,6 +1909,8 @@ input[type=checkbox]:active{transform:scale(.88)}
   </div>
 </div>
 
+<script src="phone-logins.js"></script>
+<script src="upload-health.js"></script>
 <script src="/employee.js"></script>
 <script src="orbit.js"></script>
 <script>
@@ -1679,7 +1937,7 @@ let autoRefresh=true, curTab='dash', timer=null;
 function q(s){return document.querySelector(s);}
 let dialogEpoch=0;
 function show(id){document.getElementById(id).style.display='flex';}
-function hide(id){if(id==='dlg'){dialogEpoch++;stopLoginProgress();closeSelPick();if(typeof closeModelList==='function')closeModelList();if(typeof closePriorityList==='function')closePriorityList();['#f_ppass','#f_pass','#f_totp','#f_cookies','#f_phone','#f_name','#loginCode','#kdl_id','#kdl_secret'].forEach(s=>{const pw=q(s);if(pw)pw.value='';});const pw=q('#f_ppass');if(pw)pw.type='password';}document.getElementById(id).style.display='none';}
+function hide(id){if(id==='dlg'){dialogEpoch++;stopLoginProgress();closeSelPick();if(typeof closeModelList==='function')closeModelList();if(typeof closePriorityList==='function')closePriorityList();['#f_ppass','#f_pass','#f_totp','#f_cookies','#f_phone','#phoneList','#f_name','#loginCode','#kdl_id','#kdl_secret'].forEach(s=>{const pw=q(s);if(pw)pw.value='';});const pw=q('#f_ppass');if(pw)pw.type='password';}document.getElementById(id).style.display='none';}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 /** 用户 / 上游数据（账号名、代理名、备注、dola 原话…）：转义并标 translate="no"，面板多语言不会把它当文案改写 */
 function noTr(s){return '<span translate="no">'+esc(s)+'</span>';}
@@ -1732,6 +1990,8 @@ function api(path,opts={}){
 
 let loginExitTimer=0;
 function showLogin(){
+  if(typeof PhoneLogins!=='undefined')PhoneLogins.reset();
+  if(typeof PhoneIntake!=='undefined')PhoneIntake.reset();
   clearTimeout(loginExitTimer);
   if(listDetail)closeListDetail();
   hide('dlg');hide('thumbModal');clearThumbs();const m=q('#loginMask');
@@ -3356,10 +3616,10 @@ async function startUpscale(id,secs){
 }
 
 /* ---- 仪表盘 ---- */
-function statCard(id,label,value,icon,extra=''){
-  return `<div class="stat s${id}">
+function statCard(id,label,value,icon,{extra='',unit='',hint=''}={}){
+  return `<div class="stat s${id}"${hint?' title="'+esc(hint)+'"':''}>
     <div class="l">${label}${extra?'<small>'+esc(extra)+'</small>':''}</div>
-    <div class="v${String(value).length>5?' long':''}">${esc(value)}</div>
+    <div class="v${String(value).length+(unit?2:0)>5?' long':''}">${esc(value)}${unit?'<small>'+esc(unit)+'</small>':''}</div>
     <svg viewBox="0 0 72 72" aria-hidden="true">
       <g stroke-width="1" transform="rotate(-32 36 36)">
         <circle cx="36" cy="36" r="25" opacity=".24" fill="currentColor" fill-opacity=".26"/>
@@ -3369,6 +3629,41 @@ function statCard(id,label,value,icon,extra=''){
       <g transform="translate(22 22) scale(1.17)">${icon}</g>
     </svg>
   </div>`;
+}
+
+// remaining 已按各号的上限和记账周期计算。用 null 区分未接入该平台和额度已用完。
+function estimatePoolQuota(accounts){
+  const quota={doubao:null,dola:null,shortVideos:0};
+  for(const a of accounts){
+    const site=a.site==='doubao'?'doubao':'dola';
+    quota[site]??=0;
+    if(!a.scheduling||a.duplicate_of||a.cooling||a.rate_limited||a.quota_blocked
+      ||!['满额','半额','生成中'].includes(a.group))continue;
+    const left=Math.max(0,Number(a.remaining)||0);
+    if(site==='doubao'){
+      quota.doubao+=left;
+    }else{
+      const points=a.credit_balance==null?left:Math.max(0,Math.min(left,a.credit_balance));
+      quota.dola+=points;
+      quota.shortVideos+=Math.floor(points/2); // 不同账号的零散点数不能合用
+    }
+  }
+  return quota;
+}
+const DOUBAO_QUOTA_HINT='按可用豆包号的本地上限减去近 24 小时已记账条数估算，实际额度以上游为准。';
+const DOLA_QUOTA_HINT='按可用 Dola 号的今日剩余点数估算，实际消耗取决于模型和时长。';
+function quotaCard({doubao,dola}){
+  const label='预计剩余额度';
+  if(doubao!=null&&dola!=null){
+    return `<div class="stat s5" title="${DOUBAO_QUOTA_HINT}${DOLA_QUOTA_HINT}">
+      <div class="l">${label}</div>
+      <div class="quota-pair"><span>豆包 <b>${doubao}</b> 条</span><span>Dola <b>${dola}</b> 点</span></div>
+    </div>`;
+  }
+  const icon='<path d="M4 18a10 10 0 1 1 16 0H4ZM12 14l5-6"/><circle cx="12" cy="14" r="1.5"/>';
+  const options=doubao!=null?{extra:'豆包',unit:'条',hint:DOUBAO_QUOTA_HINT}
+    :dola!=null?{extra:'Dola',unit:'点',hint:DOLA_QUOTA_HINT}:{hint:'暂无账号'};
+  return statCard(5,label,doubao??dola??'—',icon,options);
 }
 
 function trendPlot(days){
@@ -3405,14 +3700,16 @@ function trendPlot(days){
 
 async function loadDash(){
   const st=await api('/api/admin/stats');
+  const quota=estimatePoolQuota(st.per_account);
   const sr=st.success_rate==null?'—':(st.success_rate*100).toFixed(0)+'%';
   q('#statCards').innerHTML=[
     statCard(1,'今日出片',st.today_completed,'<rect x="2.5" y="4.5" width="19" height="15" rx="3"/><path d="m10 9 5 3-5 3Z"/>'),
     statCard(2,'今日失败',st.today_failed,'<circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 3v.2"/>'),
     statCard(3,'成功率',sr,'<path d="M21 12a9 9 0 1 1-5-8M8 11l4 4 9-10"/>'),
-    statCard(4,'可用号',st.available_accounts+'/'+st.total_accounts,'<circle cx="10" cy="8" r="3.5"/><path d="M3 20a7 7 0 0 1 14 0M16 5a3.5 3.5 0 0 1 0 6.5M18 14q3 1 3 5"/>','剩余 '+st.total_remaining+' 点')
+    statCard(4,'可用号',st.available_accounts+'/'+st.total_accounts,'<circle cx="10" cy="8" r="3.5"/><path d="M3 20a7 7 0 0 1 14 0M16 5a3.5 3.5 0 0 1 0 6.5M18 14q3 1 3 5"/>'),
+    quotaCard(quota)
   ].join('');
-  renderGroupBar(st,'#poolGroups',true);
+  renderGroupBar(st,'#poolGroups',true,quota);
   const chart=q('#chart'),plot=trendPlot(st.per_day);
   // 自动刷新时保留读数的键盘焦点。
   if(chart._plot!==plot){
@@ -3455,6 +3752,9 @@ function statusBadge(a){
   if(a.login_ok===0)return '<span class="badge b-red">登录失效</span>';
   return '<span class="tiny">—</span>';
 }
+function alreadyInPool(job){
+  return job.phase==='duplicate'||job.error==='该豆包账号已入池，请勿重复添加';
+}
 function addJobRecovered(account,job){
   return !!(job&&job.kind==='add'&&job.status==='failed'
     &&account.login_ok===1&&Number(job.finished_at)>0
@@ -3463,12 +3763,12 @@ function addJobRecovered(account,job){
 function accountRunBadge(account,job){
   if(pendingVerifications.has(account.name)||account.busy)return statusBadge(account);
   if(job&&job.kind==='add'&&job.status==='running')return '<span class="badge b-blue">加号中</span>';
-  if(job&&job.kind==='add'&&job.status==='failed'&&!addJobRecovered(account,job))
+  if(job&&job.kind==='add'&&job.status==='failed'&&!alreadyInPool(job)&&!addJobRecovered(account,job))
     return '<span class="badge b-red">加号失败</span>';
   return statusBadge(account);
 }
 function accountJobNote(account,job){
-  if(!job||job.status!=='failed')return '';
+  if(!job||job.status!=='failed'||alreadyInPool(job))return '';
   const recovered=addJobRecovered(account,job);
   return '<details class="tiny" data-section="job"><summary>'+(recovered?'历史加号失败（之后验证已通过）':'查看加号失败原因')
     +'</summary>'+noTr(job.error||'未记录原因')+'</details>';
@@ -3479,7 +3779,7 @@ function loginEnvironmentNote(account){
   if(!env.login_recorded)return '<div class="tiny" title="历史登录环境没有采集记录">登录环境：未记录</div>';
   const method=env.method==='google'?'Google':env.method==='phone'?'手机号登录':env.method==='qr'?'扫码':env.method==='apple'?'Apple':env.method||'未知';
   const loginProxy=env.login_proxy_source==='unknown'?'未记录':`${env.login_proxy_name||'未知'}${env.login_proxy_protocol?' · '+env.login_proxy_protocol:''}`;
-  const currentProxy=`${env.current_proxy_name||'未知'}${env.current_proxy_protocol?' · '+env.current_proxy_protocol:''}`;
+  const currentProxy=`${account.proxy_display_name||env.current_proxy_name||'未知'}${env.current_proxy_protocol?' · '+env.current_proxy_protocol:''}`;
   const changed=env.proxy_changed_since_login===true
     ?'<span style="color:var(--danger,#d33)">登录后代理有变化</span>'
     :env.proxy_changed_since_login===false?'登录后代理未变化':'无法比较代理变化';
@@ -3591,10 +3891,9 @@ function groupBadge(a){
   return '<span class="badge '+(GROUP_STYLE[g]||'b-gray')+'" title="'+esc(a.group_reason||g)+'">'+esc(g)+'</span>'
     +(a.group_reason?'<div class="tiny">'+esc(a.group_reason)+'</div>':'');
 }
-function renderGroupBar(d,container,jump){
+function renderGroupBar(d,container,jump,quota=estimatePoolQuota(d.accounts)){
   const g=d.groups||{};
   const n=k=>g[k]||0;
-  const pts=d.remaining_points||0;
   const go=(key)=>jump?("setGroupFilterGo('"+key+"')"):("setGroupFilter('"+key+"')");
   const btn=(key,label,count,extra)=>'<button class="gbtn'+(groupFilterVal===key?' on':'')+'"'
     +' aria-pressed="'+(groupFilterVal===key)+'" onclick="'+go(key)+'" title="'+esc(extra||('筛选 '+label))+'">'
@@ -3603,21 +3902,20 @@ function renderGroupBar(d,container,jump){
   const filters=
     btn('all','全部',d.all_count||0,'显示全部账号（含风控/待激活）')+
     btn('valid','有效',d.valid_count||0,'正常组：满额+半额+冷却+生成中')+sep+
-    btn('满额','满额',n('满额'),'剩余 4 点：按模型和时长所需额度派发')+
-    btn('半额','半额',n('半额'),'剩余 2～3 点：按模型和时长所需额度派发')+
-    btn('冷却','冷却',n('冷却'),'剩余 0/1 点：不派发，每日额度刷新后回满额')+
+    btn('满额','满额',n('满额'),'豆包还有可用条数，或 Dola 点数已满')+
+    btn('半额','半额',n('半额'),'Dola 仍有部分可用点数')+
+    btn('冷却','冷却',n('冷却'),'额度不足或上游限流，暂不派发')+
     btn('生成中','生成中',n('生成中'),'正在出片')+sep+
     btn('风控','风控',n('风控'),'发你好不回复或被登出：永久停留，需人工恢复')+
     btn('待激活','待激活',n('待激活'),'新号，尚未完成首次激活探测')+
     btn('异常','异常',n('异常'),'派发后 5 分钟无回执，到期自动恢复');
   const points=
-    '<span class="gbtn points" title="正常组（满额+半额+冷却+生成中）的剩余总额度；'
-      +'seedance-2.5 每条 2 点、seedance-2.0-fast 每条 3 点">剩余额度 <b>'+pts+'</b> 点'
-      +'<span class="n">≈2.5 可出 '+Math.floor(pts/2)+' 条</span></span>'
-    +(work15On()&&d.accounts?'<span class="gbtn points" title="2.0 的 15 秒（工作模式）：每号每 7 天 1 条，和每日点数分开">'
+    (quota.doubao==null?'':`<span class="gbtn points" title="${DOUBAO_QUOTA_HINT}">豆包预计剩余 <b>${quota.doubao}</b> 条<span class="n">近 24 小时滚动</span></span>`)
+    +(quota.dola==null?'':`<span class="gbtn points" title="${DOLA_QUOTA_HINT}">Dola 剩余 <b>${quota.dola}</b> 点<span class="n">按 2 点/条约 ${quota.shortVideos} 条</span></span>`)
+    +(quota.dola!=null&&work15On()&&d.accounts?'<span class="gbtn points" title="2.0 的 15 秒（工作模式）：每号每 7 天 1 条，和每日点数分开">'
       +'15 秒可用 <b>'+workReadyCount(d.accounts)+'</b> 条</span>':'');
   if(jump){
-    q(container).innerHTML=filters+sep+points;
+    q(container).innerHTML=filters+(points?sep+points:'');
     moveGroupInd(q(container));
   }else{
     const bar=q('#groupBar');
@@ -3628,7 +3926,7 @@ function renderGroupBar(d,container,jump){
 /** 出口显示名（HTML）：直连 / 绑定的代理名 + host:port（egress 本身已去掉代理凭据）。 */
 function egressLabel(e,accs){
   if(!e||e==='direct')return '服务器直连（未配代理）';
-  const names=[...new Set(accs.filter(x=>x.effective_egress===e&&x.proxy_name).map(x=>x.proxy_name))];
+  const names=[...new Set(accs.filter(x=>x.effective_egress===e&&x.proxy_name).map(x=>x.proxy_display_name||x.proxy_name))];
   const host=e.replace(/^[a-z0-9]+:\/\//i,'').replace(/#.*$/,'');
   return noTr((names.length?names.join(' / ')+' · ':'')+host);
 }
@@ -3724,17 +4022,27 @@ function workReadyCount(accounts){
 }
 function loadAccounts(){
   if(accountLoad)return accountLoad;
+  const revision=typeof PhoneLogins!=='undefined'?PhoneLogins.revision:null;
   accountLoad=Promise.all([api('/api/admin/accounts'),api('/api/admin/jobs')]).then(([a,j])=>{
     // 30 秒要两个号各出 15 秒，测试生成只用一个号，不提供
     if(Array.isArray(a.v20_durations)&&a.v20_durations.length)TEST_GEN_DURATIONS['seedance-2.0-fast']=a.v20_durations.filter(d=>d!==30);
     if(a.login_platforms)loginPlatforms=a.login_platforms;
+    if(revision!=null&&revision===PhoneLogins.revision)PhoneLogins.sync(j.jobs||{},j.phone_concurrency);
+    const opened=listDetail?.kind==='accounts'&&listDetail.generations;
+    const previous=opened&&accountRows.find(x=>x.name===listDetail.id);
     accountSnapshot={a,j};renderAccounts();
+    if(opened&&listDetail){
+      const current=accountRows.find(x=>x.name===listDetail.id);
+      if(current?.account_no!==previous?.account_no)closeListDetail();
+      else if(JSON.stringify(previous?.generation_stats)!==JSON.stringify(current?.generation_stats))
+        loadGenerationPage(opened.page,opened.status,opened.type,true);
+    }
   }).finally(()=>{accountLoad=null;});
   return accountLoad;
 }
 /* 账号排序：点表头切换，选择记在本机。没有邮箱或创建时间的号不管升降序都沉底。 */
 const ACC_SORT_DEFAULT={key:'created',dir:'desc'};
-const ACC_SORT_KEYS={name:x=>x.name||'',email:x=>x.email||'',created:x=>x.created_at||0};
+const ACC_SORT_KEYS={number:x=>x.account_no||0,name:x=>x.name||'',email:x=>x.email||'',created:x=>x.created_at||0,rate:x=>x.generation_stats?.success_rate};
 let accSort=loadAccSort();
 function loadAccSort(){
   try{
@@ -3744,7 +4052,8 @@ function loadAccSort(){
 }
 function compareAccounts(x,y,sort){
   const pick=ACC_SORT_KEYS[sort.key],a=pick(x),b=pick(y);
-  if(!a||!b)return a?-1:b?1:0;
+  const empty=v=>sort.key==='rate'?v==null:!v;
+  if(empty(a)||empty(b))return empty(a)===empty(b)?0:empty(a)?1:-1;
   const order=typeof a==='number'?a-b:String(a).localeCompare(String(b),undefined,{numeric:true,sensitivity:'base'});
   return sort.dir==='asc'?order:-order;
 }
@@ -3766,9 +4075,19 @@ function renderAccounts(){
   const hint=q('#resetHint');
   if(hint&&a.next_reset_at)hint.textContent=`Dola 额度重置：${a.reset_tz} 每天 ${a.reset_hour}:00（下次 ${fmt(a.next_reset_at)}）· 豆包按近 24 小时滚动统计`;
   renderEgressWarn(a);
+  const number=/^#(\d+)$/.exec(SEARCH.accounts);
+  // 新申请的名称可能只是登录手机号。只按本次身份判重返回的稳定序号关联原账号。
+  const duplicateNos=new Set();
+  if(SEARCH.accounts&&!number){
+    for(const [name,job] of Object.entries(jobs)){
+      if(job.phase==='duplicate'&&searchHit('accounts',name,job.phone_tail))
+        for(const no of job.duplicate_account_nos||[])duplicateNos.add(no);
+    }
+  }
   const matches=a.accounts.filter(x=>(srcFilterVal==='all'||x.source===srcFilterVal)
-    &&searchHit('accounts',x.name,x.email,x.note,x.proxy_name,x.effective_egress,x.exit_ip,x.group,
-      x.group_reason,x.source==='cookie'?'Cookie 载入':x.source==='apple'?'Apple 登录':'账号登录',x.site==='doubao'?'豆包 doubao':'dola'));
+    &&(number?x.account_no===Number(number[1]):
+      duplicateNos.has(x.account_no)||searchHit('accounts',x.name,x.email,x.note,x.proxy_display_name,x.proxy_name,x.effective_egress,x.exit_ip,x.group,
+        x.group_reason,x.source==='cookie'?'Cookie 载入':x.source==='apple'?'Apple 登录':'账号登录',x.site==='doubao'?'豆包 doubao':'dola')));
   const groups={};
   matches.forEach(x=>{groups[x.group]=(groups[x.group]||0)+1;});
   renderGroupBar({...a,groups,all_count:matches.length,valid_count:GROUP_ACTIVE.reduce((n,k)=>n+(groups[k]||0),0)});
@@ -3780,19 +4099,23 @@ function renderAccounts(){
   const inPool=new Set(allAccountNames);
   // 登录中的账号暂时没有池内记录，保留原有的第一页进度和失败处理入口。
   const pending=pageState('accounts').page!==1?[]:Object.entries(jobs)
+    .filter(([,job])=>!(job.method==='phone'&&job.status==='running'&&j.phone_concurrency!=null&&typeof PhoneLogins!=='undefined'))
     .filter(([n,j])=>j.kind==='add'&&!inPool.has(n)&&['running','failed'].includes(j.status))
+    .filter(([n,j])=>!number&&searchHit('accounts',n,j.email,j.phone_tail))
     .sort((a,b)=>(b[1].started_at||0)-(a[1].started_at||0))
     .map(([name,job])=>({name,email:job.email,created_at:job.started_at,pendingJob:job}));
-  scheduleAddJobPoll(jobs,inPool);
+  scheduleAddJobPoll(jobs,j.phone_concurrency);
   accountRows=pending.concat(current);
   q('#accountCount').textContent=filteredNames.length===a.accounts.length?'共 '+a.accounts.length+' 个':'匹配 '+filteredNames.length+' 个';
+  const byNumber=accSortHead('number','序号');
   const byName=accSortHead('name','账号')+' / '+accSortHead('email','邮箱');
   const byTime=accSortHead('created','创建时间');
-  q('#accountSortName').innerHTML=byName;
+  q('#accountSortName').innerHTML=byNumber+' / '+byName;
   q('#accountSortTime').innerHTML=byTime;
-  q('#accountSortSmall').innerHTML=accSortHead('name','账号')+accSortHead('email','邮箱')+byTime;
+  q('#accountSortRate').innerHTML=accSortHead('rate','累计成功率');
+  q('#accountSortSmall').innerHTML=byNumber+accSortHead('name','账号')+accSortHead('email','邮箱')+byTime+accSortHead('rate','成功率');
   const empty=a.accounts.length?'没有匹配的账号<button class="btn" onclick="resetAccountFilters()">清除筛选</button>':'暂无账号';
-  updateListRows('#accountRows',accountRows.map(x=>x.name),accountRows.map(x=>accountRow(x,jobs[x.name])),9,empty);
+  updateListRows('#accountRows',accountRows.map(x=>x.name),accountRows.map(x=>accountRow(x,jobs[x.name])),10,empty);
   // 手动勾选会改动 DOM 属性，但不会改动上次缓存的行文本。
   document.querySelectorAll('#accountRows input[data-name]').forEach(cb=>{cb.checked=selAccounts.has(cb.dataset.name);});
   document.querySelectorAll('#accountRows .sw input').forEach(cb=>{cb.checked=cb.defaultChecked;});
@@ -3820,7 +4143,7 @@ function accountSource(x){
 }
 function accountState(x,job){
   const running=pendingVerifications.has(x.name)||x.busy||job?.kind==='add'&&job.status==='running';
-  const failed=job?.kind==='add'&&job.status==='failed'&&!addJobRecovered(x,job);
+  const failed=job?.kind==='add'&&job.status==='failed'&&!alreadyInPool(job)&&!addJobRecovered(x,job);
   const badge=running||failed||x.login_ok===0?accountRunBadge(x,job):groupBadge({group:x.group,group_reason:''});
   if(pendingVerifications.has(x.name))return badge;
   const reason=x.group_reason||'';
@@ -3836,17 +4159,108 @@ function accountQuota(x){
   return `<b>${esc(value??'—')}</b> / ${esc(x.limit??'—')} ${doubao?'条':'点'}
     <span class="tiny">${doubao?'24 小时已出':'今日剩余'}</span>`;
 }
+function generationRate(stats){
+  if(stats?.success_rate==null)return '—';
+  const value=Number(stats.success_rate);
+  if(value===0&&stats.completed)return '<0.01%';
+  if(value===100&&stats.failed)return '>99.99%';
+  return value+'%';
+}
+function generationCell(x){
+  const s=x.generation_stats;
+  if(!s)return '<span class="tiny">—</span>';
+  if(!s.total)return '<span class="tiny">暂无记录</span>';
+  const title=`查看生成记录 · 成功 ${s.completed} · 失败 ${s.failed} · 共 ${s.total} 次`;
+  return `<button type="button" class="gen-open" title="${esc(title)}" aria-label="${esc(x.name+' '+title)}"
+      onclick="openGenerationHistory(this.closest('tr').dataset.record)">
+    <b>${esc(generationRate(s))}</b><span class="gen-bar" aria-hidden="true"><i style="width:${Number(s.success_rate)}%"></i></span>
+    <span class="tiny"><span class="ok">成功 ${esc(s.completed)}</span> · <span class="bad">失败 ${esc(s.failed)}</span></span></button>`;
+}
+function openGenerationHistory(name){
+  openListDetail('accounts',name);
+  loadGenerationPage();
+}
+const GENERATION_PAGE_SIZE=10;
+async function loadGenerationPage(page=1,status='',type='',refreshOnly=false){
+  const detail=listDetail;
+  if(detail?.kind!=='accounts')return;
+  const params=new URLSearchParams({limit:GENERATION_PAGE_SIZE,offset:(page-1)*GENERATION_PAGE_SIZE});
+  if(status)params.set('status',status);
+  if(type)params.set('task_type',type);
+  const history=detail.generations=refreshOnly?{...detail.generations}:{page,status,type,loading:true};
+  if(!refreshOnly)syncListDetail('accounts');
+  try{
+    const data=await api('/api/admin/accounts/'+encodeURIComponent(detail.id)+'/generations?'+params);
+    history.error='';
+    history.records=data.records;
+    history.more=data.has_more;
+  }catch(e){history.error=e.message||'无法读取记录';}
+  history.loading=false;
+  if(listDetail===detail&&detail.generations===history){
+    syncListDetail('accounts');
+    if(!refreshOnly)q('#generationHistory')?.scrollIntoView({block:'start'});
+  }
+}
+function generationItem(r){
+  const failed=r.status==='failed',label=failed?'失败':r.recovered?'取回成功':'成功';
+  const spec=r.task_type==='image'?'图片':'视频'+(r.duration?' · '+r.duration+' 秒':'');
+  return `<div class="gen-item">
+    <div class="detail-line"><span class="badge b-${failed?'red':'green'}">${label}</span>
+      <span>${fmt(r.started_at)}</span><span class="tiny">${esc(spec)}</span>${taskIdButton(r)}</div>
+    <div class="tiny" translate="no">${esc(pubModel(r.model))} · 第 ${esc(r.attempt)} 次尝试${r.id.startsWith('test_')?' · 测试生成':''}</div>
+    ${failed?'<div class="err">'+noTr(r.error||'未记录失败原因')+'</div>':''}</div>`;
+}
+function generationSection(x){
+  const s=x.generation_stats;
+  if(!s)return '';
+  if(!s.total)return detailSection('生成记录','<div class="tiny">暂无已结束的生成记录</div>');
+  const summary=`<div class="gen-counts"><b>成功率 ${esc(generationRate(s))}</b><span>累计 ${esc(s.total)} 次</span>
+    <span class="ok">成功 ${esc(s.completed)}</span><span class="bad">失败 ${esc(s.failed)}</span></div>
+    <div class="tiny">按账号每次尝试统计，含测试生成。生成中和取回中的尝试不计入成功率。</div>`;
+  const h=listDetail?.id===x.name&&listDetail.generations;
+  const toggle=h?'listDetail.generations=null;syncListDetail(\'accounts\')':'loadGenerationPage()';
+  let body='';
+  if(h){
+    const {page,status,type}=h;
+    const filter=(key,label,byType=false)=>`<button type="button" class="gbtn${(byType?type:status)===key?' on':''}"
+      aria-pressed="${(byType?type:status)===key}" onclick="loadGenerationPage(1,'${byType?status:key}','${byType?key:type}')">${label}</button>`;
+    const nav=(n,label,disabled)=>`<button type="button" class="btn" ${disabled?'disabled':''} onclick="loadGenerationPage(${n},'${status}','${type}')">${label}</button>`;
+    body=`<div class="gen-filters">
+      <div class="gen-types" role="group" aria-label="生成结果">${filter('','全部')}${filter('completed','成功')}${filter('failed','失败')}</div>
+      <div class="gen-types" role="group" aria-label="生成类型">${filter('','全部类型',true)}${filter('video','视频',true)}${filter('image','图片',true)}</div></div>`;
+    if(h.loading)body+='<div class="tiny" role="status">正在读取记录…</div>';
+    else if(h.error)body+='<div class="err">'+esc(h.error)+'</div>'+nav(page,'重新加载');
+    else{
+      body+=h.records.map(generationItem).join('')||'<div class="tiny">没有符合条件的记录</div>';
+      if(page>1||h.more)body+=`<div class="gen-pages">${nav(page-1,'上一页',page<=1)}<span class="tiny">第 ${page} 页</span>${nav(page+1,'下一页',!h.more)}</div>`;
+    }
+  }
+  return `<section id="generationHistory"><h3>生成记录<button type="button" class="link-btn" aria-expanded="${!!h}" onclick="${toggle}">${h?'收起明细':'查看明细'}</button></h3>${summary}${body}</section>`;
+}
 function accountQuickActions(x){
   const verifying=pendingVerifications.has(x.name)||x.operation==='verifying';
   return `<button class="btn" ${verifying||x.busy?'disabled':''} data-name="${esc(x.name)}" onclick="verify(this.dataset.name,this)">${verifying?'验证中':'验证'}</button>
     <button class="btn" data-name="${esc(x.name)}" onclick="openTestGen(this.dataset.name)">测试生成</button>`;
 }
+function duplicateNote(job){
+  const refs=(job.duplicate_account_nos||[]).map(no=>{
+    const account=allAccounts.find(a=>a.account_no===no);
+    return '#'+no+(account?' '+account.name:'（已不在池内）');
+  });
+  return refs.length?'登录身份匹配 '+refs.join('、')+'，本次未新增':'该豆包账号已入池，本次未新增';
+}
 function pendingActions(x,full){
   const j=x.pendingJob,name=esc(x.name);
+  if(alreadyInPool(j))return '';
   if(j.status==='running')return `<button class="btn btn-p" data-name="${name}" data-label="${esc(j.label||'添加账号')}" onclick="openLoginProgress(this.dataset.name,this.dataset.label)">${j.challenge?'处理登录验证':j.qr_image?'查看扫码二维码':'查看登录进度'}</button>`;
-  return (j.retryable?`<button class="btn" data-name="${name}" onclick="retryAddJob(this.dataset.name)">重试</button>`
+  const screenshot=j.method==='phone'&&j.job_id&&['saved','layout_only'].includes(j.screenshot)
+    ?`<button class="btn" data-job="${esc(j.job_id)}" onclick="PhoneLogins.viewScreenshot(this.dataset.job)">查看截图</button>`:'';
+  return screenshot+(j.retryable?`<button class="btn" data-name="${name}" onclick="retryAddJob(this.dataset.name)">重试</button>`
     :`<button class="btn" data-name="${name}" onclick="retryLogin(this.dataset.name)">重新添加</button>`)
     +(full?`<button class="btn btn-danger" data-name="${name}" onclick="deleteAddJob(this.dataset.name)">删除</button>`:'');
+}
+function accountNumber(x){
+  return x.account_no?`<span class="account-no" translate="no">#${esc(x.account_no)}</span>`:'';
 }
 function accountRow(x,job){
   const n=esc(x.name),p=x.pendingJob;
@@ -3854,14 +4268,16 @@ function accountRow(x,job){
   const subtitle=x.email||(x.last_used_at?'上次使用 '+fmt(x.last_used_at).slice(5):'');
   const state=p?(p.status==='running'
     ?`<span class="badge b-blue">加号中 ${Math.max(0,Math.round(Date.now()/1000-(p.started_at||Date.now()/1000)))}s</span><span class="tiny">${esc(p.stage)}</span>`
+    :alreadyInPool(p)?`<span class="badge b-gray">已入池</span><span class="tiny" title="${esc(duplicateNote(p))}">${esc(duplicateNote(p))}</span>`
     :`<span class="badge b-red">加号失败</span><span class="tiny">${esc(p.error)}</span>`):accountState(x,job);
-  const proxy=x.proxy_name||(x.site==='doubao'?'主机直连':'默认代理');
+  const proxy=x.proxy_display_name||x.proxy_name||(x.site==='doubao'?'主机直连':'默认代理');
   return `<tr data-record="${n}">
     <td class="t-select">${p?'':checkbox}</td>
-    <td class="a-name"><span class="account-id list-clip" title="${n}" translate="no">${n}</span><span class="tiny" translate="no">${esc(subtitle)}</span></td>
+    <td class="a-name"><span class="account-id list-clip" title="${n}" translate="no">${accountNumber(x)}${n}</span><span class="tiny" translate="no">${esc(subtitle)}</span></td>
     <td class="a-source">${p?esc(p.label):accountSource(x)}</td>
     <td class="a-state">${state}</td>
     <td class="a-quota">${p?'—':accountQuota(x)}</td>
+    <td class="a-gen">${p?'—':generationCell(x)}</td>
     <td class="a-proxy">${p?'':`<button title="更改代理 · ${esc(proxy)}" data-proxy="${esc(x.proxy_id)}" onclick="openSetAccountProxy(this.closest('tr').dataset.record,this.dataset.proxy)">${noTr(proxy)}</button>
       <button class="tiny" title="编辑备注" onclick="editNote(this.closest('tr').dataset.record)">${x.note?noTr(x.note):'添加备注'}</button>`}</td>
     <td class="a-sched">${p?'':`<label class="sw"><input type="checkbox" aria-label="调度账号 ${n}" ${x.scheduling?'checked':''} onchange="setSched(this.closest('tr').dataset.record,this.checked)"><i></i></label>`}</td>
@@ -3871,11 +4287,13 @@ function accountRow(x,job){
 }
 function accountDetailContent(x){
   const p=x.pendingJob;
+  if(p&&alreadyInPool(p))return detailSection('已入池',`<div class="detail-line">${noTr(x.name)}</div>
+    <p>${noTr(duplicateNote(p))}</p><p class="tiny">判重依据是豆包登录身份。账号名不代表绑定号码，手机号的隐藏位无法核实。原账号的登录资料、归属和调度设置均未更改。</p>`);
   if(p)return detailSection('添加账号',`<div class="detail-line">${noTr(x.name)}${noTr(p.label)}</div>
     <p class="${p.status==='failed'?'err':'tiny'}">${noTr(p.error||p.stage||'正在添加')}</p>`)
     +detailSection('操作','<div class="detail-actions">'+pendingActions(x,true)+'</div>');
   const job=accountSnapshot.j.jobs?.[x.name],name=esc(x.name);
-  const info=`<div class="detail-line"><b class="account-id" translate="no">${name}</b>${accountQuickActions(x)}</div>
+  const info=`<div class="detail-line"><b class="account-id" translate="no">${accountNumber(x)}${name}</b>${accountQuickActions(x)}</div>
     <dl><dt>邮箱</dt><dd>${accLabel(x)}</dd>
       <dt>来源</dt><dd>${srcBadge(x)}${sameLoginNote(x)}</dd>
       <dt>分组</dt><dd>${groupBadge(x)}</dd>
@@ -3884,7 +4302,7 @@ function accountDetailContent(x){
       <dt>用量额度</dt><dd>${quotaCell(x,true)}</dd>
       <dt>最近使用</dt><dd>${fmt(x.last_used_at)}</dd>
       <dt>创建时间</dt><dd>${fmt(x.created_at)}</dd></dl>`;
-  const network=`<div class="detail-line">${noTr(x.proxy_name||(x.site==='doubao'?'主机直连':'默认代理'))}
+  const network=`<div class="detail-line">${noTr(x.proxy_display_name||x.proxy_name||(x.site==='doubao'?'主机直连':'默认代理'))}
       <button class="btn" data-proxy="${esc(x.proxy_id)}" onclick="openSetAccountProxy(listDetail.id,this.dataset.proxy)">更改代理</button></div>
     ${x.proxy_mode||x.exit_ip?`<div class="detail-line">出口 ${noTr(x.exit_ip||'未探测')}
       ${['dynamic','extract'].includes(x.proxy_mode)?'<button class="btn" onclick="rotateIp(listDetail.id)">换IP</button>':''}
@@ -3896,7 +4314,7 @@ function accountDetailContent(x){
     ${['风控','待激活'].includes(x.group)?'<button class="btn" onclick="probeHello(listDetail.id)">你好探测</button>':''}
     ${['风控','异常'].includes(x.group)?`<button class="btn" onclick="recoverAccount(listDetail.id,'${x.group==='异常'?'abnormal':'risk'}')">恢复</button>`:''}
     <button class="btn btn-danger" onclick="delAccount(listDetail.id)">删除账号</button></div>`;
-  return '<section>'+info+'</section>'+detailSection('登录与代理',network)
+  return '<section>'+info+'</section>'+generationSection(x)+detailSection('登录与代理',network)
     +detailSection('备注','<div class="detail-note">'+noTr(x.note||'暂无备注')+'</div>','<button class="link-btn" onclick="editNote(listDetail.id)">编辑备注</button>')
     +detailSection('更多操作',actions);
 }
@@ -3914,8 +4332,9 @@ async function deleteAddJob(name){
 }
 let addJobPollTimer=null;
 /** 有加号任务在跑时每 2 秒刷一次账号页（平时 10 秒），跑完立刻显示新号。 */
-function scheduleAddJobPoll(jobs,inPool){
-  const running=Object.entries(jobs).some(([n,j])=>j.kind==='add'&&j.status==='running');
+function scheduleAddJobPoll(jobs,phoneConcurrency){
+  const running=Object.values(jobs).some(j=>j.kind==='add'&&j.status==='running'
+    &&!(j.method==='phone'&&phoneConcurrency!=null&&typeof PhoneLogins!=='undefined'));
   if(!running||addJobPollTimer)return;
   addJobPollTimer=setTimeout(()=>{addJobPollTimer=null;if(curTab==='accounts')loadAccounts().catch(()=>{});},2000);
 }
@@ -4410,7 +4829,7 @@ async function batchRecover(){
 }
 
 function proxyChoicesFor(site,currentId){
-  const options=proxyCache.filter(p=>p.enabled&&(p.site_scope||'dola')===site);
+  const options=proxyCache.filter(p=>p.enabled&&(p.site_scope||'dola')===site).sort(proxyOrder);
   options.unshift({id:'',name:site==='doubao'?'解除绑定 · 主机直连':'默认代理（DOLA_PROXY）'});
   if(currentId&&!options.some(p=>p.id===currentId))options.unshift({id:currentId,name:'原代理不可用，请明确选择新网络'});
   return options;
@@ -4423,7 +4842,7 @@ async function openBatchProxy(){
   if(sites.size!==1)return alert('请分别选择同一平台的账号');
   const [site]=sites;
   const opts=proxyChoicesFor(site).map(p=>
-    `<option translate="no" value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+    `<option translate="no" value="${esc(p.id)}">${esc(proxyLabel(p))}</option>`).join('');
   showDlg(`<h2>批量更改代理（${list.length} 个账号）</h2>
     <p class="tiny">修改所选账号的验证与生成网络。解除绑定后豆包直连，Dola 采用默认网络。</p>
     <select id="f_bproxy" style="width:100%;padding:8px 12px;border:1px solid var(--line);border-radius:8px;font-size:13px">${opts}</select>
@@ -4470,7 +4889,7 @@ async function openSetAccountProxy(name,currentId){
   try{const r=await api('/api/admin/proxies');proxyCache=r.proxies||[];}catch(e){return alert(dialogText`${e.message}`);}
   const site=allAccounts.find(a=>a.name===name)?.site||'dola';
   const opts=proxyChoicesFor(site,currentId).map(p=>
-    `<option translate="no" value="${esc(p.id)}" ${p.id===currentId?'selected':''}>${esc(p.name)}</option>`).join('');
+    `<option translate="no" value="${esc(p.id)}" ${p.id===currentId?'selected':''}>${esc(proxyLabel(p))}</option>`).join('');
   showDlg(`<h2>设置账号代理：${noTr(name)}</h2>
     <p class="tiny">修改绑定会改变后续验证和生成网络。豆包解除绑定后直连。</p>
     <select id="f_proxy" style="width:100%;padding:8px 12px;border:1px solid var(--line);border-radius:8px;font-size:13px">${opts}</select>
@@ -4503,7 +4922,7 @@ let addProxyChoices=[],singleAddProxy='',batchAddProxyIds=[];
 async function loadAddProxyChoices(){
   const r=await api('/api/admin/proxies');
   addDefaultProxy=!!r.default_proxy;
-  addProxyChoices=(r.proxies||[]).filter(p=>p.enabled);
+  addProxyChoices=(r.proxies||[]).filter(p=>p.enabled).sort(proxyOrder);
 }
 async function finishAddProxyChoices(epoch){
   try{await loadAddProxyChoices();if(epoch!==dialogEpoch)return;addProxyError=false;}
@@ -4534,12 +4953,12 @@ function addProxyPickerContent(multiple,required=false){
   const fallback=hasDefault?'使用默认代理（DOLA_PROXY）':'由服务主机直连';
   if(multiple)return `<label style="margin-top:12px">添加时绑定代理（可多选）</label>
     <div style="max-height:150px;overflow:auto;margin:6px 0">${choices.map(p=>
-      `<label style="display:flex;align-items:center;gap:8px;margin:6px 0"><input type="checkbox" class="add-proxy-choice" style="width:auto;margin:0" value="${esc(p.id)}" ${batchAddProxyIds.includes(p.id)?'checked':''} onchange="batchAddProxyIds=Array.from(document.querySelectorAll('.add-proxy-choice:checked')).map(x=>x.value)">${noTr(p.name)}</label>`).join('')||'<span class="tiny">暂无已启用代理，请先到代理管理添加</span>'}</div>
+      `<label style="display:flex;align-items:center;gap:8px;margin:6px 0"><input type="checkbox" class="add-proxy-choice" style="width:auto;margin:0" value="${esc(p.id)}" ${batchAddProxyIds.includes(p.id)?'checked':''} onchange="batchAddProxyIds=Array.from(document.querySelectorAll('.add-proxy-choice:checked')).map(x=>x.value)">${noTr(proxyLabel(p))}</label>`).join('')||'<span class="tiny">暂无已启用代理，请先到代理管理添加</span>'}</div>
     <div class="hint">按代理列表顺序轮流分配给新账号，不选则${fallback}。登录或在线验证前完成绑定。</div>`;
   return `<label style="margin-top:12px">添加时绑定代理</label>
     <select id="f_addProxy" style="width:100%;padding:8px 12px;margin:6px 0" onchange="singleAddProxy=this.value">
       <option value="">${required?'请选择账号代理':hasDefault?'默认代理（DOLA_PROXY）':'服务主机直连'}</option>${choices.map(p=>
-        `<option translate="no" value="${esc(p.id)}" ${singleAddProxy===p.id?'selected':''}>${esc(p.name)}</option>`).join('')}
+        `<option translate="no" value="${esc(p.id)}" ${singleAddProxy===p.id?'selected':''}>${esc(proxyLabel(p))}</option>`).join('')}
     </select><div class="hint">${required?'登录前绑定选定代理，未选择时不会发起登录。':'登录或在线验证前完成绑定，未选择时'+fallback+'。'}</div>`;
 }
 let batchAddMode='text';
@@ -4880,12 +5299,19 @@ async function openAddAccount(){
 const loginForms={
   phone:{
     button:'获取短信验证码',
-    beforeName:()=>`<label for="f_phone">手机号（中国大陆 +86）</label>
+    terms:`我已阅读并同意豆包的<a href="https://www.doubao.com/legal/terms" target="_blank" rel="noopener noreferrer">用户协议</a>、<a href="https://www.doubao.com/legal/privacy" target="_blank" rel="noopener noreferrer">隐私政策</a>和<a href="https://www.doubao.com/legal/doubao_account_service_terms" target="_blank" rel="noopener noreferrer">账号服务须知</a>`,
+    batchButton:`<button type="button" class="btn phone-batch-action" onclick="PhoneIntake.open(curTab==='employee')">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="8" y="3" width="8" height="4" rx="1.5"/><path d="M8 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h7M16 5h2a2 2 0 0 1 2 2v5M8 11h7M8 15h4M18 15v6M15 18h6"/>
+      </svg>批量添加手机号<small>每批最多 32 个</small>
+    </button>`,
+    beforeName:(relogin=false)=>`${!relogin&&typeof PhoneIntake!=='undefined'?loginForms.phone.batchButton:''}
+      <label for="f_phone">手机号（中国大陆 +86）</label>
       <input id="f_phone" type="tel" inputmode="tel" autocomplete="off" maxlength="20" placeholder="请输入本人 11 位手机号">`,
-    fields:()=>`<p class="hint">账号名中的手机号和备注会保存。短信验证码只填在下一步的验证框中。</p>
+    fields:()=>`<p class="hint">账号名中的手机号和备注会保存。获取短信后可继续添加其他号码，按账号分别填写验证码。</p>
       <label style="display:flex;gap:8px;align-items:baseline;line-height:1.7">
         <input type="checkbox" id="f_phoneTerms" checked>
-        <span>我已阅读并同意豆包的<a href="https://www.doubao.com/legal/terms" target="_blank" rel="noopener noreferrer">用户协议</a>、<a href="https://www.doubao.com/legal/privacy" target="_blank" rel="noopener noreferrer">隐私政策</a>和<a href="https://www.doubao.com/legal/doubao_account_service_terms" target="_blank" rel="noopener noreferrer">账号服务须知</a></span>
+        <span>${loginForms.phone.terms}</span>
       </label>`,
     values:()=>({phone:loginPhoneNumber(),
       terms_accepted:q('#f_phoneTerms').checked})
@@ -5003,16 +5429,23 @@ async function submitAddAccount(){
       catch(e){return alert('Cookie JSON 格式错误，请检查是否复制完整');}
     }else if(/[\r\n]/.test(body.cookies))return alert('一次只能导入一个账号，请使用单行 Cookie 请求头');
   }
+  if(method.form==='phone'&&typeof PhoneIntake!=='undefined'&&!PhoneIntake.allowRequest())return;
   const button=q('#dlg .row .btn-p'),epoch=dialogEpoch;
   button.disabled=true;
-  try{await api('/api/admin/accounts',{method:'POST',body});}
+  let result;
+  try{result=await api('/api/admin/accounts',{method:'POST',body});}
   catch(e){
     if(epoch!==dialogEpoch)return;
     button.disabled=false;
     if(q('#f_pass'))q('#f_pass').value='';
     return alert(dialogText`${e.message}`);
   }
-  if(epoch===dialogEpoch)openLoginProgress(body.name,method.label);
+  if(body.login_method==='phone'&&typeof PhoneIntake!=='undefined')PhoneIntake.accepted(body.phone);
+  if(epoch===dialogEpoch){
+    if(body.login_method==='phone'&&result.job_id&&typeof PhoneLogins!=='undefined')
+      PhoneLogins.started(body.name,result.job_id,body.phone.slice(-4));
+    else openLoginProgress(body.name,method.label);
+  }
   refresh();
 }
 async function retryLogin(name){
@@ -5195,6 +5628,11 @@ async function cancelLogin(){
 }
 
 /* ---- 代理管理 ---- */
+function proxyLabel(p){return p?.display_name||p?.name||'';}
+function proxyOrder(a,b){
+  return Number(!!b.enabled)-Number(!!a.enabled)
+    ||(a.proxy_no||Number.MAX_SAFE_INTEGER)-(b.proxy_no||Number.MAX_SAFE_INTEGER);
+}
 function proxyProtocolOptions(sel){
   return ['http','https','socks4','socks5'].map(p=>
     `<option value="${p}" ${p===sel?'selected':''}>${p.toUpperCase()}</option>`).join('');
@@ -5245,11 +5683,17 @@ async function loadProxies(){
   proxyCache=r.proxies||[];
   const dp=q('#defaultProxyShow');if(dp)dp.textContent=r.default_proxy?'（'+r.default_proxy+'）':'（未设置）';
   renderProxies();
+  if(curTab==='proxies')await globalThis.UploadHealth?.refresh();
 }
 function renderProxies(){
   const scope=q('#proxyScope')?.value;
-  const matched=proxyCache.filter(p=>(!scope||(p.site_scope||'dola')===scope)&&searchHit('proxies',p.name,p.host,p.port,p.username,p.protocol,p.remark,
-    proxyProbeCache[p.id],p.mode==='extract'?'节点池':p.is_dynamic?'隧道 动态':'静态'));
+  const number=/^#(\d+)$/.exec(SEARCH.proxies);
+  const matched=proxyCache.filter(p=>{
+    if(scope&&(p.site_scope||'dola')!==scope)return false;
+    if(number)return p.proxy_no===Number(number[1]);
+    return searchHit('proxies',proxyLabel(p),p.name,p.host,p.port,p.username,p.protocol,p.remark,
+      proxyProbeCache[p.id],p.mode==='extract'?'节点池':p.is_dynamic?'隧道 动态':'静态');
+  }).sort(proxyOrder);
   const shown=pageRows('proxies',matched,renderProxies);
   shownProxyIds=shown.map(p=>p.id);
   selPrune('proxies',shownProxyIds);
@@ -5257,7 +5701,7 @@ function renderProxies(){
     [selAllBox('proxies'),'名称','平台','类型','协议','地址','端口','用户名','已绑账号','自动分配','出口IP','备注','操作'],
     shown.map(p=>[
       selBox('proxies',p.id,false),
-      noTr(p.name),
+      noTr(proxyLabel(p)),
       p.site_scope==='doubao'?'国内 · 豆包':'海外 · Dola',
       p.mode==='extract'?(p.extract_url?`<span class="badge b-blue">${p.kdl?'快代理':whitePresetParams(p.extract_url)?'1024Proxy':'提取链接'}</span>`
                                         :'<span class="badge b-blue">粘贴节点</span>')
@@ -5267,7 +5711,7 @@ function renderProxies(){
       p.port?p.port:'<span class="tiny">—</span>',
       p.username?noTr(p.username):'<span class="tiny">—</span>',
       p.site_scope==='doubao'?esc(p.account_count)+' / '+esc(p.account_limit)+'<div class="tiny">预留 '+esc(p.reserved_count)+' · 余 '+esc(p.remaining_slots)+'</div>':p.account_count||0,
-      p.site_scope==='doubao'?'<label class="sw-row"><input type="checkbox" data-id="'+esc(p.id)+'" aria-label="参与自动分配 '+esc(p.name)+'" onchange="EmployeePanel.assign(this.checked,this.dataset.id)" '+(p.auto_assign?'checked':'')+'>参与</label>':'—',
+      p.site_scope==='doubao'?'<label class="sw-row"><input type="checkbox" data-id="'+esc(p.id)+'" aria-label="参与自动分配 '+esc(proxyLabel(p))+'" onchange="EmployeePanel.assign(this.checked,this.dataset.id)" '+(p.auto_assign?'checked':'')+'>参与</label>':'—',
       (proxyProbeCache[p.id]?esc(proxyProbeCache[p.id]):'<span class="tiny">—</span>')+
         ` <button class="btn" onclick="probeProxy('${p.id}',this)">探测</button>`,
       p.remark?noTr(p.remark):'<span class="tiny">—</span>',
@@ -5298,7 +5742,7 @@ async function showNodes(id,notice=''){
     n.expires_at?fmt(n.expires_at):'—',esc(n.last_exit_ip||'')||'—',n.fail_count||0
   ]);
   const batch=r.batch_size?`提取 ${r.batch_size} 个节点`:'补一批节点（提取）';
-  showDlg(`<h2 data-dlg="nodes">节点池 · ${noTr(p?p.name:id)}</h2>
+  showDlg(`<h2 data-dlg="nodes">节点池 · ${noTr(proxyLabel(p)||id)}</h2>
     <p>共 ${r.total} 个　空闲 ${r.free}　已分配 ${r.assigned}　已过期 ${r.expired}　已废弃 ${r.dead}</p>
     ${r.can_extract?`<p class="hint">${r.last_at?'上次提取 '+fmt(r.last_at)+'。':''}刷新列表只读取库存。手动提取会请求供应商，可能消耗额度。</p>`:''}
     <div id="nodeNotice" role="status" class="hint">${esc(notice||r.last_error||'')}</div>
@@ -5323,7 +5767,7 @@ async function showNodes(id,notice=''){
 }
 function pasteNodes(id){
   const p=proxyCache.find(x=>x.id===id);
-  showDlg('<h2>粘贴节点 — '+noTr(p?p.name:id)+'</h2>'+
+  showDlg('<h2>粘贴节点 — '+noTr(proxyLabel(p)||id)+'</h2>'+
     '<div class="tiny" style="margin-bottom:6px">一行一个 <code>host:port:user:pass</code>，可批量粘贴'+
     '（也认 <code>user:pass@host:port</code>、<code>host:port</code>）；已存在的节点会自动跳过。</div>'+
     '<textarea id="f_pnodes2" rows="8" spellcheck="false" style="width:100%;padding:8px 12px;border:1px solid var(--line);border-radius:8px;font-size:12px;font-family:monospace"></textarea>'+
@@ -5373,7 +5817,7 @@ async function probeProxy(id,btn){
 }
 async function rotateProxy(id){
   const p=proxyCache.find(x=>x.id===id);
-  if(!await confirm(dialogText`给绑定在「${p?p.name:id}」上的所有号换出口 IP？`))return;
+  if(!await confirm(dialogText`给绑定在「${proxyLabel(p)||id}」上的所有号换出口 IP？`))return;
   try{
     const r=await api('/api/admin/proxies/'+encodeURIComponent(id)+'/rotate',{method:'POST'});
     alert(`已换 IP：${r.rotated.length} 个\n跳过：${r.skipped.length} 个${r.skipped.length?'（未到最小换IP间隔）':''}`);
@@ -5439,7 +5883,7 @@ async function batchProbeIps(kind){
   async function worker(){
     while(!job.stop&&job.next<ids.length){
       const id=ids[job.next++];
-      const label=kind==='accounts'?id:(proxyCache.find(p=>p.id===id)||{}).name||id;
+      const label=kind==='accounts'?id:proxyLabel(proxyCache.find(p=>p.id===id))||id;
       let result;
       try{
         result=await api('/api/admin/'+kind+'/'+encodeURIComponent(id)+(kind==='accounts'?'/probe-ip':'/probe'),{method:'POST'});
@@ -5609,7 +6053,7 @@ function proxyDialog(p){
     </select></div>
     <div><label for="f_pprotocol">代理协议</label><select id="f_pprotocol">${proxyProtocolOptions(p?p.protocol:'http')}</select></div>
     </div>
-    <label>名称</label><input id="f_pname" value="${p?esc(p.name):''}" placeholder="例如：日本主代理">
+    <label>名称${p?(p.proxy_no?'（固定编号 #'+esc(String(p.proxy_no).padStart(2,'0'))+'）':''):'（保存时自动编号）'}</label><input id="f_pname" value="${p?esc(p.name):''}" placeholder="例如：日本主代理">
     ${whiteProxyFields(white,white?p.extract_interval:60)}
     ${kdlProxyFields(p?.kdl,p?.kdl?p.extract_interval:60,p?.kdl_order_hint)}
     <div id="customProxy">
@@ -5681,7 +6125,7 @@ function quickProxyDialog(){
       placeholder="每行输入一个代理，支持以下格式：&#10;socks5://user:pass@192.168.1.1:1080&#10;http://192.168.1.1:8080&#10;https://user:pass@proxy.example.com:443&#10;192.168.1.1:8080:user:pass&#10;user:pass@192.168.1.1:8080"></textarea>
     <div class="tiny" style="margin-top:6px">没写协议的行按下面的「默认协议」处理。<span id="f_qphint">${QP_HINT.static}</span></div>
     <div style="display:flex;gap:10px">
-      <div style="flex:1"><label>名称前缀</label><input id="f_qpprefix" value="代理" placeholder="生成的名称：前缀-地址:端口"></div>
+      <div style="flex:1"><label>名称前缀（自动编号）</label><input id="f_qpprefix" value="代理" placeholder="例如：奔富"></div>
       <div style="flex:1"><label>默认协议</label><select id="f_qpproto" style="width:100%;padding:8px 12px;border:1px solid var(--line);border-radius:8px;font-size:13px">${proxyProtocolOptions('http')}</select></div>
     </div>
     <div id="f_qptunnel" style="display:none">
@@ -5769,12 +6213,13 @@ async function submitQuickProxies(){
     const groups={};
     items.forEach(p=>{(groups[p.protocol]=groups[p.protocol]||[]).push(p);});
     for(const [proto,ps] of Object.entries(groups)){
-      const name=uniqueName(`${prefix}-节点池-${proto}`);
+      const name=uniqueName(`${prefix} · 节点池-${proto}`);
       const nodes=ps.map(p=>p.username?`${p.host}:${p.port}:${p.username}:${p.password}`:`${p.host}:${p.port}`).join('\n');
-      const label=`${name}（${proto}，${ps.length} 个节点）`;
+      let label=`${name}（${proto}，${ps.length} 个节点）`;
       try{
         const r=await api('/api/admin/proxies',{method:'POST',body:{name,protocol:proto,mode:'extract',
           nodes_text:nodes,remark:'快捷添加·节点池'}});
+        if(r.created?.display_name)label=`${r.created.display_name}（${proto}，${ps.length} 个节点）`;
         ok+=ps.length;made++;
         if(doProbe&&r.created&&r.created.id)await quickProbe(r.created.id,label,log,render);
         else{log.push(`✓ ${label} 已添加`);render();}
@@ -5784,8 +6229,8 @@ async function submitQuickProxies(){
   }else{
     const tunnel=mode==='tunnel';
     for(const p of items){
-      const name=uniqueName(`${prefix}-${tunnel?'网关-':''}${p.host}:${p.port}`);
-      const label=`${name}（${p.protocol}）`;
+      const name=uniqueName(`${prefix} · ${tunnel?'网关-':''}${p.host}:${p.port}`);
+      let label=`${name}（${p.protocol}）`;
       const body={name,site_scope:q('#f_pscope').value,protocol:p.protocol,host:p.host,port:p.port,username:p.username,password:p.password,
         remark:tunnel?'快捷添加·隧道网关':'快捷添加',mode:tunnel?'dynamic':'static'};
       if(tunnel){
@@ -5798,6 +6243,7 @@ async function submitQuickProxies(){
       try{
         const r=await api('/api/admin/proxies',{method:'POST',body});
         created=r.created||{};ok++;
+        if(created.display_name)label=`${created.display_name}（${p.protocol}）`;
       }catch(e){log.push(`✗ ${label} 添加失败：${e.message}`);render();continue;}
       if(doProbe&&created.id)await quickProbe(created.id,label,log,render);
       else{log.push(`✓ ${label} 已添加`);render();}
@@ -5892,7 +6338,7 @@ async function saveProxy(id,body,nodes=''){
 }
 async function delProxy(id){
   const p=proxyCache.find(x=>x.id===id);
-  if(!await confirm(dialogText`删除代理「${p?p.name:id}」？已绑定的代理需先换绑或解除绑定。`))return;
+  if(!await confirm(dialogText`删除代理「${proxyLabel(p)||id}」？已绑定的代理需先换绑或解除绑定。`))return;
   try{await api('/api/admin/proxies/'+encodeURIComponent(id),{method:'DELETE'});}catch(e){return alert(dialogText`${e.message}`);}
   loadProxies();
 }
@@ -6064,6 +6510,15 @@ function doubaoReceipt(t){
   const labels={none:'无参考图',pending:'待回执 · '+n+' 张',
     unknown:'上游未提供完整的逐图绑定明细',
     verified:'已绑定 '+m+'/'+n,mismatch:'绑定不符 · 匹配 '+m+'/'+n,search:'检测到联网搜图'};
+  const reasons={image_search:'上游使用了联网搜图',text_to_video:'工具回执为文生视频',echo_conflict:'附件回显与上传清单冲突',
+    reference_conflict:'成片绑定的图片与原图不一致',originals_rejected:'上游明确未使用原图',waiting_video:'尚未收到成片回执',
+    originals_missing:'缺少完整的原图清单',details_unreadable:'逐图绑定明细无法完整读取',details_missing:'成片回执没有逐图绑定明细',
+    all_originals_matched:'已核实全部原图标识'};
+  const orders={same:'与上传顺序一致',reordered:'回显顺序已变化',duplicate:'回显包含重复图片',different:'回显图片与原图不同',
+    incomplete:'回显图片不完整',unverified:'已收到回显，缺少原始顺序可供比对',unknown:'暂无可核实的顺序'};
+  const why=Object.hasOwn(reasons,r.binding_reason)?reasons[r.binding_reason]:'';
+  const order=r.echo_order||trial.echo_order;
+  const echo=n&&Object.hasOwn(orders,order)?'<div>附件回显　'+esc(orders[order])+'</div>':'';
   const bad=['search','mismatch'].includes(r.binding)
     ||(String(t.model||'').endsWith('-fast')&&String(r.model||'').includes('Mini'));
   const color=bad?'var(--red)':r.binding==='unknown'?'var(--warning)':'inherit';
@@ -6078,7 +6533,7 @@ function doubaoReceipt(t){
     +'<div>智能体　'+esc(r.agent||'待回执')+(r.delegated?' · 后台委派':'')+'</div>'
     +'<div>工具　'+esc(r.tool||'未见视频调用')+'</div>'
     +'<div style="color:'+color+'">实际模型　'+esc(r.model||'未核实')+'</div>'
-    +'<div style="color:'+color+'">原图　'+esc(labels[r.binding]||'未知')+'</div></div>';
+    +'<div style="color:'+color+'">原图　'+esc((Object.hasOwn(labels,r.binding)?labels[r.binding]:'未知')+(why?' · '+why:''))+'</div>'+echo+'</div>';
 }
 function dplusSummary(stats,account=false){
   if(!stats)return '';
@@ -6117,9 +6572,55 @@ function requestHistory(r){
       +(item.parse_failed?'<div>回执解析失败</div>':'')+'</div>';
   }).join('');
 }
+async function viewVideoTrace(index,kind){
+  const key=adminKey,id=listDetail.id,ext=kind==='events'?'json':'png';
+  const dialog=document.createElement('dialog');
+  dialog.className='sms-preview';
+  dialog.id='videoTracePreview';
+  dialog.innerHTML='<div class="row"><strong>API 回执诊断（脱敏）</strong><a hidden>下载</a><button class="btn" autofocus>关闭</button></div>'
+    +'<p class="hint" role="status">正在读取…</p><img hidden alt="API 回执诊断截图"><pre style="white-space:pre-wrap;overflow-wrap:anywhere" hidden></pre>';
+  const link=dialog.querySelector('a'),status=dialog.querySelector('p');
+  dialog.querySelector('button').onclick=()=>dialog.close();
+  dialog.onclose=()=>{if(link.href)URL.revokeObjectURL(link.href);dialog.remove();};
+  document.body.append(dialog);
+  dialog.showModal();
+  try{
+    const r=await fetch('/api/admin/tasks/'+encodeURIComponent(id)+'/diagnostics/'+index+'/'+kind,
+      {headers:{'X-Admin-Key':key},cache:'no-store',redirect:'error'});
+    if(r.status===401){if(key===adminKey)showLogin();return;}
+    if(!r.ok||r.headers.get('content-type')!==(ext==='json'?'application/json':'image/png'))throw new Error();
+    const blob=await r.blob();
+    if(!dialog.open||key!==adminKey||listDetail?.id!==id)return;
+    link.href=URL.createObjectURL(blob);
+    link.download=id+'-'+(index+1)+'-'+kind+'.'+ext;
+    link.hidden=false;
+    const view=dialog.querySelector(ext==='png'?'img':'pre');
+    if(ext==='png'){view.src=link.href;await view.decode();}
+    else view.textContent=await blob.text();
+    view.hidden=false;
+    status.textContent='第 '+(index+1)+' 次尝试 · '+({events:'事件日志',failure:'生成失败时的回执',recovery:'后台查询结束时的回执'})[kind];
+  }catch{
+    status.textContent='无法读取诊断文件。截图可能仍在生成或未能保存，系统会定期清理超过 7 天的文件。';
+  }
+}
+function videoTraceLinks(t){
+  let rows;
+  try{rows=JSON.parse(t.attempt_history||'[]');}catch{return '';}
+  if(!Array.isArray(rows))return '';
+  return rows.map((r,i)=>{
+    if(!r?.video_trace)return '';
+    const button=(kind,label)=>`<button class="link-btn" onclick="viewVideoTrace(${i},'${kind}')">${label}</button>`;
+    return '<div class="row">第 '+(i+1)+' 次 · '+button('events','查看诊断日志')
+      +(r.outcome==='failed'?button('failure','查看失败截图'):'')
+      +(i===rows.length-1&&t.recover_state==='gave_up'?button('recovery','查看取回截图'):'')+'</div>';
+  }).join('');
+}
 function attemptHistory(t){
   let rows=[];try{rows=JSON.parse(t.attempt_history||'[]');}catch(e){}
   if(!Array.isArray(rows)||!rows.length)return '';
+  const guards={payment_card:'上游返回支付卡',consent_card:'上游返回授权卡',interactive:'需操作交互按钮',
+    transaction:'涉及独立交易',identity:'需核验身份',consent:'涉及授权或条款',other_action:'需执行其他操作',
+    not_generation:'未识别为生成确认请求'};
   const k=t.id+':attempts';
   return '<details class="tiny note-line task-attempt-history" data-k="'+esc(k)+'" ontoggle="noteToggle(this)"'+(OPEN_NOTES.has(k)?' open':'')+'>'
     +'<summary>尝试记录（'+rows.length+'）</summary>'
@@ -6128,6 +6629,7 @@ function attemptHistory(t){
       +' · '+fmtDur(Math.max(0,(r.finished_at||Date.now()/1000)-(r.started_at||Date.now()/1000)))
       +(r.doubao_strategy?'<div>Fast '+(String(t.id).startsWith('test_plan_')?'对照 ':'')+esc(({baseline:'A',plan:'B',inline:'C',dialogue:'D',dialogue_specs:'D+'})[r.doubao_strategy]||'?')+' · v'+esc(r.strategy_version)+'</div>':'')
       +requestHistory(r)
+      +(typeof r.confirmation_guard==='string'&&Object.hasOwn(guards,r.confirmation_guard)?'<div style="color:var(--warning)">未自动确认 · '+guards[r.confirmation_guard]+'</div>':'')
       +doubaoReceipt({model:t.model,status:t.status,doubao_receipt:r.doubao_receipt})
       +(r.error?'<div style="color:var(--red)">'+noTr(r.error)+'</div>':'')
       +(r.stages||[]).map(s=>'<div>'+fmt(s.at)+' · '+esc(s.stage)+'</div>').join('')+'</div>').join('')+'</details>';
@@ -6635,6 +7137,7 @@ function taskDetailContent(t){
       <dt>耗时</dt><dd>${costCell(t)}</dd>
       ${t.api_key_name?'<dt>客户</dt><dd>'+noTr(t.api_key_name)+'</dd>':''}</dl>${retryOfNote(t)}`;
   return '<section>'+info+'</section>'+error+detailSection('当前进度',progress)
+    +detailSection('API 回执诊断（脱敏）',videoTraceLinks(t))
     +detailSection('任务结果',(result==='—'?'':result)+retry)
     +detailSection('回执与记录',doubaoReceipt(t)+upstreamNote(t)+attemptHistory(t))
     +detailSection('参考图',refs)
@@ -6653,7 +7156,8 @@ function syncListDetail(kind){
   // 进行中的任务完成时即使退出当前分组，仍可在详情里看到结果。
   const item=rows[pos]||(kind==='tasks'&&TASK_MAP[listDetail.id]);
   if(!item){closeListDetail();toast('该记录已移出当前列表');return;}
-  q('#listDetailTitle').textContent=title;
+  q('#listDetailTitle').textContent=kind==='accounts'&&listDetail.generations
+    ?'账号详情 · '+(item.account_no?'#'+item.account_no+' ':'')+item.name:title;
   q('#listPrev').disabled=pos<=0;
   q('#listNext').disabled=pos<0||pos>=rows.length-1;
   const html=body(item),panel=q('#listDetailBody');
@@ -6683,6 +7187,7 @@ function moveListDetail(delta){
 }
 function closeListDetail(){
   if(!listDetail)return;
+  q('#videoTracePreview')?.close();
   const {kind,id}=listDetail;
   const row=[...document.querySelectorAll('#'+kind+'Table tr')].find(tr=>tr.dataset.record===id);
   listDetail=null;
@@ -6699,7 +7204,7 @@ if(typeof document.addEventListener==='function'){
     if(menu.open&&!menu.contains(e.target))menu.open=false;
   });
   document.addEventListener('keydown',e=>{
-    if(!['accounts','tasks','videos'].includes(curTab)||e.defaultPrevented||e.isComposing||q('.nd')||q('#dlg').style.display==='flex')return;
+    if(!['accounts','tasks','videos'].includes(curTab)||e.defaultPrevented||e.isComposing||q('.nd')||q('#videoTracePreview')||q('#dlg').style.display==='flex')return;
     if(q('#thumbModal').style.display==='flex'){
       if(e.key==='Escape')hide('thumbModal');
       if(e.key==='ArrowLeft'&&q('#thumbPrev').style.display!=='none'&&!q('#thumbPrev').disabled)stepThumb(-1);

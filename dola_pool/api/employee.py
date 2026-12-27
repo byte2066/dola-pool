@@ -10,6 +10,7 @@ from dola_pool.identity import cred_store
 from dola_pool.identity.account_name import NAME_ERROR, NAME_RE
 from dola_pool.identity.employee_login import EmployeeLogin, LoginRejected, domestic_proxy
 from dola_pool.identity.login.models import LoginRequest
+from dola_pool.identity.login.phone_screenshot import read_screenshot
 from dola_pool.network import proxy_store
 
 
@@ -34,6 +35,15 @@ class LoginAction(BaseModel, extra="forbid"):
     action: Literal["cancel", "refresh", "answer"]
     challenge_id: str = ""
     code: str = Field("", repr=False)
+
+
+def phone_screenshot_response(job):
+    image = read_screenshot(job)
+    if image is None:
+        raise HTTPException(404, "未找到本次登录截图")
+    return Response(image, media_type="image/png", headers={
+        "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+    })
 
 
 def employee_router(session_user, login_service, login_notice, busy_accounts):
@@ -70,20 +80,38 @@ def employee_router(session_user, login_service, login_notice, busy_accounts):
                 or name in cred_store.all_names()):
             raise HTTPException(409, "账号名不可用，请换一个名称")
 
+    def public_progress(job):
+        result = {k: job.get(k) for k in ("kind", "site", "method", "status", "phase", "stage", "error",
+                                         "cancellable", "challenge", "qr_image", "phone_tail")}
+        if job.get("screenshot"):
+            result["screenshot"] = job["screenshot"]
+        if job.get("code_retry"):
+            result["code_retry"] = True
+        if job.get("phone_mfa"):
+            result.update(phone_mfa=job["phone_mfa"], mfa_expires_at=job.get("mfa_expires_at"))
+        if job.get("phase") == "pending":
+            result["stage"] = "排队中"
+        return result
+
     @router.get("/accounts")
     async def accounts(response: Response, x_admin_key: str | None = Header(None)):
         user = actor(x_admin_key)
         service = login_service()
         response.headers["Cache-Control"] = "no-store, private"
         rows = service.pool.list_employee_accounts(user["employee_id"])
+        names = {row["name"] for row in rows}
         jobs = {}
         for name, job in service.jobs.items():
             flag = "verify" if job.get("kind") == "relogin" else "add"
             if (job.get("employee_id") != user["employee_id"] or not user["permissions"].get(flag)
-                    or job.get("revoked") or job["status"] != "running"):
+                    or job.get("revoked") or job["status"] != "running"
+                    or (flag == "verify" and name not in names)):
                 continue
             jobs[name] = {"job_id": job["job_id"], "kind": job["kind"]}
-        return {"accounts": rows, "jobs": jobs, "permissions": user["permissions"]}
+            if job.get("method") == "phone":
+                jobs[name].update(public_progress(job))
+        return {"accounts": rows, "jobs": jobs, "permissions": user["permissions"],
+                "phone_concurrency": service.phone_queue.slots.limit}
 
     @router.patch("/accounts/{name}")
     async def edit(name: str, body: EditRequest, x_admin_key: str | None = Header(None)):
@@ -183,13 +211,21 @@ def employee_router(session_user, login_service, login_notice, busy_accounts):
 
     @router.get("/login/{job_id}")
     async def progress(job_id: str, response: Response, x_admin_key: str | None = Header(None)):
-        name, job = own_job(login_service(), job_id, x_admin_key)
+        service = login_service()
+        name, job = own_job(service, job_id, x_admin_key)
         response.headers["Cache-Control"] = "no-store, private"
-        result = {k: job.get(k) for k in ("kind", "site", "method", "status", "phase", "stage", "error",
-                                         "cancellable", "challenge", "qr_image")}
-        if job.get("phase") == "pending":
-            result["stage"] = "排队中"
+        result = public_progress(job)
+        if job.get("phase") == "duplicate":
+            # 查询时重新核对可见范围。其他员工和管理员的账号不暴露序号、名称或归属。
+            own = service.pool.list_employee_accounts(job["employee_id"])
+            numbers = [f"#{row['account_no']}" for row in own if row["account_no"] in job["duplicate_account_nos"]]
+            result["error"] += "。请查看账号 " + "、".join(numbers) if numbers else "。请联系管理员核对"
         return {"name": name, **result}
+
+    @router.get("/login/{job_id}/screenshot")
+    async def screenshot(job_id: str, x_admin_key: str | None = Header(None)):
+        _, job = own_job(login_service(), job_id, x_admin_key)
+        return phone_screenshot_response(job)
 
     @router.post("/login/{job_id}")
     async def interact(job_id: str, body: LoginAction, x_admin_key: str | None = Header(None)):

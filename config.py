@@ -464,6 +464,8 @@ EGRESS_THROTTLE_ROTATE = os.getenv(
 EGRESS_THROTTLE_MAX_WAIT_SECONDS = int(os.getenv("DOLA_EGRESS_THROTTLE_MAX_WAIT_SECONDS", "600"))
 # 面板提示：同一出口 IP 上的号超过这个数就标黄提醒（0 = 不提示）。
 DOUBAO_PROXY_ACCOUNT_LIMIT = 3  # 面板全局设置，每条国内静态代理的绑定上限
+# 每个手机号登录窗口都有独立的 Chromium。0 取消并发限制，小内存主机可调回 1。
+DOUBAO_PHONE_CONCURRENCY = max(0, int(os.getenv("DOLA_DOUBAO_PHONE_CONCURRENCY", "32")))
 EGRESS_SHARE_WARN = int(os.getenv("DOLA_EGRESS_SHARE_WARN", "3"))
 
 # 【异常】组的自动恢复时长（秒）：5 分钟无回执 / 连续失败 3 次 / profile 缺失时进组，

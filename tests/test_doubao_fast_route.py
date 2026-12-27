@@ -94,8 +94,15 @@ def test_explicit_content_rejection_precedes_handoff(tmp_path, monkeypatch):
     assert not error.value.allow_account_retry and len(dp.replies) == 1
 
 
+def test_plain_points_notice_is_not_a_paid_question(tmp_path, monkeypatch):
+    monkeypatch.setattr(g.config, "DOUBAO_ALLOW_PAID", False)
+    dp = fake([(0, FIRST, [], PLAIN), (1, "需要使用积分，是否确认生成视频？", [], PLAIN)], after=2)
+    result = run(dp, tmp_path, monkeypatch)
+    assert len(dp.initial) == 1 and dp.replies[1:] == ["确认生成"] and not result["doubao_paid"]
+
+
 @pytest.mark.parametrize("text", ["我无法直接调度视频创作智能体，需充值后继续。", "请提供参考图片后再生成视频。",
-                                  "当前额度不足，请升级会员后提交生成。", "需要使用积分，是否确认生成视频？"])
+                                  "当前额度不足，请升级会员后提交生成。", "是否使用付费额度继续生成视频？"])
 def test_no_plain_handoff_on_payment_or_missing_input(tmp_path, monkeypatch, text):
     dp = fake([(0, FIRST, [], PLAIN), (1, text, [], PLAIN)])
     with pytest.raises((UpstreamReplyError, g.DoubaoQuotaError, TimeoutError)):

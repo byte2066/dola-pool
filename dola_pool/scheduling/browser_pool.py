@@ -16,7 +16,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import config
-from dola_pool.identity import cred_store
+from dola_pool.identity import account_history, cred_store
 from dola_pool.automation.video_worker_ui import (
     AccountLimitedError,
     CreditInsufficientError,
@@ -54,15 +54,16 @@ from dola_pool.dialogue.work_reply import (
     uses_work_pair,
     work_limit_until,
 )
-from dola_pool.generation import doubao_receipts, doubao_threads, sites
+from dola_pool.generation import doubao_receipts, doubao_threads, request_audit, sites
 from dola_pool.generation.doubao_gen import (
-    DoubaoHandoffTimeout,
+    DoubaoHandoffTimeout, DoubaoTransferEOF,
     DoubaoModelLockedError,
     DoubaoPlanUnavailableError,
     DoubaoQuotaError,
     looks_like_plan_unavailable,
     needs_portrait_auth,
     quota_recover_at,
+    throttle_signal,
 )
 from dola_pool.generation.pure_api_gen import (
     AbnormalNoAckError,
@@ -75,6 +76,7 @@ from dola_pool.generation.pure_api_gen import (
 )
 from dola_pool.network import proxy_store
 from dola_pool.network.account_transport import diagnose_upload_route, egress_alive, redact_error
+from dola_pool.scheduling import video_quality
 from dola_pool.scheduling.concurrency import AdjustableConcurrency
 from dola_pool.scheduling.groups import ACTIVE_GROUPS as ACTIVE_GROUPS
 from dola_pool.scheduling.groups import (
@@ -126,10 +128,10 @@ FAIL_STREAK_TO_ABNORMAL = 3   # 同号连续失败几次后进【异常】组（
 
 WAIT_FREE_ACCOUNT_STEP = 2  # 等待重扫间隔（秒）
 
-# 上游「访问频繁」类瞬时限流：只冷却一小段时间，不能按「失败」锁到次日重置。
+# transient 也包括普通临时错误。明确的豆包限流由 note_account_throttle 单独处理。
 TRANSIENT_COOLDOWN_SEC = config.TRANSIENT_COOLDOWN_SEC
 TRANSIENT_THROTTLE_MARKERS = (
-    "访问频繁", "710022002", "稍后重试", "服务繁忙", "系统繁忙", "请求过于频繁",
+    "稍后重试", "服务繁忙", "系统繁忙",
     "too many requests", "rate limit exceeded", "temporarily unavailable",
     "please try again later", "try again later",
 )
@@ -223,7 +225,7 @@ def _human_secs(seconds: float) -> str:
 def classify_upstream_failure(message: str) -> str:
     """把上游失败文案归类：transient / daily / content / quota / other。"""
     blob = (message or "").lower()
-    if (re.search(r"(?<!\d)710022004(?!\d)|\brate limited\b|\bhttp\s+429\b", blob)
+    if (throttle_signal(None, blob)
             or any(marker.lower() in blob for marker in TRANSIENT_THROTTLE_MARKERS)):
         return "transient"
     if any(marker.lower() in blob for marker in DAILY_LIMIT_MARKERS):
@@ -284,6 +286,8 @@ class BrowserPool:
         self._image_rr_seq: dict[str, int] = {}
         self._image_pick_seq: int = 0
         self._upload_routes = {}
+        self.upload_monitor = None  # 服务生命周期内启用；独立脚本不自动发起外部探测。
+        self._fast_transfers = {}  # 只在事件循环内更新，保留每号最近一次成功或传输 EOF。
         self._work_suspect: dict[str, float] = {}   # 工作模式发出后结果不明的号 → 时间
         self._browser_probe_lock = asyncio.Lock()
         self._fail_until: dict[str, float] = {}
@@ -393,6 +397,7 @@ class BrowserPool:
         self._conn.execute("CREATE INDEX IF NOT EXISTS claims_window ON quota_claims(claimed_at, account, cost)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS claims_user ON quota_claims(account, claimed_at, cost)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS usage_day ON usage(day, account, used)")
+        account_history.initialize(self._conn, self.accounts_dir)
         self._engine: _PoolEngine | None = None
         self.backfill_sources()
         for name in self.accounts:
@@ -430,23 +435,32 @@ class BrowserPool:
             return []
         with os.scandir(self.accounts_dir) as entries:
             names = sorted(d.name for d in entries if not d.name.startswith(".") and d.is_dir())
-        known = {row[0] for row in self._conn.execute("SELECT name FROM accounts_meta")}
+        known = {row[0] for row in self._conn.execute("SELECT name FROM account_numbers")}
         for n in names:
             if n not in known:
-                self._ensure_meta(n)
+                self.ensure_account(n)
         return names
 
     def _meta(self, name: str):
         return self._conn.execute(
             "SELECT * FROM accounts_meta WHERE name=?", (name,)).fetchone()
 
+    def generation_identity(self, name: str):
+        return self._conn.execute(
+            "SELECT account_no, created_at FROM account_numbers JOIN accounts_meta USING(name) WHERE name=?",
+            (name,)).fetchone()
+
     def list_employee_accounts(self, employee_id: str) -> list[dict]:
         """按创建人读取员工页需要的字段，不触发全池目录扫描或元数据写入。"""
         rows = self._conn.execute(
-            "SELECT name, note, login_ok, login_checked_at, created_at FROM accounts_meta "
-            "WHERE employee_id=? ORDER BY name", (employee_id,)).fetchall()
+            "SELECT account_no, name, note, login_ok, login_checked_at, created_at FROM accounts_meta "
+            "JOIN account_numbers USING(name) WHERE employee_id=? ORDER BY account_no DESC",
+            (employee_id,)).fetchall()
         return [dict(row) for row in rows
                 if (self.accounts_dir / row["name"]).is_dir() and self.site_of(row["name"]) == sites.DOUBAO]
+
+    def list_employee_additions(self, *, search: str, limit: int, offset: int) -> list[dict]:
+        return account_history.list_employee_additions(self._conn, search=search, limit=limit, offset=offset)
 
     def find_accounts_by_email(self, email: str) -> list:
         """按邮箱（忽略大小写与首尾空格）反查已有账号名，用于添加账号时去重。"""
@@ -499,8 +513,9 @@ class BrowserPool:
         return bool(row and row["doubao_account_type"] == "work")
 
     def ensure_account(self, name: str) -> None:
-        """确保账号在 accounts_meta 有行（新账号打标/写邮箱前调用）。"""
+        """为已入池账号建档、分号。单独写状态产生的临时元数据不占号。"""
         self._ensure_meta(name)
+        account_history.assign_number(self._conn, name)
 
     def find_by_sessionid(self, sessionid: str) -> list:
         """按 sessionid 反查已有账号名（用于导入去重）。"""
@@ -927,6 +942,8 @@ class BrowserPool:
         ttl = config.ABNORMAL_COOLDOWN_SEC if seconds is None else float(seconds)
         until = time.time() + ttl
         meta = self._meta(account)
+        if self._daily_throttle_active(meta):
+            return  # 晚到的普通异常不能改写当天限流的恢复时间。
         if meta and self._needs_throttle_review(meta) and self.site_of(account) == sites.DOUBAO:
             # 复核失败或旧任务晚到的异常不能覆盖先前的限流隔离。
             until = max(until, float(meta["abnormal_until"] or 0))
@@ -950,8 +967,7 @@ class BrowserPool:
     def _note_upstream_failure(self, account: str, message: str, attempt: int = 0) -> str:
         """按上游失败文案落状态，返回归类：transient / daily / quota / other。
 
-        - transient：上游瞬时限流（如 710022002，限制范围未知）→ 只换号重试，
-          「限流」概念已按用户要求删除，不冷却、不标状态；
+        - transient：由调用方记录出口和账号暂停；
         - daily：当日次数用完 → 标记到额度刷新；
         - quota：本单额度不够（如 30 秒需 3 点只剩 2 点）→ 标记到额度刷新；
         - other：普通生成失败 → 只换号重试；同号连续失败 3 次才进【异常】组（到期自动恢复）。
@@ -1015,7 +1031,11 @@ class BrowserPool:
         用于服务重启后仍能正确显示【生成中】（内存锁会丢，任务库不会）。
         """
         self._clear_expired_rate_limits()
-        return self._account_views(self._scheduling_rows(), processing_accounts=processing_accounts, panel=True)
+        accounts = self._account_views(self._scheduling_rows(), processing_accounts=processing_accounts, panel=True)
+        numbers = dict(self._conn.execute("SELECT name, account_no FROM account_numbers"))
+        for account in accounts:
+            account["account_no"] = numbers.get(account["name"])
+        return accounts
 
     def _account_views(self, rows, *, processing_accounts=None, panel=False):
         now = time.time()
@@ -1124,12 +1144,27 @@ class BrowserPool:
                 raise RuntimeError(f"{model} 只有豆包会员号能用，号池里的豆包号都是免费号；"
                                    "免费号请用 doubao-seedance-2.0-mini 或 doubao-seedance-2.0-fast")
 
+            ranked_at = time.time()
+            shared = {}
+            if routes and any(s.get("last_transfer_eof") for s in routes.values()):
+                shared = video_quality.shared_upload_priority(
+                    routes, video_quality.static_bindings(self._conn), ranked_at)
+
+            overrides = {}
+            if routes is not None and self.upload_monitor is not None and mode != "work":
+                bindings, _ = self.upload_monitor.sync(self._conn)
+                overrides = self.upload_monitor.priorities(bindings, ranked_at, routes)
+
             def rank(a):
                 priority = (not a["preferred"], -a["weight"])
                 if member_only or mode == "work":
                     return priority
                 stats = (routes or {}).get(a["name"], {}) if a["doubao_account_type"] != "work" else {}
-                return (*priority, *doubao_receipts.route_rank(stats, a["used_today"], multi=multi))
+                # 手动置顶和权重优先。只调整顺序，不封号或绕过准入。重建的同名号不继承旧故障。
+                penalty = video_quality.upload_priority(stats, ranked_at, a.get("created_at") or 0)
+                if a["doubao_account_type"] != "work":
+                    penalty = overrides.get(a["name"], max(penalty, shared.get(a["name"], 0)))
+                return (*priority, penalty, *doubao_receipts.route_rank(stats, a["used_today"], multi=multi))
 
             rows.sort(key=rank)
             names = tuple(a["name"] for a in rows)
@@ -1393,13 +1428,15 @@ class BrowserPool:
         if kind == "abnormal":
             targets = [name]
             if self.site_of(name) == sites.DOUBAO:
-                targets.extend(other for other in self.same_login(name)
-                               if self._needs_throttle_review(self._meta(other)))
-                for target in targets:
+                for target in [name, *self.same_login(name)]:
                     m = self._meta(target)
-                    if (self._needs_throttle_review(m)
-                            and float(m["abnormal_until"] or 0) > time.time()):
-                        raise ValueError("连续限流冷却尚未结束，请到期后复核再恢复")
+                    if self._daily_throttle_active(m):
+                        raise ValueError(f"上游限流，{_beijing_clock(m['abnormal_until'])} 自动恢复")
+                    if self._needs_throttle_review(m):
+                        if m["abnormal_until"] > time.time():
+                            raise ValueError("连续限流冷却尚未结束，请到期后复核再恢复")
+                        if target != name:
+                            targets.append(target)
             self._conn.executemany(
                 "UPDATE accounts_meta SET abnormal_until=0, abnormal_reason='' WHERE name=?",
                 [(target,) for target in targets])
@@ -1607,6 +1644,7 @@ class BrowserPool:
 
     def _schedulable(self, a: dict) -> bool:
         return (a["scheduling"] and not a.get("throttle_review")
+                and float(a.get("abnormal_until") or 0) <= time.time()
                 and not a.get("duplicate_of") and not a["cooling"] and not a["rate_limited"]
                 and not a["quota_blocked"] and a["login_ok"] != 0
                 and a["used_today"] < int(a.get("limit") or DAILY_LIMIT)
@@ -1617,7 +1655,8 @@ class BrowserPool:
         return self._fail_until.get(account, 0) > time.time()
 
     def _mark_attempt_failed(self, account: str) -> None:
-        self._fail_until[account] = time.time() + FAIL_COOLDOWN_SEC
+        if not self._daily_throttle_active(self._meta(account)):
+            self._fail_until[account] = time.time() + FAIL_COOLDOWN_SEC
 
     @property
     def all_accounts_limited(self) -> bool:
@@ -1726,76 +1765,89 @@ class BrowserPool:
         return seconds
 
     THROTTLE_REASON_PREFIX = "上游限流"
+    DAILY_THROTTLE_PREFIX = "上游限流 当日停调"
     THROTTLE_REVIEW_COUNT = 3
 
     @classmethod
+    def _daily_throttle_active(cls, meta):
+        return bool(meta and float(meta["abnormal_until"] or 0) > time.time()
+                    and str(meta["abnormal_reason"] or "").startswith(cls.DAILY_THROTTLE_PREFIX))
+
+    @classmethod
     def _needs_throttle_review(cls, meta):
-        """沿用现有持久化计数和拒绝原因。重启和登录成功都不能解除隔离。"""
+        """兼容旧版本已隔离待复核的账号，新限流按重置时间自动恢复。"""
         return (int(meta["throttle_streak"] or 0) >= cls.THROTTLE_REVIEW_COUNT
                 and str(meta["abnormal_reason"] or "").startswith(f"{cls.THROTTLE_REASON_PREFIX} 710022004 "))
 
     def note_account_throttle(self, name: str, reason: str = "") -> int:
-        """上游限流后暂停派发。豆包连续拒绝时到期仍须复核，返回暂停秒数。
-
-        出口级退避只管「同一 IP 别连着撞」；但线上见过直连和代理两个出口一起被拒，
-        退避一结束又换同出口的下一个号去撞，任务一直循环。按号暂停后，被拒过的号
-        不再参与轮询；全部被暂停时任务会直接报清楚原因，而不是转圈到超时。
-        """
+        """明确的豆包限流停调至下一次额度重置，其他临时错误沿用短时退避。"""
+        doubao = self.site_of(name) == sites.DOUBAO
+        signal = throttle_signal(None, reason)
+        daily = doubao and bool(signal)
         base = config.THROTTLE_ACCOUNT_COOLDOWN_SECONDS
-        if base <= 0:
+        if base <= 0 and not daily:
             return 0
         self._ensure_meta(name)
         now = time.time()
-        doubao = self.site_of(name) == sites.DOUBAO
         rows = [self._meta(name)]
         if doubao:
             rows.extend(self._meta(other) for other in self.same_login(name))
-        # 重复上报和同一用户的其他登录入口不能加码或重置计数。
-        active_until = max((float(r["abnormal_until"] or 0) for r in rows
-                            if str(r["abnormal_reason"] or "").startswith(self.THROTTLE_REASON_PREFIX)), default=0)
-        if active_until > now:
-            return int(active_until - now)
-        m = max(rows, key=lambda r: float(r["throttle_last"] or 0))
-        streak = int(m["throttle_streak"] or 0)
-        last = float(m["throttle_last"] or 0)
+        # 同一用户的其他入口共享暂停。重复上报不延长截止时间。
+        for row in rows:
+            if self._daily_throttle_active(row):
+                return int(row["abnormal_until"] - now)
         pending = doubao and any(self._needs_throttle_review(r) for r in rows)
-        if last and now - last > config.THROTTLE_ACCOUNT_STREAK_RESET_SECONDS and not pending:
-            streak = 0
-        streak += 1
-        cap = max(base, config.THROTTLE_ACCOUNT_COOLDOWN_MAX_SECONDS)
-        seconds = int(min(base * (2 ** (streak - 1)), cap))
-        review = bool(pending)
-        # 暂时不可用和 HTTP 错误也会进入退避，不给它们补写业务码。
-        if re.search(r"(?<!\d)710022002(?!\d)", reason or ""):
-            detail = "710022002 当前服务访问频繁"
-        elif re.search(r"\bHTTP\s+429\b", reason or "", re.I):
-            detail = "HTTP 429"
-        elif re.search(r"(?<!\d)710022004(?!\d)", reason or ""):
-            detail = "710022004 上游拒绝提交"
-            review = doubao and streak >= self.THROTTLE_REVIEW_COUNT
-            # 豆包连续两次明确拒绝后，常规退避一小时仍有再次拒绝的记录。
-            # 多等一级，不增加实际失败计数，不改变其他错误和已配置的上限。
-            if (doubao and streak > 1 and m
-                    and str(m["abnormal_reason"] or "").startswith(f"{self.THROTTLE_REASON_PREFIX} 710022004 ")):
-                seconds = min(seconds * 2, cap)
+        if daily and not pending:
+            until = next_quota_reset_at(now)
+            self._fail_until.pop(name, None)
+            if not str(rows[0]["abnormal_reason"] or "").startswith(self.THROTTLE_REASON_PREFIX):
+                until = max(until, float(rows[0]["abnormal_until"] or 0))
+            # 一次限流覆盖整个额度日，次日重新计数。只存规范化的上游信号。
+            detail = "HTTP 429" if signal == "429" else signal
+            reason = f"{self.DAILY_THROTTLE_PREFIX}（{detail}），{_beijing_clock(until)} 自动恢复"
+            streak = 1
         else:
-            detail = "临时退避，未确认业务码"
-        if review:
-            if not detail.startswith("710022004 "):
+            active_until = max((r["abnormal_until"] for r in rows
+                                if str(r["abnormal_reason"] or "").startswith(self.THROTTLE_REASON_PREFIX)), default=0)
+            if active_until > now:
+                return int(active_until - now)
+            m = max(rows, key=lambda r: float(r["throttle_last"] or 0))
+            streak = int(m["throttle_streak"] or 0)
+            last = float(m["throttle_last"] or 0)
+            if last and now - last > config.THROTTLE_ACCOUNT_STREAK_RESET_SECONDS and not pending:
+                streak = 0
+            streak += 1
+            cap = max(base, config.THROTTLE_ACCOUNT_COOLDOWN_MAX_SECONDS)
+            seconds = cap if pending else int(min(base * (2 ** (streak - 1)), cap))
+            until = now + seconds
+            detail = {
+                "710022002": "710022002 当前服务访问频繁",
+                "710022004": "710022004 上游拒绝提交",
+                "429": "HTTP 429",
+            }.get(signal, "临时退避，未确认业务码")
+            recovery = "到期后重新检查" if doubao else "探测通过可提前恢复"
+            if pending:
                 detail = f"710022004 待复核，最近一次为 {detail}"
-            seconds = cap
-        until = time.strftime("%H:%M", time.localtime(now + seconds))
-        recovery = "到期后重新检查" if doubao else "探测通过可提前恢复"
-        resume = f"{until} 后须复核再恢复派发" if review else f"{until} 自动恢复，{recovery}"
-        reason = f"{self.THROTTLE_REASON_PREFIX} {detail}（连续第 {streak} 次）：暂停 {_human_secs(seconds)}，{resume}"
+                recovery = "到期后须复核再恢复派发"
+            reason = (f"{self.THROTTLE_REASON_PREFIX} {detail}（连续第 {streak} 次）："
+                      f"暂停 {_human_secs(seconds)}，{_beijing_clock(until)} 到期，{recovery}")
         # 同一次写入，避免重启后只有失败计数却没有暂停截止时间。
         self._conn.execute(
             "UPDATE accounts_meta SET throttle_streak=?, throttle_last=?, abnormal_until=?, abnormal_reason=? WHERE name=?",
-            (streak, now, now + seconds, reason, name))
+            (streak, now, until, reason, name))
         self._conn.commit()
-        print(f"[pool] {name} 吃到上游限流（连续第 {streak} 次）→ 进【异常】组暂停 "
-              f"{_human_secs(seconds)}，不参与派发", flush=True)
-        return seconds
+        self._expire_dispatch()
+        print(f"[pool] {name} {reason}", flush=True)
+        return int(until - now)
+
+    def _note_video_throttle(self, account, exc):
+        """补充确认的超时文案不带限流信息，优先使用结构化回执。"""
+        reason = str(exc)
+        if getattr(exc, "reply_throttled", False):
+            signal = throttle_signal(getattr(exc, "failure_code", None), reason)
+            reason = "HTTP 429" if signal == "429" else signal or "rate limited"
+        self.note_account_throttle(account, reason)
+        self.note_egress_throttle(account, reason)
 
     def _video_clears_throttle(self, name, started, *, tested=False):
         """其他入口或旧任务的晚到成功不得清除本次提交之后出现的限流。"""
@@ -2530,7 +2582,9 @@ class BrowserPool:
             out.append("连续限流，冷却到期且复核通过前不会自动派发")
         if until > now:
             left = _human_secs(until - now)
-            if reason.startswith(self.THROTTLE_REASON_PREFIX):
+            if self._daily_throttle_active(row):
+                out.append(f"{reason}，暂停期间不能测试生成")
+            elif reason.startswith(self.THROTTLE_REASON_PREFIX):
                 out.append(f"该号因上游临时异常或限流暂停中，还剩约 {left}；现在测试大概率再被拒，"
                            "还会让 dola 继续把它当成异常流量")
             else:
@@ -2657,8 +2711,7 @@ class BrowserPool:
                 if isinstance(exc, DoubaoHandoffTimeout):
                     self._mark_attempt_failed(account)
                 if getattr(exc, "reply_throttled", False):
-                    self.note_account_throttle(account, str(exc))
-                    self.note_egress_throttle(account, str(exc))
+                    self._note_video_throttle(account, exc)
                 if weekly:
                     self.note_work_suspect(account)
                 return {"ok": False, "account": account, "error": f"生成超时: {exc}", **upstream_error.failure_fields(exc), "recoverable": True}
@@ -2713,8 +2766,7 @@ class BrowserPool:
                 elif getattr(exc, "reply_throttled", False) or classify_upstream_failure(str(exc)) == "transient":
                     # 测试生成没有“换号重试”的调度层；明确限流必须在这里落保护，
                     # 否则测试失败后正式队列仍会继续派这个号/出口。这里只登记，不重提。
-                    self.note_account_throttle(account, str(exc))
-                    self.note_egress_throttle(account, str(exc))
+                    self._note_video_throttle(account, exc)
                     print(f"[pool] {account} 测试生成收到限流回执，范围未知，已按本地策略处理，本次不重试", flush=True)
                 else:
                     self._note_upstream_failure(account, str(exc))
@@ -2764,7 +2816,7 @@ class BrowserPool:
                 rows = [a for a in self._sorted_accounts()
                         if a.get("site") == site and a["name"] not in tried
                         and a.get("group") not in blocked and a["scheduling"] and a["login_ok"] != 0
-                        and not a["cooling"] and self.is_pure_account(a["name"])
+                        and not a["cooling"] and not a.get("duplicate_of") and self.is_pure_account(a["name"])
                         and self.egress_throttle_remaining(a["name"]) <= 0]
                 if not rows:
                     break
@@ -2794,6 +2846,12 @@ class BrowserPool:
                         last_err = RuntimeError(f"{account} 派单前探测没过：{probe.get('reason') or probe.get('status')}")
                         finish(account, "派单前探测", last_err)
                         continue
+                    # 探测期间同一上游用户的另一个入口可能刚被限流。
+                    if any(self._daily_throttle_active(self._meta(n)) for n in [account, *free[0]["same_login"]]):
+                        last_err = RuntimeError("上游限流，未提交生图")
+                        finish(account, "派单前探测", last_err)
+                        throttled_attempts += 1
+                        continue
                     try:
                         result = await asyncio.to_thread(
                             gen_image, account=account, prompt=prompt, model=model,
@@ -2803,14 +2861,14 @@ class BrowserPool:
                     except ImageReplyError as exc:
                         finish(account, "生图回执", exc)
                         report_reply(account, exc.reply)
+                        if exc.throttle_signal:
+                            self.note_account_throttle(account, exc.throttle_signal)
+                            self.note_egress_throttle(account, exc.throttle_signal)
+                            throttled_attempts += 1
                         if isinstance(exc, (ImageRefusedError, ImageUnconfirmedError)):
                             raise
                         if isinstance(exc, ImageTextOnlyError):
                             text_only_attempts += 1
-                        if isinstance(exc, ImageThrottledError):
-                            self.note_account_throttle(account, str(exc))
-                            self.note_egress_throttle(account, str(exc))
-                            throttled_attempts += 1
                         last_err = exc
                         continue
                     except Exception as exc:  # noqa: BLE001
@@ -3205,6 +3263,12 @@ class BrowserPool:
                 disabled_proxies: list[str] = []
                 if want_site == sites.DOUBAO:
                     routes = fast_routes if model == doubao_receipts.FAST_ID and reference_image_paths else None
+                    if (model == doubao_receipts.FAST_ID and reference_image_paths
+                            and execution_mode != "work" and (self._fast_transfers or self.upload_monitor)):
+                        now = time.time()
+                        self._fast_transfers = {name: signal for name, signal in self._fast_transfers.items()
+                                                if signal[1] > now - 900}
+                        routes = video_quality.with_live_transfers(routes, self._fast_transfers, now)
                     candidates = self._doubao_candidates(
                         model, execution_mode, member_only, deadline if deadline is not None else time.time(),
                         routes, bool(routes and len(reference_image_paths) >= 2))
@@ -3269,6 +3333,13 @@ class BrowserPool:
                         temporary_reason = "共享代理出口正在被其他任务占用或暂时暂停，等待释放（保持同出口隔离）"
                         continue
                     account = a["name"]
+                    observed_route = None
+                    if (self.upload_monitor is not None and model == doubao_receipts.FAST_ID
+                            and reference_image_paths and not account_work):
+                        observed_route = self.upload_monitor.for_account(self._conn, account)
+                        if observed_route and observed_route.paused(time.time()):
+                            temporary_reason = "上传线路冷却或正在单笔验证，等待复查"
+                            continue
                     route = self._upload_routes.get(self._safe_egress(account))
                     if reference_image_paths and route and route["until"] > time.time():
                         remaining = route["until"] - time.time()
@@ -3359,16 +3430,31 @@ class BrowserPool:
                             actual_mode = self.execution_mode_for(account, execution_mode)
                             account_work = actual_mode == "work"
                         dplus = bool(doubao_chat_plan and actual_mode == "chat")
+                        if self.upload_monitor is not None and model == doubao_receipts.FAST_ID and reference_image_paths and not account_work:
+                            # 登录检查期间有可能收到同组失败或绑定变更。复查后到占用名额之间不能 await。
+                            observed_route = self.upload_monitor.for_account(self._conn, account)
+                            if observed_route and observed_route.paused(time.time()):
+                                temporary_reason = "正在复查上传线路，尚未提交生成"
+                                continue
+                        upload_ticket = observed_route.claim() if observed_route else None
+                        trial_reason = observed_route.trial_reason() if upload_ticket else None
                         picked = True
                         wait_deadline = 0.0
                         group_deadline = 0.0
                         attempt += 1
-                        if dplus:
-                            group = await asyncio.to_thread(
-                                doubao_plan.input_group, prompt, duration, ratio, reference_image_paths)
-                            on_account_try(account, attempt, input_group=group)
-                        elif on_account_try:
-                            on_account_try(account, attempt)
+                        try:
+                            if dplus:
+                                group = await asyncio.to_thread(
+                                    doubao_plan.input_group, prompt, duration, ratio, reference_image_paths)
+                                on_account_try(account, attempt, input_group=group)
+                            elif on_account_try:
+                                on_account_try(account, attempt)
+                            if upload_ticket and on_account_try:
+                                request_audit.note_upload_trial(account, observed_route.tag, trial_reason)
+                        except BaseException:
+                            if upload_ticket:
+                                observed_route.release(upload_ticket)
+                            raise
                         attempt_started = time.time()
                         attempt_error = None
                         last_err = None
@@ -3383,7 +3469,11 @@ class BrowserPool:
                             browser_preparation = (not self.is_pure_account(account) and want_site == sites.DOLA
                                                    and not work_job)
                             preparation = asyncio.timeout(config.PREPARE_TIMEOUT if browser_preparation else None)
-                            def acknowledged(*args):
+                            loop = asyncio.get_running_loop()
+                            def acknowledged(*args, observed=observed_route, started=attempt_started, ticket=upload_ticket):
+                                if observed and len(args) >= 2 and args[1]:
+                                    # 同步生成在工作线程回调；状态机只在事件循环内更新。
+                                    loop.call_soon_threadsafe(observed.uploaded, started, ticket)
                                 if browser_preparation and not preparation.expired():
                                     preparation.reschedule(None)
                                 if on_conversation_id:
@@ -3426,6 +3516,11 @@ class BrowserPool:
                                         f"提交准备超时：{config.PREPARE_TIMEOUT}s 内未确认上游会话；"
                                         "提交结果不确定，未自动换号重提")
                                 raise
+                            if model == doubao_receipts.FAST_ID and reference_image_paths and not account_work:
+                                # 用本次尝试的开始时间作下界。出片耗时不能掩盖同组较晚发生的断连。
+                                self._fast_transfers[account] = ("last_upload_ok", attempt_started)
+                                if observed_route:
+                                    observed_route.uploaded(attempt_started, upload_ticket)
                             if not work_job:
                                 self._claim_generated_video(account, model, duration, result, task_id)
                             self._conn.execute(
@@ -3520,13 +3615,13 @@ class BrowserPool:
                             # 浏览器提交路径也可能直接返回 710022002；它属于出口/账号
                             # 限流，不应只按通用滑块风控处理，否则下一个任务会立即重撞。
                             if classify_upstream_failure(message) == "transient":
-                                self.note_egress_throttle(account, message)
-                                self.note_account_throttle(account, message)
+                                self._note_video_throttle(account, e)
                             print(f"[pool] {account} 风控/限流，冷却后换号: {e}", flush=True)
-                            self._conn.execute(
-                                "UPDATE accounts_meta SET cooldown_until=? WHERE name=?",
-                                (time.time() + COOLDOWN_SEC, account))
-                            self._conn.commit()
+                            if not self._daily_throttle_active(self._meta(account)):
+                                self._conn.execute(
+                                    "UPDATE accounts_meta SET cooldown_until=? WHERE name=?",
+                                    (time.time() + COOLDOWN_SEC, account))
+                                self._conn.commit()
                             last_err = e
                         except AIAccountUnavailableError as e:
                             attempt_error = e
@@ -3566,8 +3661,7 @@ class BrowserPool:
                             if quota := getattr(e, "doubao_quota", None):
                                 self.note_doubao_quota(account, quota, time.time())
                             if getattr(e, "reply_throttled", False):
-                                self.note_egress_throttle(account, str(e))
-                                self.note_account_throttle(account, str(e))
+                                self._note_video_throttle(account, e)
                             if dplus or not e.allow_account_retry:
                                 raise
                             if (portrait_refusal(e) and portrait_retries < config.PORTRAIT_RETRIES
@@ -3616,8 +3710,7 @@ class BrowserPool:
                             if isinstance(e, DoubaoHandoffTimeout):
                                 self._mark_attempt_failed(account)
                             if getattr(e, "reply_throttled", False):
-                                self.note_account_throttle(account, str(e))
-                                self.note_egress_throttle(account, str(e))
+                                self._note_video_throttle(account, e)
                             # 请求已拿到 conversation_id 后仍可能在 Dola 端继续生成。
                             # 未成功出片不扣点（2026-09-02 规则）；也绝不能换号重提
                             # （Dola 端可能仍在生成，会重复出片）。
@@ -3658,12 +3751,19 @@ class BrowserPool:
                             if result and result.get("delegated_video"):
                                 raise UpstreamReplyError("出片后处理失败", "后台已出片，未换号重提，请核对原任务",
                                                          generation_started=True, allow_account_retry=False) from e
+                            if (isinstance(e, DoubaoTransferEOF) and model == doubao_receipts.FAST_ID
+                                    and reference_image_paths and not account_work):
+                                self._fast_transfers[account] = ("last_transfer_eof", time.time())
+                                if observed_route:
+                                    observed_route.failed(time.time(), getattr(e, "storage_target", None))
+                                    self._dispatch_order = None
                             message = str(e)
                             if self._note_upstream_failure(account, message, attempt) == "transient":
-                                self.note_egress_throttle(account, message)
-                                self.note_account_throttle(account, message)
+                                self._note_video_throttle(account, e)
                             last_err = e
                         finally:
+                            if upload_ticket:
+                                observed_route.release(upload_ticket)
                             if on_attempt_end:
                                 import sys
                                 error = attempt_error or sys.exc_info()[1] or last_err
@@ -3678,6 +3778,10 @@ class BrowserPool:
                         tried.add(account)
                         tried_order.append(account)
                         if not attempts_left() or not time_left():
+                            break
+                        if (isinstance(last_err, DoubaoTransferEOF) and model == doubao_receipts.FAST_ID
+                                and reference_image_paths and not account_work):
+                            # 同单后续尝试仍遵守既有限额和已尝试集合，仅重排剩余候选。
                             break
                 if (not picked and disabled_proxies and not throttle_wait and not waiting_possible
                         and not temporary_reason and not group_wait):

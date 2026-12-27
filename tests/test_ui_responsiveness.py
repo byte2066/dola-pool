@@ -17,3 +17,14 @@ def test_slow_network_does_not_block_local_controls_or_dialogs():
          json.dumps(default_registry().catalog())],
         capture_output=True, text=True, encoding="utf-8", timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+def test_phone_windows_and_batch_intake():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js required")
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [node, str(root / "tests/phone_windows_harness.cjs"), str(root / "web/phone-logins.js")],
+        capture_output=True, text=True, encoding="utf-8", timeout=10)
+    assert result.returncode == 0, result.stderr

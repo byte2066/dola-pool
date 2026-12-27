@@ -67,6 +67,7 @@ class Delegation:
     def __init__(self):
         self.active = False
         self.confirmed = False
+        self.execution_seen = False  # 发送前的最后一次读链可能是唯一的执行快照，不等同于委派
         self.ids: dict[str, None] = {}
         self.conversation_id = None
         self.usage_models: set[str] = set()
@@ -75,7 +76,7 @@ class Delegation:
     @property
     def read_only(self):
         # 确认已送出与上游实际受理是两个事件。中间可能还会读到旧方案。
-        return self.confirmed or self.active
+        return self.confirmed or self.active or self.execution_seen
 
     def observe(self, chain):
         for message in chain_messages(chain):

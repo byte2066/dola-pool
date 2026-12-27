@@ -36,6 +36,7 @@ class TaskStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._eta_cache: dict[int, tuple[float, float | None]] = {}
+        self._generations = None
         self._init()
 
     def _init(self):
@@ -483,6 +484,21 @@ class TaskStore:
                     (str(value), time.time()),
                 )
 
+    def enable_account_generations(self, identity):
+        from dola_pool.tasks.account_generations import AccountGenerations
+        with _LOCK, self._conn:
+            generations = AccountGenerations(self._conn, identity)
+            generations.initialize()
+            self._generations = generations
+
+    def generation_totals(self):
+        with _LOCK:
+            return self._generations.totals()
+
+    def generation_page(self, account_no, **options):
+        with _LOCK:
+            return self._generations.page(account_no, **options)
+
     def update(self, task_id, **fields):
         if not fields:
             return
@@ -492,9 +508,10 @@ class TaskStore:
         fields["updated_at"] = time.time()
         cols = ", ".join(f"{k}=?" for k in fields)
         vals = list(fields.values()) + [task_id]
-        with _LOCK:
+        with _LOCK, self._conn:
             self._conn.execute(f"UPDATE tasks SET {cols} WHERE id=?", vals)
-            self._conn.commit()
+            if self._generations:
+                self._generations.update(task_id, fields)
 
     def update_chat_attempt(self, task_id, owner, conversation, previous_history, **fields):
         """同步生成线程可能晚于取消/恢复返回。只允许当前会话的当前尝试推进一次。"""
@@ -509,6 +526,8 @@ class TaskStore:
             )
             if changed.rowcount != 1:
                 raise RuntimeError("任务或原会话已变化，已停止发送")
+            if self._generations:
+                self._generations.update(task_id, fields)
 
     def previous_fast_input(self, task_id, api_key_hash, group):
         """只比较同一客户、同一有序输入的上一条终态。成功或不同错误会打断连续拒绝。"""
@@ -531,13 +550,15 @@ class TaskStore:
 
     def fast_route_stats(self):
         from dola_pool.generation import doubao_receipts
+        from dola_pool.scheduling import video_quality
         with _LOCK:
-            rows = self._conn.execute(
-                "SELECT status,attempt_history,failure_code,reference_count,error FROM tasks WHERE model=? AND reference_count>0 "
-                "AND execution_mode='chat' AND status IN ('failed','completed') AND id NOT GLOB 'test_plan_*' "
-                "AND COALESCE(recover_state,'')!='watching' ORDER BY created_at DESC LIMIT 200",
-                (doubao_receipts.FAST_ID,)).fetchall()
-        return doubao_receipts.route_stats(dict(row) for row in rows)
+            rows = video_quality.select_upload_rows(self._conn)
+        for row in rows:
+            row["attempt_history"] = doubao_receipts.history(row["attempt_history"])
+        stats = doubao_receipts.route_stats(rows)
+        for name, health in video_quality.upload_health(rows, time.time(), transport=True).items():
+            stats.setdefault(name, {}).update(health)
+        return stats
 
     def dplus_stats(self):
         from dola_pool.generation import doubao_receipts
@@ -673,7 +694,8 @@ class TaskStore:
         cutoff = time.time() - float(retention_days) * 86400
         with _LOCK:
             rows = self._conn.execute(
-                "SELECT id, video_url, account, reference_thumbs, reference_images, work_video_results FROM tasks"
+                "SELECT id, video_url, account, reference_thumbs, reference_images, work_video_results,"
+                " CASE WHEN attempt_history LIKE '%\"video_trace\"%' THEN attempt_history END AS attempt_history FROM tasks"
                 " WHERE status IN ('completed','failed')"
                 "   AND COALESCE(finished_at, updated_at) < ?"
                 " ORDER BY COALESCE(finished_at, updated_at) ASC",
@@ -969,6 +991,8 @@ class TaskStore:
                         "UPDATE tasks SET status='queued', account=NULL, updated_at=? WHERE id=?",
                         (now, row["id"]),
                     )
+                if self._generations:
+                    self._generations.update(row["id"], {"status"})
                 recovered.append(row["id"])
             self._conn.commit()
         return recovered

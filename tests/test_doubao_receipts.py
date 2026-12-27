@@ -78,6 +78,8 @@ def test_delegation_delivers_file_without_claiming_verified_binding(tmp_path, mo
 @pytest.mark.parametrize("change", [
     "将联网搜图补充素材", "使用本次上传的 2 张参考图", "仅使用其中三张图", "仅使用两张参考图。",
     "将联网搜索参考图片作为背景。", "仅用首图", "将从网上检索相关图片。", "只使用一张。",
+    "只使用第一张参考图。", "第五张参考图用于背影。", "跳过第一张参考图。", "舍弃第一张图，保留第二张图。",
+    "排除第一张。", "停止使用第一张参考图。",
     "将联网搜索合适的背景图。", "将使用网络图片作为背景。", "禁止联网搜图，但会采用外部图库的图片。",
 ])
 def test_guard_does_not_authorize_a_subset(tmp_path, monkeypatch, change):

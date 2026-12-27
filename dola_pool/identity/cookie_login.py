@@ -391,16 +391,17 @@ async def import_cookie_account(name: str, cookie_data,
     _write_cookie_state(profile_dir, cookies, storage_bundle)
     state_file = profile_dir / "cookie_state.json"
 
-    ok, reason = browser_backend_available()
-    use_browser = ok if browser is None else bool(browser)
-    if config.COOKIE_RUNTIME == "cloak" and site != sites.DOUBAO and not use_browser:
-        raise RuntimeError(
-            "DOLA_COOKIE_RUNTIME=cloak 需要 CloakBrowser 可用，未导入账号；"
-            f"{reason or '浏览器后端不可用'}"
-        )
     if site == sites.DOUBAO:
-        # 豆包导入先保存 Cookie；生成时按账号类型选择普通或工作入口。
+        # 豆包只走 Cookie 探活。并行入池时不要在事件循环里逐个启动 Node 检查浏览器。
         use_browser, reason = False, "豆包号通过 Cookie 验证登录"
+    else:
+        ok, reason = browser_backend_available()
+        use_browser = ok if browser is None else bool(browser)
+        if config.COOKIE_RUNTIME == "cloak" and not use_browser:
+            raise RuntimeError(
+                "DOLA_COOKIE_RUNTIME=cloak 需要 CloakBrowser 可用，未导入账号；"
+                f"{reason or '浏览器后端不可用'}"
+            )
     engine = "browser" if use_browser else "pure"
     browser_error = "" if use_browser else reason
     session_cookie_present = any(

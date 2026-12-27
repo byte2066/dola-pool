@@ -30,13 +30,15 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import config
-from dola_pool.network import proxy_kdl
+from dola_pool.identity import account_history
+from dola_pool.network import proxy_kdl, proxy_numbers
 from dola_pool.network.proxy_1024 import parse_white_api
 
 DB_PATH = Path(config.POOL_DB_PATH if hasattr(config, "POOL_DB_PATH") else "pool_usage.db")
 
 PUBLISH_MARKER = ".employee-publication"
 PROXY_MODES = ("static", "dynamic", "extract")
+_PROXY_SELECT = "SELECT p.*, n.proxy_no FROM proxies p LEFT JOIN proxy_numbers n ON n.proxy_id=p.id"
 # username 的拼装模板；{user} = 记录里的基础用户名，{session} = 本次 sticky session
 DEFAULT_SESSION_TEMPLATE = "{user}-{session}"
 
@@ -175,6 +177,7 @@ def _init_schema(conn: sqlite3.Connection) -> None:
     )
     _migrate(conn)
     conn.commit()
+    proxy_numbers.initialize(conn)
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
@@ -211,6 +214,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
 
 def _safe_dict(row: sqlite3.Row, with_password: bool = False) -> dict:
     data = dict(row)
+    data["display_name"] = proxy_numbers.display_name(data["name"], data.get("proxy_no"))
     data.setdefault("mode", "static")
     data["is_dynamic"] = data.get("mode") == "dynamic"
     if not with_password:
@@ -243,7 +247,7 @@ def list_proxies() -> list[dict]:
     conn = _connect()
     try:
         rows = conn.execute(
-            "SELECT * FROM proxies ORDER BY enabled DESC, created_at DESC"
+            _PROXY_SELECT + " ORDER BY p.enabled DESC, p.created_at DESC"
         ).fetchall()
         out = []
         for row in rows:
@@ -267,7 +271,7 @@ def get_proxy(proxy_id: str) -> dict | None:
     conn = _connect()
     try:
         row = conn.execute(
-            "SELECT * FROM proxies WHERE id=?", (proxy_id,)
+            _PROXY_SELECT + " WHERE p.id=?", (proxy_id,)
         ).fetchone()
         return _safe_dict(row, with_password=True) if row else None
     finally:
@@ -352,7 +356,7 @@ def create_proxy(name: str, protocol: str, host: str, port: int,
     row = None
     try:
         row = conn.execute(
-            "SELECT * FROM proxies WHERE id=?", (proxy_id,)
+            _PROXY_SELECT + " WHERE p.id=?", (proxy_id,)
         ).fetchone()
     finally:
         conn.close()
@@ -471,7 +475,7 @@ def update_proxy(proxy_id: str, *, name=None, protocol=None, host=None,
     row = None
     try:
         row = conn.execute(
-            "SELECT * FROM proxies WHERE id=?", (proxy_id,)
+            _PROXY_SELECT + " WHERE p.id=?", (proxy_id,)
         ).fetchone()
     finally:
         conn.close()
@@ -496,9 +500,7 @@ def get_account_proxy(account: str) -> dict | None:
     conn = _connect()
     try:
         row = conn.execute(
-            """SELECT p.* FROM account_proxy ap
-               JOIN proxies p ON p.id = ap.proxy_id
-               WHERE ap.account=? AND p.enabled=1""",
+            _PROXY_SELECT + " JOIN account_proxy ap ON p.id=ap.proxy_id WHERE ap.account=? AND p.enabled=1",
             (account,),
         ).fetchone()
         return _safe_dict(row, with_password=True) if row else None
@@ -543,12 +545,14 @@ def rename_account(old: str, new: str) -> None:
         conn.close()
 
 
-def reserve_employee_proxy(account: str, employee_id: str) -> tuple[str, str]:
-    """预留即临时绑定，使浏览器从第一步就走同一节点。预留标识防止旧任务释放新名额。"""
+def reserve_employee_proxy(account: str, employee_id: str, *,
+                           replace: tuple[str, str] | None = None) -> tuple[str, str]:
+    """预留或原子换出本任务的临时节点。换出时沿用预留标识，取消并发发生也能安全释放。"""
     conn = _connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        if conn.execute("SELECT 1 FROM account_proxy WHERE account=?", (account,)).fetchone():
+        previous, token = replace if replace is not None else (None, None)
+        if replace is None and conn.execute("SELECT 1 FROM account_proxy WHERE account=?", (account,)).fetchone():
             raise ValueError("账号名不可用，请换一个名称")
         # 每次优先选绑定和预留总数最少的节点，同等占用时从上次位置按创建顺序轮换。
         # 预留和轮换位置一起提交。取消或超时只退名额，不回退位置。
@@ -557,6 +561,10 @@ def reserve_employee_proxy(account: str, employee_id: str) -> tuple[str, str]:
                 SELECT p.id, COALESCE(p.created_at, 0) AS created_at, COUNT(b.account) AS occupied
                 FROM proxies p LEFT JOIN account_proxy b ON b.proxy_id=p.id
                 WHERE p.enabled=1 AND p.auto_assign=1 AND p.site_scope='doubao' AND p.mode='static'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM proxies old WHERE old.id=? AND
+                        (old.id=p.id OR (old.host=p.host AND old.port=p.port AND old.username=p.username))
+                  )
                 GROUP BY p.id HAVING COUNT(b.account) < ?
             )
             SELECT a.id, a.created_at
@@ -565,12 +573,22 @@ def reserve_employee_proxy(account: str, employee_id: str) -> tuple[str, str]:
                 WHEN (a.created_at, a.id) > (c.proxy_created_at, c.proxy_id) THEN 0
                 ELSE 1 END, a.created_at, a.id
             LIMIT 1
-        """, (config.DOUBAO_PROXY_ACCOUNT_LIMIT,)).fetchone()
+        """, (previous, config.DOUBAO_PROXY_ACCOUNT_LIMIT)).fetchone()
         if not row:
+            if replace is not None:
+                raise ValueError("代理访问豆包首页超时，暂无其他可用代理，未发送短信")
             raise ValueError("暂无可用代理节点，请联系管理员补充节点")
-        token = f"{os.getpid()}-{uuid.uuid4().hex}"
-        conn.execute("INSERT INTO account_proxy(account,proxy_id,reservation,reservation_owner) VALUES(?,?,?,?)",
-                     (account, row["id"], token, employee_id))
+        if replace is not None:
+            changed = conn.execute("""
+                UPDATE account_proxy SET proxy_id=?
+                WHERE account=? AND proxy_id=? AND reservation=? AND reservation_owner=?
+            """, (row["id"], account, previous, token, employee_id))
+            if changed.rowcount != 1:
+                raise ValueError("代理预留已变化，未发送短信")
+        else:
+            token = f"{os.getpid()}-{uuid.uuid4().hex}"
+            conn.execute("INSERT INTO account_proxy(account,proxy_id,reservation,reservation_owner) VALUES(?,?,?,?)",
+                         (account, row["id"], token, employee_id))
         conn.execute("""
             INSERT INTO employee_proxy_cursor(singleton, proxy_created_at, proxy_id) VALUES(1, ?, ?)
             ON CONFLICT(singleton) DO UPDATE SET
@@ -609,6 +627,7 @@ def finalize_employee_binding(conn, account, proxy_id, token, owner, timestamp):
         (account, owner, timestamp, timestamp, timestamp))
     if created.rowcount != 1:
         raise ValueError("账号归属已变化")
+    account_history.record_employee_addition(conn, account, owner, timestamp)
 
 
 def clear_publish_marker(marker: Path) -> None:
@@ -1417,7 +1436,7 @@ def node_pool_info(proxy_id: str) -> dict | None:
     """只读节点库存。按服务端时间与分配逻辑区分空闲、已占用、过期和废弃。"""
     conn = _connect()
     try:
-        record = conn.execute("SELECT * FROM proxies WHERE id=?", (proxy_id,)).fetchone()
+        record = conn.execute(_PROXY_SELECT + " WHERE p.id=?", (proxy_id,)).fetchone()
         if not record or record["mode"] != "extract":
             return None
         info = _safe_dict(record)

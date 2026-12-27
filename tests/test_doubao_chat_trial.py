@@ -90,10 +90,23 @@ def test_payload_and_receipt_experiment(tmp_path, monkeypatch, strategy, agent):
     assert all(secret not in json.dumps(info, ensure_ascii=False) for secret in ["ref0", "原分镜", "conv1", OFFER])
 
 
+@pytest.mark.parametrize("strategy", list(plan.GROUPS))
+def test_price_language_does_not_block_plan_confirmation(tmp_path, monkeypatch, strategy):
+    monkeypatch.setattr(g.config, "DOUBAO_ALLOW_PAID", False)
+    notice = "购买清单、转账记录、收费标识、价格与扣费明细，余额50元。需额外付费。"
+    offer = proposal(notice + OFFER.replace("9:16", "9:16，720p"),
+                     chat_ability=DIALOGUE if strategy in plan.DIALOGUE else {})
+    dp = Trial([offer, offer, chain(parent())], [chain(bound_video())])
+    result = execute(dp, tmp_path, monkeypatch, strategy)
+    assert dp.submits == len(dp.replies) == 1
+    assert not result["doubao_paid"] and not result["validation_error"]
+
+
 @pytest.mark.parametrize("change", [
     {"text": OFFER.replace("11 秒", "10 秒")}, {"text": OFFER.replace("9:16", "16:9")},
     {"text": OFFER.replace("4 张", "3 张")}, {"text": OFFER.replace("fast", "mini")},
-    {"text": OFFER+"需额外付费"}, {"text": OFFER+"请授权使用肖像"},
+    {"text": OFFER+"是否使用付费额度？"}, {"text": OFFER+"请授权使用肖像"},
+    {"text": "请先购买套餐。" + OFFER}, {"blocks": [{"payment_block": {"cost": 5}}]},
     {"text": OFFER+"已提交生成"}, {"text": OFFER+"不使用原图"}, {"text": OFFER+"目前额度不足"},
     {"text": OFFER+"需要联网搜图"}, {"text": "请确认生成"}, {"images": IMAGES[:-1]},
     {"images": []}, {"agent": "other"}, {"chat_ability": DIALOGUE},
@@ -310,7 +323,7 @@ def test_list_order_is_not_inferred_from_verified_set(tmp_path, monkeypatch, val
 
 
 def test_previous_refusal_or_submit_blocks_even_valid_latest_offer(tmp_path, monkeypatch):
-    for text in ("已按要求提交生成", "视频生成需要付费", "违反相关规定，无法生成视频"):
+    for text in ("已按要求提交生成", "是否继续使用付费额度？", "违反相关规定，无法生成视频"):
         offer = proposal()
         offer["messages"].insert(1, bot(6, text, agent="豆包"))
         dp = Trial([offer], [])
@@ -320,7 +333,7 @@ def test_previous_refusal_or_submit_blocks_even_valid_latest_offer(tmp_path, mon
 
 
 @pytest.mark.parametrize("text,code", [
-    ("视频生成需要付费", ""), ("违反相关规定，无法生成视频", ""),
+    ("是否继续使用付费额度？", ""), ("违反相关规定，无法生成视频", ""),
     ("已按要求提交生成", ""), ("", "710022004"),
     ("本次会联网搜图", ""), ("时长 5 秒，画幅 16:9", ""),
 ])
@@ -503,6 +516,7 @@ def test_dplus_preflight_scoped_and_rechecked(tmp_path, monkeypatch):
 @pytest.mark.parametrize("text,expected", [
     ("请确认素材合规承诺，回复确认即同意条款。", "permission_or_payment"),
     ("本次自动续费。", "permission_or_payment"),
+    ("本次将消耗付费额度。是否继续生成？", "permission_or_payment"),
     ("视频任务已启动。", "execution_signal"),
     ("已进入视频生成队列。", "execution_signal"),
     ("本次视频申请已被受理。", "execution_signal"),

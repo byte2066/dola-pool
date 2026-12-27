@@ -324,7 +324,7 @@ def test_image_failure_receipt_matches_stored_task(tmp_path, monkeypatch, endpoi
 
 
 @pytest.mark.parametrize("outcome", ["mismatch", "download_failed", "throttled", "ack", "later_ack",
-                                     "changed", "all_throttled"])
+                                     "changed", "http_code", "all_throttled"])
 def test_image_retry_requires_verified_non_acceptance(tmp_path, monkeypatch, outcome):
     import server
     from dola_pool.generation import image_gen
@@ -357,6 +357,8 @@ def test_image_retry_requires_verified_non_acceptance(tmp_path, monkeypatch, out
     def capture(*args, **kw):
         calls.append(kw["prompt"])
         if kw.get("conversation_id") and outcome not in {"mismatch", "download_failed"}:
+            if outcome == "http_code":
+                raise RuntimeError('chat/completion HTTP 400: {"error_code":710022002}')
             queries = {"ack": [{"question_id": "accepted"}],
                        "later_ack": [{}, {"question_id": "accepted-text-query"}]}.get(outcome, [])
             events = [{"event": "SSE_ACK", "data": {"query_list": queries}},
@@ -387,6 +389,8 @@ def test_image_retry_requires_verified_non_acceptance(tmp_path, monkeypatch, out
     row, = server.store.recent_tasks(1)
     assert row["attempt"] == 1
     assert calls == (["手机"] if mismatch else ["手机", "直接绘图，不要改写提示词"])
+    if outcome in {"ack", "later_ack", "changed", "http_code"}:
+        assert bp._meta("db1")["abnormal_until"] == bp.next_quota_reset_at()
     expected = reply + "\nrate limited" if outcome in {"ack", "later_ack", "changed"} else reply
     assert (row["upstream_note"] or "") == ("" if mismatch else expected)
 
@@ -780,3 +784,99 @@ console.log('OK');
     proc = subprocess.run(["node", "-e", script, str(html_path)], capture_output=True, text=True, check=True)
     assert proc.stdout.strip() == "OK"
 
+
+@pytest.mark.parametrize("kind", ["5835", "sse", "http", "http_code", "accepted", "chain"])
+def test_initial_image_throttle_pauses_image_and_video_until_reset(tmp_path, monkeypatch, kind):
+    from datetime import datetime, timezone
+    from dola_pool.generation import image_gen
+    from dola_pool.scheduling import browser_pool as b
+
+    bp = _pool(tmp_path, monkeypatch, dola=(), doubao=("5835",))
+    monkeypatch.setattr(config, "LIMIT_RESET_TZ", "UTC")
+    monkeypatch.setattr(config, "LIMIT_RESET_HOUR", 0)
+    monkeypatch.setattr(config, "EGRESS_THROTTLE_SECONDS", 0)
+    now = [datetime(2026, 12, 25, 10, 36, 8, tzinfo=timezone.utc).timestamp()]
+    reset = datetime(2026, 12, 26, tzinfo=timezone.utc).timestamp()
+    monkeypatch.setattr(b.time, "time", lambda: now[0])
+    dp = _FakeDP([])
+    state, _ = _patch(monkeypatch, tmp_path, dp)
+    monkeypatch.setattr(bp, "_pure_state", lambda _: state)
+    calls = []
+
+    def reject(*args, **kwargs):
+        calls.append("5835")
+        if kind == "http":
+            raise RuntimeError("chat/completion HTTP 429")
+        if kind == "http_code":
+            raise RuntimeError('chat/completion HTTP 400: {"error_code":710022002}')
+        if kind == "chain":
+            return types.SimpleNamespace(error="", error_code="", conversation_id="conv", events=[])
+        if kind == "sse":
+            return types.SimpleNamespace(error="", error_code="", conversation_id="",
+                                         events=[{"data": {"error_code": 710022004}}])
+        return types.SimpleNamespace(error="当前服务访问频繁，请稍后重试", error_code="710022002",
+                                     conversation_id="conv" if kind == "accepted" else "", events=[])
+
+    dp.submit_chat_completion = reject
+    model = "doubao-seedream-5.0-flash"
+    chain = _reply_chain("访问频繁")
+    chain["messages"][0]["ext"]["ai_creation_res_code"] = "710022002"
+    dp.fetch_single_chain = lambda *args: chain
+    error = image_gen.ImageUnconfirmedError if kind in {"accepted", "chain"} else image_gen.ImageThrottledError
+    with pytest.raises(error):
+        _run(bp.generate_image("山", model))
+    assert calls == ["5835"]
+    assert bp._meta("5835")["abnormal_until"] == reset
+    assert not bp.used_today("5835")
+    now[0] = reset - 1
+    bp = b.BrowserPool(accounts_dir=bp.accounts_dir, db_path=config.POOL_DB_PATH)
+    bp._persist_probe("5835", {"ok": True, "status": "ok"})
+    bp.probe_hello_async = lambda *a, **k: pytest.fail("限流期间不应派单探测")
+    with pytest.raises(RuntimeError, match="限流"):
+        _run(bp.generate_image("山", model))
+    with pytest.raises(RuntimeError, match="限流"):
+        _run(bp.generate_video("山", "9:16", 10, "doubao-seedance-2.0-fast"))
+    now[0] = reset
+    bp.reset_daily_quotas(scheduled=True)
+
+    async def ok(*a, **k):
+        return {"ok": True}
+
+    bp.probe_hello_async = ok
+    monkeypatch.setattr(image_gen, "generate_image", lambda **kw: {"account": kw["account"]})
+    assert _run(bp.generate_image("山", model))["account"] == "5835"
+
+    async def video(account, *args, **kwargs):
+        return {"account": account, "local_path": "test.mp4"}
+
+    bp._generate_effective = video
+    assert _run(bp.generate_video("山", "9:16", 10, "doubao-seedance-2.0-fast"))["account"] == "5835"
+
+
+def test_image_rechecks_throttle_after_probe_and_preserves_manual_off(tmp_path, monkeypatch):
+    from dola_pool.generation import image_gen
+    from dola_pool.scheduling import browser_pool as b
+    bp = _pool(tmp_path, monkeypatch, dola=())
+    now = [bp.next_quota_reset_at() - 600]
+    monkeypatch.setattr(b.time, "time", lambda: now[0])
+    calls = []
+
+    async def probe(account):
+        if account == "db1":
+            bp.note_account_throttle(account, "710022002")
+        return {"ok": True}
+
+    def generate(**kwargs):
+        calls.append(kwargs["account"])
+        return {"account": kwargs["account"]}
+
+    bp.probe_hello_async = probe
+    monkeypatch.setattr(image_gen, "generate_image", generate)
+    _run(bp.generate_image("山", "doubao-seedream-4.5"))
+    assert calls == ["db2"]
+    bp.set_scheduling("db1", False)
+    now[0] += 600
+    bp.reset_daily_quotas(scheduled=True)
+    _run(bp.generate_image("山", "doubao-seedream-4.5"))
+    assert calls == ["db2", "db2"]
+    assert not bp._meta("db1")["scheduling"]

@@ -27,7 +27,7 @@ from typing import Literal
 from urllib.parse import quote
 
 import aiohttp
-from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -43,7 +43,7 @@ from dola_pool.identity.apple_login import apple_login_flow
 from dola_pool.identity.login.interaction import LoginControl
 from dola_pool.identity.login.models import LoginActions
 from dola_pool.identity.login.providers import default_registry
-from dola_pool.identity.login.service import LoginService
+from dola_pool.identity.login.service import LoginService, PhoneLoginQueue
 from dola_pool.identity.cookie_export import CookieExportError, build_export
 from dola_pool.identity.cookie_login import import_cookie_account, import_cookie_accounts_from_text
 from dola_pool.identity.doubao_login import doubao_login_flow, use_headless as doubao_qr_use_headless
@@ -56,7 +56,7 @@ from dola_pool.identity.user_store import list_users as user_list
 from dola_pool.identity.user_store import update_user as user_update
 from dola_pool.identity.user_store import verify_login as user_verify
 from dola_pool.api import openapi_docs
-from dola_pool.api.employee import employee_router
+from dola_pool.api.employee import employee_router, phone_screenshot_response
 from dola_pool.api.admin_schemas import (
     AccountAdd,
     AccountPatch,
@@ -135,7 +135,8 @@ from dola_pool.automation.stress_test import run_stress
 from dola_pool.core import runtime_settings, service_state, updater
 from dola_pool.dialogue import dola_responder, doubao_plan, failure_text, upstream_error, work_reply
 from dola_pool.dialogue.prompt_context import dispatch_prompt, reference_supplement
-from dola_pool.generation import doubao_handoff, doubao_receipts, doubao_threads, request_audit, sites
+from dola_pool.generation import doubao_handoff, doubao_receipts, doubao_threads, request_audit, sites, video_trace
+from dola_pool.generation.doubao_gen import DoubaoHandoffTimeout
 from dola_pool.media import metadata, object_storage, upscale, video_link
 from dola_pool.media.metadata import RATIO_TO_DIMENSIONS as RATIO_TO_DIMENSIONS
 from dola_pool.media.references import (
@@ -164,8 +165,11 @@ from dola_pool.scheduling.browser_pool import (
     AllAccountsQuotaBlockedError,
     BrowserPool,
 )
+from dola_pool.core.video_build import fingerprint as video_fingerprint
+from dola_pool.scheduling import upload_monitor
 from dola_pool.scheduling.concurrency import KeyConcurrencyLimiter
 from dola_pool.scheduling.groups import ACTIVE_GROUPS, GROUP_ORDER
+from dola_pool.tasks.account_generations import summary as generation_summary
 from dola_pool.tasks.results import (
     _completion_fields,
     _task_videos,
@@ -176,6 +180,8 @@ Path(config.DOWNLOAD_DIR).mkdir(parents=True, exist_ok=True)
 Path("web").mkdir(parents=True, exist_ok=True)
 
 APP_VERSION = "2.12.2"
+# 随本进程冻结。不能在查询时重新读盘，否则旧进程也会显示刚编辑的源码。
+VIDEO_BUILD = video_fingerprint()
 
 # 自带的 Swagger / ReDoc 关掉：/docs 用与管理面板同风格的 web/docs.html
 app = FastAPI(title="dola-pool", version=APP_VERSION, docs_url=None, redoc_url=None)
@@ -206,6 +212,8 @@ async def invalid_request(request: Request, exc: RequestValidationError):
 
 store = TaskStore(config.DB_PATH)
 pool = BrowserPool(max_concurrency=store.get_global_concurrency(config.MAX_CONCURRENCY))
+store.enable_account_generations(pool.generation_identity)
+pool.upload_monitor = upload_monitor.UploadMonitor()
 
 app.mount("/videos", StaticFiles(directory=config.DOWNLOAD_DIR), name="videos")
 # 参考图缩略图（任务结束后唯一能回看的副本）；文件名 = <task_id>_<index>.jpg
@@ -233,7 +241,8 @@ LOGIN_TASKS: dict[str, asyncio.Task] = {}
 TEST_JOBS: dict[str, dict] = {}
 # 账号登录态自动刷新（防抖：同一账号刷新间隔）
 LAST_CRED_REFRESH: dict[str, float] = {}
-# 加号并发上限：1.9GB 内存机器上同时开多个浏览器登录会 OOM，批量添加时逐个排队登录
+# 豆包手机号独立调节并发。其他加号与自动重登继续共用串行队列。
+PHONE_LOGINS = PhoneLoginQueue(config.DOUBAO_PHONE_CONCURRENCY)
 ADD_ACCOUNT_SEM = asyncio.Semaphore(1)
 # 当前占着 ADD_ACCOUNT_SEM 的是谁（面板「加号中」提示排在谁后面；Google 自动重登一次可能要几分钟）
 ADD_SEM_HOLDER = {"what": ""}
@@ -579,6 +588,7 @@ async def _run_task_once(task_id, model, prompt, ratio, duration, reference_imag
 
         def on_attempt_end(account, attempt, started, error):
             if current_attempt is not None:
+                video_trace.finish(store, current_attempt, "failed" if error else "completed")
                 if is_dplus():
                     changes = dict(finished_at=time.time(), error=redact_error(error),
                                    outcome="failed" if error else "completed")
@@ -665,6 +675,9 @@ async def _run_task_once(task_id, model, prompt, ratio, duration, reference_imag
                           attempt_started_at=time.time(), upstream_wait=None)
             if sites.is_doubao_model(model):
                 fields["execution_mode"] = "chat" if input_group else pool.execution_mode_for(account, execution_mode)
+                if fields["execution_mode"] == "chat":
+                    current_attempt["video_build"] = VIDEO_BUILD
+                    video_trace.begin(store, current_attempt)
             if len(tried_accs) == 1:
                 # started_at 只记首次尝试，否则换号会把出片耗时均值（ETA）拉长
                 fields["started_at"] = time.time()
@@ -795,8 +808,9 @@ async def _run_task_once(task_id, model, prompt, ratio, duration, reference_imag
                          validation_status="failed", validation_error=val_err, **fields)
         failure = dict(status="failed", error=failure_text.summarize(str(e)),
                        **upstream_error.failure_fields(e), finished_at=time.time())
-        # D+ 的失败和取回标识必须一起可见。调用方可能把裸 failed 当成终态并退款。
-        if chat_plan and _is_wait_timeout(e) and _maybe_start_recovery(task_id, e, failure=failure):
+        # 等待接管时失败和取回标识必须一起可见。调用方可能把裸 failed 当成终态并退款。
+        if (chat_plan or isinstance(e, DoubaoHandoffTimeout)) and _is_wait_timeout(e) and _maybe_start_recovery(
+                task_id, e, failure=failure):
             return
         store.update(task_id, **failure)
         try:
@@ -809,6 +823,7 @@ async def _run_task_once(task_id, model, prompt, ratio, duration, reference_imag
             final_row = store.get(task_id) or {}
             current_attempt.update(finished_at=time.time(), outcome=final_row.get("status", "interrupted"),
                                    error=redact_error(final_row.get("error") or ""))
+            video_trace.finish(store, current_attempt, current_attempt["outcome"])
             save_history()
         if reference_root:
             shutil.rmtree(reference_root, ignore_errors=True)
@@ -936,7 +951,15 @@ async def _read_chat_video(row: dict, delegation: doubao_threads.Delegation):
             delegation.usage_models.update(delegation.receipt.models)
         kwargs["delegation"] = delegation
     try:
-        result = await asyncio.to_thread(pool.fetch_conversation_video, account, conv, **kwargs)
+        with video_trace.scope(store, doubao_receipts.latest_attempt(row)):
+            try:
+                result = await asyncio.to_thread(pool.fetch_conversation_video, account, conv, **kwargs)
+            except Exception as exc:
+                video_trace.record("后台查询失败", exception=type(exc).__name__, read_only=True)
+                raise
+            if isinstance(result, dict):
+                video_trace.record("后台查询结果", status=result.get("status"), read_only=True,
+                                   final=bool(result.get("final")), capture="recovery" if result.get("final") else None)
     finally:
         receipt = delegation.receipt
         if receipt.report and receipt.report != receipt.previous:
@@ -946,22 +969,34 @@ async def _read_chat_video(row: dict, delegation: doubao_threads.Delegation):
     return result
 
 
+def _watching_original(task_id, original):
+    """查询期间管理员也能取回，旧查询结果不得覆盖已完成或已切换的任务。"""
+    current = store.get(task_id)
+    if (current and current.get("recover_state") == "watching" and current.get("status") != "completed"
+            and all(current.get(k) == original.get(k) for k in ("account", "conversation_id", "recover_until"))):
+        return current
+    return None
+
+
 async def _recover_loop(task_id: str, delegation: doubao_threads.Delegation | None = None) -> None:
     """后台盯守一个超时任务的 dola 会话：出片就下载并把任务改成「完成」。只查询不提交。"""
     if task_id in RECOVERING:
         return
     RECOVERING.add(task_id)
     delegation = delegation or doubao_threads.Delegation()
+    checked_handoff = False
     try:
         initial = store.get(task_id) or {}
         if _is_work_task(initial):
             await _recover_work_loop(task_id)
             return
         while True:
-            row = store.get(task_id)
-            if not row or row.get("recover_state") != "watching":
+            row = _watching_original(task_id, initial)
+            if not row:
                 return
             if time.time() > float(row.get("recover_until") or 0):
+                with video_trace.scope(store, doubao_receipts.latest_attempt(row)):
+                    video_trace.record("后台查询到期", status="expired", capture="recovery")
                 store.update(task_id, recover_state="gave_up")
                 print(f"[recover] {task_id} 盯守到期仍未出片，放弃", flush=True)
                 return
@@ -973,13 +1008,17 @@ async def _recover_loop(task_id: str, delegation: doubao_threads.Delegation | No
                 except Exception as exc:  # noqa: BLE001 - 单次查询失败下一轮再试
                     from dola_pool.dialogue.generation_errors import OfficialDeliveryError
                     if isinstance(exc, OfficialDeliveryError):
-                        _finish_official_delivery_failure(task_id, row, exc, stop_watch=True)
+                        async with _recover_locks.setdefault(task_id, asyncio.Lock()):
+                            if fresh := _watching_original(task_id, initial):
+                                _finish_official_delivery_failure(task_id, fresh, exc, stop_watch=True)
                         return
                     print(f"[recover] {task_id} 查询失败（稍后再试）: {str(exc)[:160]}", flush=True)
             if res and (res.get("local_path") or res.get("delivery") == "link"):
                 lock = _recover_locks.setdefault(task_id, asyncio.Lock())
                 async with lock:
-                    fresh = store.get(task_id) or row
+                    fresh = _watching_original(task_id, initial)
+                    if not fresh:
+                        return
                     outcome = await _apply_recovered_delivery(task_id, fresh, res, from_refresh=False,
                                                               queue_note="", stop_watch_state="gave_up" if res.get("validation_error") else "recovered")
                 if outcome.get("identity_mismatch"):
@@ -990,15 +1029,33 @@ async def _recover_loop(task_id: str, delegation: doubao_threads.Delegation | No
                 await asyncio.to_thread(_prune_downloads)
                 return
             if res and res.get("final"):
-                if res.get("plan_unavailable"):
-                    pool._mark_abnormal(account, res.get("detail") or "豆包套餐不支持创作")
-                upstream = "豆包" if sites.is_doubao_model(row.get("model")) else "dola"
-                note = f"；后台取回结束：{upstream} 最终状态 {res.get('status')}（{(res.get('detail') or '')[:80]}）"
-                store.update(task_id, recover_state="gave_up",
-                             **upstream_error.known_fields(res, row),
-                             error=failure_text.summarize((row.get("error") or "") + note))
-                print(f"[recover] {task_id} 上游已判定 {res.get('status')}，停止盯守", flush=True)
-                return
+                if not _watching_original(task_id, initial):
+                    return
+                # 本轮确认后普通助手先返回。后台最多再读原单一次，不延长盯守期限、不重提。
+                delay = min(15, max(1, config.RECOVER_INTERVAL_SECONDS))
+                if (not checked_handoff and res.get("status") == "acceptance_unconfirmed"
+                        and row.get("model") == doubao_receipts.FAST_ID and _reference_count(row)
+                        and res.get("conversation_id") == conv and delegation.confirmed
+                        and not (delegation.active or delegation.receipt.trial or delegation.execution_seen)
+                        and time.time() + delay < float(row["recover_until"])):
+                    checked_handoff = True
+                    await asyncio.sleep(delay)
+                    continue
+                async with _recover_locks.setdefault(task_id, asyncio.Lock()):
+                    row = _watching_original(task_id, initial)
+                    if not row:
+                        return
+                    if res.get("plan_unavailable"):
+                        pool._mark_abnormal(account, res.get("detail") or "豆包套餐不支持创作")
+                    upstream = "豆包" if sites.is_doubao_model(row.get("model")) else "dola"
+                    note = ("；后台取回结束，未见视频工具受理或成片"
+                            if res.get("status") == "acceptance_unconfirmed" else
+                            f"；后台取回结束：{upstream} 最终状态 {res.get('status')}（{(res.get('detail') or '')[:80]}）")
+                    store.update(task_id, recover_state="gave_up",
+                                 **upstream_error.known_fields(res, row),
+                                 error=failure_text.summarize((row.get("error") or "") + note))
+                    print(f"[recover] {task_id} 取回状态 {res.get('status')}，停止盯守", flush=True)
+                    return
             await asyncio.sleep(max(1, config.RECOVER_INTERVAL_SECONDS))
     finally:
         RECOVERING.discard(task_id)
@@ -1288,9 +1345,11 @@ async def _resume_pure_conversation(row: dict) -> None:
                 if res.get("plan_unavailable"):
                     pool._mark_abnormal(account, res.get("detail") or "豆包套餐不支持创作")
                 upstream = "豆包" if sites.is_doubao_model(row.get("model")) else "dola"
+                reason = ("确认回复被普通对话接走，未见视频工具受理或成片，未重复提交"
+                          if res.get("status") == "acceptance_unconfirmed" else
+                          f"{upstream} 最终状态 {res.get('status')}：{(res.get('detail') or '')[:200]}")
                 store.update(task_id, status="failed", queue_note="", finished_at=time.time(),
-                             **upstream_error.known_fields(res, row), error=failure_text.summarize(
-                                 f"{upstream} 最终状态 {res.get('status')}：{(res.get('detail') or '')[:200]}"))
+                             **upstream_error.known_fields(res, row), error=failure_text.summarize(reason))
                 return
             if (row.get("doubao_chat_plan") and config.RECOVER_TIMEOUT_SECONDS > 0
                     and doubao_handoff.expired(delegation.receipt.report, time.time(), config.DOUBAO_HANDOFF_SECONDS)):
@@ -1495,6 +1554,8 @@ async def resume_incomplete_tasks():
         print(f"[startup] 标记 {stale_claims} 条中断中的记账为待对账", flush=True)
     for problem in runtime_settings.apply_saved(store.get_setting(runtime_settings.STORE_KEY)):
         print(f"[startup] 面板运行参数有误，已用默认值：{problem}", flush=True)
+    PHONE_LOGINS.slots.set_limit(config.DOUBAO_PHONE_CONCURRENCY)
+    print(f"[startup] 豆包手机号登录并发数 {PHONE_LOGINS.slots.limit or '不限'}", flush=True)
     proxy_store.recover_reservations(Path("accounts"))
     # 15 秒额度锁在号池库里；按任务记录补齐，升级前用过的号不必各撞一次上限
     work_since = time.time() - work_reply.WORK_QUOTA_SECONDS
@@ -1515,6 +1576,12 @@ async def resume_incomplete_tasks():
         await asyncio.to_thread(_maintenance)
     except Exception as exc:
         print(f"[startup] 维护任务失败: {exc}", flush=True)
+    try:
+        await upload_monitor.snapshot(pool, store.db_path, restore=True)
+    except Exception as exc:
+        print(f"[startup] 暂无上传历史统计：{type(exc).__name__}", flush=True)
+    app.state.upload_watch = asyncio.create_task(pool.upload_monitor.run(pool._conn))
+    print(f"[video-runtime] pid={os.getpid()} build={VIDEO_BUILD} upload_watch=started", flush=True)
     recovered = store.recover_runtime_jobs()
     if recovered:
         print(f"[startup] 恢复 {len(recovered)} 个运行中任务并重新排队", flush=True)
@@ -1703,8 +1770,10 @@ def _maintenance() -> None:
     把面板接口顶成 MemoryError 的。
     """
     removed = store.prune_finished(config.TASK_RETENTION_DAYS)
+    video_trace.prune(store)
     files = 0
     for row in removed:
+        video_trace.remove(store, doubao_receipts.history(row.get("attempt_history")))
         delete_reference_thumbnails(_task_reference_thumbs(row.get("reference_thumbs")))
         cleanup_local_references(_task_reference_list(row))
         urls = [row.get("video_url")] + [item["video_url"] for item in _task_videos(row)]
@@ -3821,16 +3890,45 @@ def _login_catalog():
     return catalog
 
 
+@app.get("/api/admin/employee-additions", include_in_schema=False)
+async def admin_employee_additions(response: Response, search: str = Query("", max_length=100),
+                                   limit: int = Query(50, ge=1, le=200),
+                                   offset: int = Query(0, ge=0, le=2**63 - 1),
+                                   x_admin_key: str | None = Header(default=None)):
+    _admin_auth(x_admin_key)
+    response.headers["Cache-Control"] = "no-store, private"
+    rows = pool.list_employee_additions(search=search, limit=limit + 1, offset=offset)
+    return {"additions": rows[:limit], "has_more": len(rows) > limit}
+
+
+@app.get("/api/admin/accounts/{name}/generations", include_in_schema=False)
+async def admin_account_generations(name: str, status: Literal["completed", "failed"] | None = None,
+                                    task_type: Literal["video", "image"] | None = None,
+                                    limit: int = Query(10, ge=1, le=100),
+                                    offset: int = Query(0, ge=0, le=2**31 - 1),
+                                    x_admin_key: str | None = Header(default=None)):
+    _admin_auth(x_admin_key)
+    identity = pool.generation_identity(name)
+    if not identity or name not in pool.accounts:
+        raise HTTPException(404, "account not found")
+    return store.generation_page(identity["account_no"], status=status, task_type=task_type,
+                                 limit=limit, offset=offset)
+
+
 @app.get("/api/admin/accounts")
 async def admin_accounts(x_admin_key: str | None = Header(default=None)):
     _admin_auth(x_admin_key)
     accounts = pool.list_accounts(processing_accounts=store.busy_account_ids())
+    totals = store.generation_totals()
     sessions = proxy_store.sessions_snapshot()
     login_environments = proxy_store.login_environment_snapshot([a["name"] for a in accounts])
     for acc in accounts:
+        acc["generation_stats"] = totals.get(acc["account_no"], generation_summary())
         info = get_account_proxy(acc["name"])
         acc["proxy_id"] = info["id"] if info else None
         acc["proxy_name"] = info["name"] if info else None
+        acc["proxy_no"] = info.get("proxy_no") if info else None
+        acc["proxy_display_name"] = info.get("display_name") if info else None
         acc["proxy_mode"] = info.get("mode") if info else None
         sess = sessions.get(acc["name"]) or {}
         acc["ip_session"] = sess.get("session", "")
@@ -4548,6 +4646,8 @@ async def _run_test_generate(task_id: str, name: str, prompt: str,
                    "browser_runtime": browser_runtime}
         if sites.is_doubao_model(model):
             request_audit.bind(attempt)
+            if execution_mode != "work":
+                video_trace.begin(store, attempt)
         if trial:
             attempt.update(doubao_strategy=doubao_strategy, strategy_version=doubao_plan.current_version(doubao_strategy))
         guarded = doubao_strategy == doubao_plan.DPLUS and attempt.get("strategy_version") == 3
@@ -4736,6 +4836,8 @@ async def _run_test_generate(task_id: str, name: str, prompt: str,
         except Exception:
             pass
     finally:
+        if attempt.get("video_trace"):
+            video_trace.finish(store, attempt, attempt.get("outcome"))
         if reference_root:
             shutil.rmtree(reference_root, ignore_errors=True)
         # 失败的测试任务保留参考图，面板「重试生成」要复用；保留期清理时一起删
@@ -5103,6 +5205,11 @@ async def admin_import_accounts(body: ImportTextBody,
         async with ADD_ACCOUNT_SEM:
             assigned = 0
             for name, cred in pairs:
+                # 手机号不再等待批量登录的信号量，不能让两条路径同时写同名资料。
+                if name in pool.accounts or JOBS.get(name, {}).get("status") == "running":
+                    failed.append(name)
+                    errors.append(f"{name}: 账号名已被占用")
+                    continue
                 dups = pool.find_accounts_by_email(cred.email)
                 if dups:
                     failed.append(name)
@@ -5115,7 +5222,11 @@ async def admin_import_accounts(body: ImportTextBody,
                     service = _login_service()
                     req, provider = service.prepare(AccountAdd(
                         name=name, email=cred.email, password=cred.password, totp=cred.totp, proxy_id=proxy_id))
-                    await service.execute(req, provider, LoginControl(lambda **fields: None))
+                    ADD_SEM_HOLDER["batch_name"] = name
+                    try:
+                        await service.execute(req, provider, LoginControl(lambda **fields: None))
+                    finally:
+                        ADD_SEM_HOLDER.pop("batch_name", None)
                     if cred.email:
                         cred_store.store(name, cred.email, cred.password, cred.totp)
                     created.append(name)
@@ -5127,6 +5238,38 @@ async def admin_import_accounts(body: ImportTextBody,
         ADD_SEM_HOLDER["what"] = ""
         raise HTTPException(400, str(exc)[:300]) from exc
     return {"ok": True, "created": created, "failed": failed, "errors": errors}
+
+
+@app.on_event("shutdown")
+async def stop_upload_watch():
+    task = getattr(app.state, "upload_watch", None)
+    if task:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@app.get("/api/admin/upload-health", include_in_schema=False)
+async def admin_upload_health(response: Response, x_admin_key: str | None = Header(default=None)):
+    _admin_auth(x_admin_key)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        response.headers["X-Dola-Video-Build"] = VIDEO_BUILD
+        return await upload_monitor.snapshot(pool, store.db_path, build=VIDEO_BUILD)
+    except Exception:
+        raise HTTPException(503, "上传统计暂不可用，请稍后刷新") from None
+
+
+@app.post("/api/admin/upload-health/{proxy_id}/probe", include_in_schema=False)
+async def admin_upload_probe(proxy_id: str, x_admin_key: str | None = Header(default=None)):
+    _admin_auth(x_admin_key)
+    try:
+        return await pool.upload_monitor.check(pool._conn, proxy_id)
+    except ValueError:
+        raise HTTPException(400, "此代理已停用、未绑定或不支持静态上传检查") from None
+    except RuntimeError:
+        raise HTTPException(429, "检查中或距上次检查不足 30 秒") from None
+    except Exception:
+        raise HTTPException(503, "线路检查暂不可用") from None
 
 
 @app.get("/api/admin/proxies")
@@ -5452,7 +5595,8 @@ def _login_service() -> LoginService:
         record_login_environment=proxy_store.record_login_environment,
     )
     return LoginService(LOGIN_REGISTRY, actions, pool=pool, jobs=JOBS, controls=LOGIN_CONTROLS,
-                        tasks=LOGIN_TASKS, semaphore=ADD_ACCOUNT_SEM, holder=ADD_SEM_HOLDER)
+                        tasks=LOGIN_TASKS, semaphore=ADD_ACCOUNT_SEM, holder=ADD_SEM_HOLDER,
+                        phone_queue=PHONE_LOGINS)
 
 
 async def _cred_try_refresh_once() -> None:
@@ -5541,7 +5685,12 @@ async def admin_account_add(body: AccountAdd, x_admin_key: str | None = Header(d
                 raise HTTPException(409, "该邮箱正在添加中（" + n + "），请勿重复提交")
     if provider.save_credentials:
         cred_store.store(req.name, req.email, req.password, req.totp)
-    _login_service().start(req, provider)
+    try:
+        _login_service().start(req, provider)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    if provider.key == "phone":
+        return {"ok": True, "job": "running", "job_id": JOBS[req.name]["job_id"]}
     return {"ok": True, "job": "running"}
 
 
@@ -5550,7 +5699,14 @@ async def admin_jobs(response: Response = None, x_admin_key: str | None = Header
     _admin_auth(x_admin_key)
     if response is not None:
         response.headers["Cache-Control"] = "no-store, private"
-    return {"jobs": JOBS}
+    return {"jobs": JOBS, "phone_concurrency": PHONE_LOGINS.slots.limit}
+
+
+@app.get("/api/admin/phone-logins/{job_id}/screenshot", include_in_schema=False)
+async def admin_phone_screenshot(job_id: str, x_admin_key: str | None = Header(default=None)):
+    _admin_auth(x_admin_key)
+    job = next((job for job in JOBS.values() if job.get("job_id") == job_id), {})
+    return phone_screenshot_response(job)
 
 
 @app.post("/api/admin/jobs/{name}/login-mobile-404")
@@ -5598,8 +5754,10 @@ def _submit_login_answer(name, body):
 
 
 @app.post("/api/admin/jobs/{name}/login-cancel")
-async def admin_login_cancel(name: str, x_admin_key: str | None = Header(default=None)):
+async def admin_login_cancel(name: str, x_admin_key: str | None = Header(default=None), job_id: str | None = None):
     _admin_auth(x_admin_key)
+    if job_id is not None and JOBS.get(name, {}).get("job_id") != job_id:
+        raise HTTPException(409, "登录任务已变化，请刷新账号列表")
     return await _cancel_login(name)
 
 
@@ -5635,6 +5793,8 @@ async def admin_apple_cancel(name: str, x_admin_key: str | None = Header(default
 
 def _failed_add_job(name: str) -> dict:
     job = JOBS.get(name) or {}
+    if job.get("phase") == "duplicate":
+        raise HTTPException(409, "该豆包账号已入池，本次未新增，无需重试或清理")
     if job.get("kind") != "add" or job.get("status") != "failed":
         raise HTTPException(409, "只能处理加号失败的记录")
     if name in pool.accounts:
@@ -5722,7 +5882,22 @@ async def admin_runtime_settings_save(body: RuntimeSettingsPatch, x_admin_key: s
         raise HTTPException(422, str(exc)) from exc
     store.set_setting(runtime_settings.STORE_KEY, saved)
     runtime_settings.commit(saved, staged)
+    if "DOUBAO_PHONE_CONCURRENCY" in staged:
+        PHONE_LOGINS.slots.set_limit(config.DOUBAO_PHONE_CONCURRENCY)
     return runtime_settings.view()
+
+
+@app.get("/api/admin/tasks/{task_id}/diagnostics/{index}/{kind}", include_in_schema=False)
+async def admin_video_diagnostics(task_id: str, index: int, kind: str,
+                                  x_admin_key: str | None = Header(default=None)):
+    _admin_auth(x_admin_key)
+    row = store.get(task_id) or {}
+    attempts = doubao_receipts.history(row.get("attempt_history"))
+    target = video_trace.path(store, attempts[index], kind) if 0 <= index < len(attempts) else None
+    if not target or target.is_symlink() or not target.is_file():
+        raise HTTPException(404, "诊断文件不存在或尚未生成")
+    return FileResponse(target, media_type="application/json" if kind == "events" else "image/png",
+                        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @app.get("/api/admin/tasks")
@@ -5844,6 +6019,7 @@ def _delete_task_files_and_record(row: dict) -> None:
     delete_reference_thumbnails(_task_reference_thumbs(row.get("reference_thumbs")))
     cleanup_local_references(_task_reference_list(row))
     store.delete_task(row["id"])
+    video_trace.remove(store, doubao_receipts.history(row.get("attempt_history")))
     _remove_stored([row])
 
 

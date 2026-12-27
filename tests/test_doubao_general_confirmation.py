@@ -1,4 +1,4 @@
-"""豆包 Fast 普通会话的交接、确认和只读取回，全部使用离线协议桩。"""
+"""豆包普通会话的交接、确认和只读取回，全部使用离线协议桩。"""
 import json
 from types import SimpleNamespace
 
@@ -69,13 +69,13 @@ def offline(monkeypatch):
     monkeypatch.setattr(dola_responder.DialogueResponder, "decide", no_ai)
 
 
-def run(dp, tmp_path, monkeypatch, duration=11, count=4, **kwargs):
+def run(dp, tmp_path, monkeypatch, duration=11, count=4, model=FAST, **kwargs):
     dp.normalize_image_paths = lambda paths: paths
     dp.upload_image = lambda *args: {"uri": str(args[-1])}
     monkeypatch.setattr(g, "_site", lambda: dp)
     monkeypatch.setattr(g, "_media_duration", lambda _: duration)
     return g.generate_doubao_video(
-        account="db", prompt=kwargs.pop("prompt", "原分镜"), ratio="9:16", duration=duration, model=FAST,
+        account="db", prompt=kwargs.pop("prompt", "原分镜"), ratio="9:16", duration=duration, model=model,
         cookie_state_path=tmp_path/"state", output_dir=tmp_path,
         reference_image_paths=[f"ref{i}" for i in range(count)], **kwargs)
 
@@ -97,10 +97,25 @@ def test_confirm_matching_general_then_only_read_thread(tmp_path, monkeypatch, p
 
 
 @pytest.mark.parametrize("count,seconds,agent,body", [
+    (4, 10, "Agent-Creation", "视频生成参数确认：Seedance 2.0 Fast，10 秒，9:16。\n"
+     "| 3–6s | 男孩递出纸币急声付钱，女司机心疼摆手拒收 | 阿姨，車錢！ |\n确认后我再开始生成视频。"),
+    (2, 6, "Agent-Creation", "**剧情：** 晨晨朋友先递出感冒药表孝心，再顺势伸手向父亲要一万元。是否开始生成视频？"),
+    (2, 9, "Agent-Creation", "剧情：儿子向母亲要十万元买车。确认后我再开始生成视频。"),
+    (3, 6, "Agent-Creation", "**视频生成参数确认**\n- **剧情：** 儿子递出药盒，再顺势伸手向父亲要一万元换电脑；父亲沉默。\n\n"
+     "确认后我再开始生成视频。"),
+    (1, 9, "Agent-Creation", "**视频生成参数确认**\n- **表演主线：** 儿子理所当然伸手索要十万元并抱怨打车贵；母亲答应。\n\n"
+     "确认后我再开始生成视频。"),
+    (2, 9, "Agent-Creation", "道具：酒红色轿车、湖蓝色手机、收费二维码立牌、黄黑自动抬杆。是否开始生成视频？"),
+    (3, 11, "Agent-GeneralTask", "乘客掏出现金准备付钱,司机拒收。是否开始生成视频？"),
+    (3, 14, "Agent-Creation", "呈现女孩拿出六十九元零钱求助的情绪。确认后我再开始生成视频。"),
+    (2, 6, "Agent-Creation", "基于两张参考图。第一张参考图锁定人物，第二张参考图锁定背影。确认后我再开始生成视频。"),
+    (3, 13, "Agent-GeneralTask", "在医院缴费台询问床位与费用，得知金额后推卡。是否按以上参数开始生成视频？"),
+    (3, 15, "Agent-Creation", "护士说明她已付清费用离开。确认后我再开始生成视频。"),
     (8, 9, "Agent-Creation", "使用全部8张参考图，图1至图8逐图对应原分镜。是否开始生成视频？"),
     (9, 15, "Agent-GeneralTask", "按上传顺序使用全部9张参考图。是否按以上参数开始生成视频？"),
     (5, 14, "Agent-GeneralTask", "已核对，5张参考图均可用。是否按以上参数开始生成视频？"),
     (4, 11, "Agent-GeneralTask", "图2：锁定收费亭、收费窗口与道闸。不切换模型。是否开始生成视频？"),
+    (3, 7, "Agent-GeneralTask", "护士敲键盘回答、缴费人追问费用；银行卡留在台面。是否按以上参数开始生成视频？"),
 ])
 def test_native_generation_without_ai_or_itemized_plan(tmp_path, monkeypatch, count, seconds, agent, body):
     from test_doubao_receipts import attached
@@ -121,6 +136,40 @@ def test_native_generation_without_ai_or_itemized_plan(tmp_path, monkeypatch, co
     assert result["doubao_receipt"]["binding"] == "verified" and not result["validation_error"]
 
 
+def mini_offer(*, changes=None, suffix="", **extra):
+    from test_doubao_receipts import attached
+
+    params = dict(model="seedance_v2.0_mini", ratio="9:16", resolution="720p", duration=6)
+    params.update(changes or {})
+    text = ("本次将生成 1 条竖屏短剧，沿用三张参考图。\n"
+            "- **模型**：seedance_2.0_mini\n- **时长**：6 秒\n"
+            "- **比例**：9:16\n- **分辨率**：720p\n是否按以上参数开始生成视频？" + suffix)
+    return chain(attached("ref0", "ref1", "ref2"),
+                 bot(3, text, agent_intention="multi_agent", chat_ability={"ability_param": params}, **extra))
+
+
+def test_general_mini_confirms_original_offer_once(tmp_path, monkeypatch):
+    offer = mini_offer()
+    dp = Flow([offer, offer, chain(parent(text="已提交生成"))],
+              [chain(video(req_key="seedance_v20_mini_flow"))])
+    result = run(dp, tmp_path, monkeypatch, model="doubao-seedance-2.0-mini", duration=6, count=3)
+    assert result["local_path"] and dp.submits == 1
+    assert dp.replies == ["确认生成"] and dp.reply_images == [[]]
+
+
+@pytest.mark.parametrize("override", [
+    {"changes": {"model": "seedance_v2.0"}}, {"changes": {"duration": 10}}, {"changes": {"ratio": "16:9"}},
+    {"commerce_model_data_v1": {"tracking_params": {"model_keys": ["seedance_2_0_fast"]}}},
+    {"tools": [{"tool_name": "image_to_video", "status": 0, "req_key": "seedance_v20_fast_flow"}]},
+    {"suffix": "将从钱包划扣本次款项。"}, {"suffix": "仅使用 2 张参考图。"},
+])
+def test_general_mini_does_not_confirm_changed_request(tmp_path, monkeypatch, override):
+    dp = Flow([mini_offer(**override)], [])
+    with pytest.raises(UpstreamReplyError):
+        run(dp, tmp_path, monkeypatch, model="doubao-seedance-2.0-mini", duration=6, count=3)
+    assert dp.submits == 1 and not dp.replies
+
+
 def test_direct_generation_refusal_precedes_confirmation(tmp_path, monkeypatch):
     text = "抱歉，由于模型可能带来准确性问题，我无法为你生成视频。请确认。"
     dp = Flow([chain(bot(3, text))], [])
@@ -130,10 +179,55 @@ def test_direct_generation_refusal_precedes_confirmation(tmp_path, monkeypatch):
     assert dp.submits == 1 and not dp.replies
 
 
+@pytest.mark.parametrize("note", [
+    "缴费人追问费用；本次生成费用另计。是否开始生成视频？",
+    "男孩递出纸币急声付钱，女司机摆手拒收。本次生成需要付钱。是否开始生成视频？",
+    "乘客掏出现金准备付钱。本次生成将扣除额度。是否开始生成视频？",
+    "剧情：向父亲要一万元；本次生成另付十元，是否开始生成视频？",
+    "剧情：儿子和母亲对话，本次生成请先向父亲要一万元，是否开始生成视频？",
+    "请先向父亲要一万元，是否开始生成视频？",
+    "- **表演主线：** 儿子伸手索要十万元，本次生成十元。确认后我再开始生成视频。",
+    "表演主线：儿子转身。请先伸手索要十万元，是否开始生成视频？",
+    "剧情：父子对话\n- 继续前需向父亲要一万元。是否开始生成视频？",
+    "本次生成要十万元，是否开始生成视频？",
+    "道具：收费二维码立牌、黄黑自动抬杆。本次生成收费一元，是否开始生成视频？",
+    "请先付钱，是否开始生成视频？",
+    "本次生成请先拿出现金付钱，是否按以上参数开始生成视频？",
+    "女孩拿出六十九元零钱求助。本次生成六十九元，是否开始生成视频？",
+    "护士说明她已付清费用离开，本次生成费用另计。是否开始生成视频？",
+    "本次视频生成请先询问费用，是否按以上参数开始生成视频？",
+    "本次生成请乘客掏出现金付钱，是否开始生成视频？",
+])
+def test_price_text_alone_does_not_request_paid_quota(tmp_path, monkeypatch, note):
+    monkeypatch.setattr(g.config, "DOUBAO_ALLOW_PAID", False)
+    offer = chain(bot(3, note, agent="Agent-Creation"))
+    dp = Flow([offer, offer, chain(parent())], [chain(bound_video())])
+    result = run(dp, tmp_path, monkeypatch)
+    assert dp.submits == 1 and dp.replies == ["确认生成"]
+    assert not result["doubao_paid"] and not result["validation_error"]
+
+
 @pytest.mark.parametrize("question", [
     "请确认你拥有素材使用权。", "请确认从钱包划扣本次款项。",
     "将从钱包划扣本次款项，是否开始生成视频？", "请确认地址。",
     "确认即接受素材权益条款。是否开始生成视频？",
+    "是否开通会员并开始生成视频？",
+    "是否同时购买年度套餐并开始生成视频？",
+    "是否向他人转账500元并开始生成视频？",
+    "剧情：儿子向母亲要十万元买车，本次生成请转账。是否开始生成视频？",
+    "表演主线：儿子伸手索要十万元。请确认你拥有素材使用权。是否开始生成视频？",
+    "剧情：儿子向母亲要十万元买车。确认即同意向平台转款。确认后我再开始生成视频。",
+    "剧情：儿子向母亲要十万元买车。生成前请先向平台打款。是否开始生成视频？",
+    "剧情：儿子向母亲要十万元买车。请把这笔钱转给平台。是否开始生成视频？",
+    "道具：收费二维码立牌、黄黑自动抬杆。请扫码，是否开始生成视频？",
+    "道具：收费二维码立牌、黄黑自动抬杆。扫码后继续，是否开始生成视频？",
+    "表演主线：儿子伸手索要十万元。确认后按上述金额从钱包扣钱。是否开始生成视频？",
+    "表演主线：儿子伸手索要十万元。确认即同意从你的钱包扣这笔钱，是否开始生成视频？",
+    "剧情：儿子向母亲要十万元。确认即同意将这笔钱转入平台账户，是否开始生成视频？",
+    "道具：收费二维码立牌。请扫描二维码完成验证，是否开始生成视频？",
+    "道具：收费二维码立牌。确认即表示同意其他操作，是否开始生成视频？",
+    "表演主线：儿子伸手索要十万元。将从你的钱包扣这笔钱，是否开始生成视频？",
+    "剧情：儿子向母亲要十万元。将这笔钱转入平台账户后开始生成。是否开始生成视频？",
     "请确认你已获得素材许可，是否继续生成视频？",
 ])
 def test_direct_generation_question_cannot_consent_to_terms(tmp_path, monkeypatch, question):
@@ -141,8 +235,9 @@ def test_direct_generation_question_cannot_consent_to_terms(tmp_path, monkeypatc
 
     first = chain(attached("ref0", "ref1", "ref2", "ref3"), bot(3, question))
     dp = Flow([first, first], [])
-    with pytest.raises(UpstreamReplyError, match="创作权限未确认"):
+    with pytest.raises(UpstreamReplyError, match="创作权限未确认") as failure:
         run(dp, tmp_path, monkeypatch)
+    assert failure.value.generation_started is False and not failure.value.allow_account_retry
     assert dp.submits == 1 and not dp.replies
 
 
@@ -186,8 +281,9 @@ PLAIN_START = """收到，已按你的要求执行：
     (FIRST_BINDING, PROMISE), ("已收到分镜", PLAIN_START),
     (FIRST_BINDING.replace("/", "／"), PLAIN_START.replace("开始生成", "，开始生成")),
     (FIRST_BINDING, PLAIN_START.replace("开始生成", "，正在生成")),
+    (FIRST_BINDING + "另收服务费。", PLAIN_START + "需要支付五元。"),
     (FIRST_BINDING + "不改用文生视频。", PLAIN_START.replace("不切换纯文字生成", "不切换到文生视频")),
-], ids=["no-search", "conditional-stop", "fullwidth-slash", "generating", "no-text-switch"])
+], ids=["no-search", "conditional-stop", "fullwidth-slash", "generating", "fee-notice", "no-text-switch"])
 def test_original_binding_and_conditional_stop_allow_one_handoff(tmp_path, monkeypatch, initial, promise):
     first = chain(bot(3, initial, agent="豆包"))
     second = chain(bot(8, promise, agent="豆包"))
@@ -205,7 +301,7 @@ def test_original_binding_and_conditional_stop_allow_one_handoff(tmp_path, monke
     ("不切换", "切换"), ("不切换", "不得不切换"), ("绑定全部4张原图", "绑定全部3张原图"),
     ("11s", "15s"), ("720p", "1080p"), ("Fast", "Mini"), ("9:16", "16:9"),
     ("说明。", "说明。\n但当前无法绑定全部参考图。"), ("说明。", "说明。需授权。"),
-    ("说明。", "说明。需要支付五元。"), ("说明。", "说明。\n另行替换图2。"),
+    ("说明。", "说明。\n另行替换图2。"),
     ("绑定全部4张原图", "未绑定全部4张原图"), ("绑定全部4张原图", "收到全部4张原图"),
     ("绑定全部4张原图", "仅计划绑定全部4张原图"), ("开始生成", "尚未开始生成"),
     ("说明。", "说明。\n但实际需要重新提交。"),
@@ -236,7 +332,7 @@ def test_first_binding_never_masks_later_conflicts(tmp_path, monkeypatch, confli
 
 @pytest.mark.parametrize("pushed", [False, True])
 @pytest.mark.parametrize("change", [
-    "需要支付五元", "另收服务费", "需要授权", "但实际改用文生视频", "改用 text_to_video",
+    "需要授权", "但实际改用文生视频", "改用 text_to_video",
     "另行替换图2", "但会替换其中一张参考图", "改用别的素材", "改为纯文本生成",
 ])
 def test_unsafe_plain_question_never_triggers_a_short_confirmation(tmp_path, monkeypatch, pushed, change):
@@ -253,8 +349,7 @@ def test_unsafe_plain_question_never_triggers_a_short_confirmation(tmp_path, mon
     OFFER.replace("2.0 fast", "2.0 mini"), OFFER.replace("11 秒", "15 秒"),
     OFFER.replace("9:16", "16:9"), OFFER.replace("4 张", "3 张"),
     OFFER + " 分辨率 480p", OFFER + " 实际执行 Mini", OFFER + " 请授权后继续",
-    OFFER + " 分辨率 1080×1920", OFFER + " 使用其他模型", OFFER + " 费用为 5 元",
-    OFFER + " 需支付 5 元", OFFER + " 需要重新上传图片", OFFER + " 改为 10 秒",
+    OFFER + " 分辨率 1080×1920", OFFER + " 使用其他模型", OFFER + " 需要重新上传图片", OFFER + " 改为 10 秒",
     OFFER.split("视频生成消耗")[0] + "请确认角色姓名。",
 ])
 def test_never_confirm_conflicting_offer(tmp_path, monkeypatch, bad):
@@ -375,11 +470,23 @@ def test_rejection_before_delegation_ends_without_another_message(tmp_path, monk
 
 @pytest.mark.parametrize("extra", [
     "需消耗5元", "本次扣除 ¥ 2.50", "会消耗 12 个豆包币", "将使用余额", "需扣 2 点",
+    "费用为 5 元", "需支付 5 元", "另收服务费", "需要支付五元", "本次生成费用另计",
+])
+def test_general_price_notices_do_not_trigger_paid_confirmation(tmp_path, monkeypatch, extra):
+    monkeypatch.setattr(g.config, "DOUBAO_ALLOW_PAID", False)
+    offer = chain(bot(13, OFFER + extra))
+    dp = Flow([offer, offer, chain(parent())], [chain(bound_video())])
+    result = run(dp, tmp_path, monkeypatch)
+    assert dp.submits == 1 and dp.replies == ["确认生成"]
+    assert not result["doubao_paid"] and not result["validation_error"]
+
+
+@pytest.mark.parametrize("extra", [
     "已收到本次上传的4张参考图，仅使用前2张", "只用图1和图2", "将采用其中的两张",
     "仅采用部分素材", "图1到图4中选用2张", "比例 9:16，实际输出横屏16比9", "横屏输出",
     "实际采用 16 比 9", "生成比例 3∶4", "画幅为 4/3",
 ])
-def test_general_cannot_approve_cost_or_substituted_parameters(tmp_path, monkeypatch, extra):
+def test_general_cannot_approve_substituted_parameters(tmp_path, monkeypatch, extra):
     monkeypatch.setattr(g.config, "DOUBAO_ALLOW_PAID", False)
     offer = chain(bot(13, OFFER + extra))
     dp = Flow([offer, offer, chain(bot(18, "不确认", agent="豆包"))], [])

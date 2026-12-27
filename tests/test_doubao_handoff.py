@@ -394,6 +394,19 @@ def test_bad_parameters_cannot_be_overridden_by_ai(api, monkeypatch, approved, o
     assert not receipts.latest(row)["trial"].get("followup_intent_at")
 
 
+@pytest.mark.parametrize("question", [
+    "是否使用付费额度继续生成视频？",
+    "是否同时购买年度套餐并开始生成视频？",
+])
+def test_followup_cannot_authorize_paid_quota_or_transaction(api, monkeypatch, approved, question):
+    dp = replay(monkeypatch, PREFIX + question + "\n" + STORYBOARD)
+    row, _ = asyncio.run(finish(api))
+    trial = receipts.latest(row)["trial"]
+    assert dp.submits == 1 and dp.replies == [ACK_TEXT]
+    assert not approved["calls"] and not trial.get("followup_intent_at")
+    assert trial["clarification_blocked_at"]
+
+
 @pytest.mark.parametrize("note", [
     "严格分别锁定，不互换。母亲为难拒绝。", "不显示字幕、水印、Logo 或额外文字。",
     "本次生成将消耗付费额度。", "画面里的手机显示“今日视频生成免费额度已用完”。",

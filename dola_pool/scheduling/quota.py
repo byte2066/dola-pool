@@ -128,6 +128,7 @@ def reset_clock_text() -> str:
     return f"每天 {config.LIMIT_RESET_TZ} {anchor.hour}:00（北京时间 {beijing.hour}:00）"
 
 
-def next_quota_reset_at() -> float:
+def next_quota_reset_at(now: float | None = None) -> float:
     """下一次额度重置的时间戳（当地 LIMIT_RESET_HOUR:00）。"""
-    return (quota_day_anchor() + timedelta(days=1)).timestamp()
+    current = datetime.fromtimestamp(now, _reset_tz()) if now is not None else None
+    return (quota_day_anchor(current) + timedelta(days=1)).timestamp()

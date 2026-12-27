@@ -1,6 +1,7 @@
-"""D+ v3 首次确认后的纯判断。取回路径永远不持有首轮快照或发送能力。"""
+"""创作确认的纯判断。取回路径永远不持有首轮快照或发送能力。"""
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 
@@ -23,6 +24,48 @@ def clarification(message):
     return (message["bot"] and message["agent_name"] == "Agent-Creation"
             and message.get("clarifying") and message["resCode"] == plan.CREATION_PREFLIGHT
             and message["finished"] and message["confirmed_finish"])
+
+
+def creator_reply(receipt):
+    """仅确认已核实的原方案，不复制剧情、重挂视频技能或重传素材。"""
+    return (f"确认生成视频。请由视频创作智能体按刚才的方案调用视频生成工具，"
+            f"按原顺序沿用首轮上传的全部 {receipt.count} 张参考图和原分镜，"
+            f"仅生成 1 条视频。模型 {video.FAST}，比例 {receipt.ratio}，时长 {receipt.duration} 秒，720p。")
+
+
+def direct_creator_offer(messages, receipt, conversation):
+    """带图直提的首轮创作追问。上层仍须先通过付费、授权、改参及拒绝检查。"""
+    if (receipt.trial or not receipt.count or receipt.ratio not in plan.RATIOS
+            or not receipt.duration or not messages or not clarification(messages[-1])):
+        return False
+    offer = messages[-1]
+    if (not offer["text_only"] or offer["other_block"] or not offer["section"]
+            or re.search(r"回复|输入|发送.{0,8}确认生成", offer["text"][-80:])):
+        return False
+    # 豆包将附件和提示词拆成两条，也可能合在同一条。只匹配首轮，不能跨轮拼图。
+    inputs = messages[:-1]
+    if (len(inputs) not in (1, 2) or any(m["user_type"] != "1" for m in inputs)
+            or not inputs[-1]["text"] or inputs[0]["references"] != receipt.count
+            or sum(m["references"] for m in messages) != receipt.count):
+        return False
+    previous = 0
+    for m in messages:
+        if (m["index"] <= previous or not m["message_id"] or m["conversation"] != conversation
+                or m["section"] != offer["section"] or m["thread_id"] not in ("", "0")
+                or not m["finished"] or not m["confirmed_finish"] or m["extra_action"]
+                or m["buttons"] or m["tools"] or m["usage_model"] or m["generating"] or m["vids"]
+                or (m["upstream_error"] and (not m["bot"] or set(m["upstream_error"]) != {"ai_creation_res_code"}))):
+            return False
+        try:
+            ability = json.loads(m["chat_ability"])
+        except (TypeError, ValueError, RecursionError):
+            return False
+        if (not isinstance(ability, dict) or str(ability.get("ability_type")) != "17"
+                or video.ability_model(ability) != video.FAST_ABILITY
+                or not video.fast_ability_matches(ability, receipt.duration, receipt.ratio)):
+            return False
+        previous = m["index"]
+    return True
 
 
 def _specs_match(text, receipt):
@@ -61,6 +104,8 @@ def eligible(messages, original, receipt, echo, conversation, uploads):
             or len({m["message_id"] for m in messages}) != 4
             or not 0 < user["index"] < offer["index"] == trial["offer_index"] < reply["index"] < last["index"]
             or not clarification(offer) or not clarification(last) or last["text"] == offer["text"]
+            or video.is_paid_request(last["text"], last["buttons"])
+            or video.requests_separate_transaction(re.sub(r"[\s*]+", "", last["text"]))
             or reply["text"] != echo or user["references"] != receipt.count):
         return False
     for m in messages:

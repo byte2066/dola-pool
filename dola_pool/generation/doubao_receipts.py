@@ -58,32 +58,46 @@ def guard_offer(text, count):
     clean = re.sub(r"(^|[（(，,、。；;：:！!])(?:我(?:会)?|本次)?(?:不(?:会|要|再|允许)?|禁止|无需|避免|严禁)"
                    r"(?:使用|进行|调用|用|采用|引入)?(?:" + _PICTURE_SEARCH + ")", r"\1", clean, flags=re.I)
     # 即使前文确认了全部张数，也要检查后文的选图限制。不能把“一张桌子”当成一张原图。
-    counts = re.findall(r"([\d零一二两三四五六七八九十]+)张(?:原始?|上传的?)?(?:参考图|素材|图|[，。；,;]|$)", clean)
-    wrong = any(n.translate(_NUMERALS) != str(count) for n in counts)
+    # “第一张参考图”是序号，不是总张数。
+    counts = re.findall(r"(第?)([\d零一二两三四五六七八九十]+)张(?:原始?|上传的?)?(?:参考图|素材|图|[，。；,;]|$)", clean)
+    indices = {str(i) for i in range(1, count + 1)}
+    wrong = any(n.translate(_NUMERALS) not in (indices if ordinal else {str(count)}) for ordinal, n in counts)
     subset = count > 1 and re.search(
         r"(?:只|仅)(?:会|将)?(?:使用|选用|采用|保留|取|用|绑定)(?:其中|前|后|第|部分|首图|首张|最后|尾图|图[一二三四五六七八九\d])"
-        r"|(?:舍弃|排除|跳过)(?:参考)?图[一二三四五六七八九\d]", clean)
+        r"|(?:舍弃|排除|跳过|忽略|停用|停止使用)(?:(?:参考)?图[一二三四五六七八九\d]"
+        r"|第[一二三四五六七八九\d]+张(?:(?:参考)?图|素材|[，。；,;]|$))", clean)
     # 普通助手首轮也会直接问「是否确认生成」，此时没有后续方案核对兜底。
     changed = re.search(
         r"文生视频|text[_-]?to[_-]?video|(?:改为|改用|改成|切换到?)纯?(?:文字|文本)生成"
         r"|(?:替换|更换|增删|改用|换用)[^，,。；;、！？!?]{0,12}(?:图|素材|照片)", clean, re.I)
-    if wrong or subset or changed or re.search(_PICTURE_SEARCH, clean, re.I):
+    # 图号介绍可按人物、场景分组。仅否决显式弃图、越界或改变绑定顺序的指令。
+    invalid_index = any(n.translate(_NUMERALS) not in indices for n in re.findall(
+        r"(?:参考图|原图|(?<![构截地])图)([\d零一二两三四五六七八九十]+)(?![\d零一二两三四五六七八九十]|[:：]\d|共)", clean))
+    dropped = re.search(
+        r"(?:图[\d零一二两三四五六七八九]+|第[\d零一二两三四五六七八九]+张(?:参考图)?)"
+        r"[：:,，、]?(?:将|已|暂|被)?(?:(?:不再?|未|没有)(?:使用|用|采用|绑定|纳入|参与|保留)|"
+        r"舍弃|弃用|删除|剔除|移除|跳过|忽略|排除)(?:了|生成|创作|本次生成)?(?=$|[，,。；;！!、|])", clean)
+    reversal = (r"(?:按)?(?:逆序|倒序|相反顺序|反向顺序)(?:使用|绑定|采用)"
+                r"(?:全部|所有)?(?:\d+张)?(?:原始?|上传的?)?(?:参考图|图|素材)")
+    order = re.sub(r"(^|[，,。；;！!])(?:不|不会|禁止|不要)" + reversal + r"(?=$|[，,。；;！!])", r"\1", clean)
+    reversed_order = re.search(reversal + r"|(?:参考图|原图)(?:的)?(?:绑定|上传|使用)?顺序(?:颠倒|反转|倒置)", order)
+    table_conflict = any(video.conflicting_usage_row(re.sub(r"[\s*]+", "", line)) for line in text.splitlines())
+    if (wrong or subset or changed or invalid_index or dropped or reversed_order or table_conflict
+            or re.search(_PICTURE_SEARCH, clean, re.I)):
         raise UpstreamReplyError("参考图不可用", "上游方案存在少图、换图、搜图或改用文生视频的冲突，停止确认及重提",
                                  generation_started=False, allow_account_retry=False)
 
 
-def uris(obj):
-    found = set()
-    if isinstance(obj, dict):
-        uri = obj.get("uri")
-        if isinstance(uri, str) and uri.strip():
-            found.add(uri.strip())
-        for child in obj.values():
-            found.update(uris(child))
-    elif isinstance(obj, list):
-        for child in obj:
-            found.update(uris(child))
-    return found
+def _original_uri(entry):
+    """只读明确的原图字段，缩略图、封面等附属资源不能凑齐原图。"""
+    if not isinstance(entry, dict):
+        return ""
+    image = entry.get("image")
+    image = image if isinstance(image, dict) else {}
+    fields = (entry, image, entry.get("image_ori"), image.get("image_ori"))
+    values = {field["uri"].strip() for field in fields if isinstance(field, dict)
+              and isinstance(field.get("uri"), str) and field["uri"].strip()}
+    return values.pop() if len(values) == 1 else ""
 
 
 def _creations(raw):
@@ -93,11 +107,46 @@ def _creations(raw):
 
 
 def _scope(raw):
-    return str(raw.get("conversation_id") or ""), str(raw.get("thread_id") or "")
+    thread = str(raw.get("thread_id") or "")
+    return str(raw.get("conversation_id") or ""), "" if thread == "0" else thread
+
+
+def _creation_key(value):
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return ""
+    key = str(value).strip()
+    return "" if key in ("0", "-1", "null") else key
+
+
+def _finished(*parts):
+    return all(str(part.get("is_finish", "1")).lower() in ("1", "true")
+               for part in parts if isinstance(part, dict))
+
+
+def complete_message(raw):
+    """只接受同一完整消息。用户附件、成片、提前到达的明细及独立明细卡共用。"""
+    return _finished(raw, _decode(raw.get("ext"), dict), *raw.get("content_block", []))
+
+
+def _consistent_video(item):
+    """不能从互相矛盾的别名中任选一个 VID 关联用图明细。"""
+    video = item.get("video") or {}
+    if not isinstance(video, dict):
+        return False
+    model = video.get("video_model")
+    inner = _decode(model, dict)
+    if model and not inner and model not in ("{}", "null"):
+        return False
+    ids = [record.get(key) for record in (video, inner) for key in ("vid", "video_id", "VideoID", "videoId")
+           if record.get(key) not in ("", None)]
+    return (_finished(item, video, inner) and all(isinstance(x, str) and x.strip() for x in ids)
+            and len({x.strip() for x in ids}) <= 1)
 
 
 def _binding_fields(raw):
     detail = _decode(raw, dict)
+    if not _finished(detail):
+        return
     if not detail and raw and raw not in ("{}", "null"):
         yield None
         return
@@ -110,21 +159,31 @@ def _binding_fields(raw):
                 yield None
                 continue
         if value:
-            # 读不出标识不等于未披露。不同字段不能拼成完整匹配。
-            yield uris(value) or None
+            # 保留空标识表示这列不完整。可读的外图仍是冲突，不能因另一项损坏而丢失。
+            entries = [_original_uri(item) for item in value] if isinstance(value, list) else []
+            yield frozenset(entries) if any(entries) else None
 
 
 def _bindings(cards, vid, owners, details):
     """同一会话及线程内按创作 ID 跨轮核对，明细与成片卡可先后到达。"""
     from dola_pool.generation.doubao_threads import video_id
+    cards = [(raw, items) for raw, items in cards if complete_message(raw) and all(map(_consistent_video, items))]
     for raw, items in cards:
         for item in items:
-            key = str(item.get("id") or "")
+            key = _creation_key(item.get("id"))
             owner = video_id(item)
             if key and owner:
                 owners.setdefault((_scope(raw), key), set()).add(owner)
+            linked = key and (owner or not (item.get("image") or item.get("audio")))
+            if not item.get("gen_detail") or not (linked or (vid and owner == vid)):
+                continue
+            groups = list(_binding_fields(item["gen_detail"]))
+            if linked and groups:
+                # 创作卡可能先给 gen_detail，成片卡只给同一创作 ID 和 VID。
+                details.setdefault((_scope(raw), key), set()).update(groups)
             if vid and owner == vid:
-                yield from _binding_fields(item.get("gen_detail"))
+                # 即使创作 ID 归属不唯一，当前成片卡自身的冲突也不能被隐藏。
+                yield from groups
     for raw, items in cards:
         payload = _decode(raw.get("ext"), dict).get("user_creation")
         entries = _decode(payload, dict)
@@ -134,17 +193,20 @@ def _bindings(cards, vid, owners, details):
         inline = (vid and len(items) == 1 and video_id(items[0]) == vid
                   and not items[0].get("id") and len(entries) == 1)
         for key, entry in entries.items():
-            identity = (_scope(raw), str(key))
+            key = _creation_key(key)
+            identity = (_scope(raw), key)
             record = _decode(entry, dict)
+            if not _finished(record):
+                continue
             groups = list(_binding_fields(record.get("ref_content")))
             if not record and entry and entry not in ("{}", "null"):
                 groups.append(None)
-            if inline:
+            if inline and key:
                 if not owners.get(identity, set()) - {vid}:
                     yield from groups
             elif key and groups:
                 # 同一消息会被重复拉取。仅在本次尝试的内存中保留各组，不拼接子集。
-                details.setdefault(identity, set()).update(frozenset(g) if g else None for g in groups)
+                details.setdefault(identity, set()).update(groups)
     for identity, targets in owners.items():
         if vid in targets:
             if len(targets) > 1:
@@ -191,7 +253,11 @@ class Receipt:
     def __init__(self):
         self.expected = set()
         self.upload_order = []
+        self.echo_order = "unknown"
+        self.echo_count = 0
+        self.echo_conflict = False
         self.count = 0
+        self.count_conflict = False
         self.duration = None
         self.ratio = None
         self.agent = ""
@@ -210,6 +276,7 @@ class Receipt:
         self.previous = {}
         self.report = {}
         self.trial = {}
+        self.direct_accepted = False
 
     def restore(self, report):
         """重启后仅继承同一尝试的已知凭据，绑定通过必须重新从原图核验。"""
@@ -220,14 +287,28 @@ class Receipt:
         self.search = report.get("binding") == "search"
         self.input_conflict = report.get("binding") == "mismatch"
         self.has_video = bool(report.get("has_video"))
-        self.submitted_count = report.get("submitted_count", 0)
+        if type(report.get("submitted_count")) is int and report["submitted_count"] > 0:
+            self.submitted_count = report["submitted_count"]
+        if type(report.get("expected")) is int and report["expected"] > 0:
+            self.count = report["expected"]
+        self.count_conflict = bool(report.get("count_conflict") or
+                                   (self.submitted_count and self.count and self.submitted_count != self.count))
+        self.count = self.submitted_count or self.count
         self.unreadable = bool(report.get("unreadable"))
         if self.input_conflict:
-            self.conflict_matches = report.get("matched", 0)
+            if report.get("binding_reason") != "originals_rejected":
+                self.conflict_matches = report.get("matched", 0)
+            self.echo_conflict = report.get("binding_reason") == "echo_conflict"
+            if self.echo_conflict and report.get("echo_order") in ("reordered", "different", "duplicate", "incomplete"):
+                self.echo_order = report["echo_order"]
+                if type(report.get("echo_count")) is int:
+                    self.echo_count = report["echo_count"]
         self.agent = report.get("agent", "") if report.get("agent") in AGENTS else ""
         self.previous = report
         if isinstance(report.get("trial"), dict):
             self.trial = dict(report["trial"])
+        self.direct_accepted = (not self.trial and report.get("confirmed") is True
+                                and report.get("direct_accepted") is True)
 
     def expect(self, uploaded, count, *, duration=None, ratio=None):
         self.duration = self.duration or duration
@@ -237,7 +318,62 @@ class Receipt:
                 self.input_conflict = True
             elif not self.expected:
                 self.expected = set(uploaded)
-        self.count = self.count or count or len(self.expected)
+        # 原订单张数优先于旧回执摘要。摘要矛盾时允许交付但不声称用图已核实。
+        if count and self.count and count != self.count:
+            self.count_conflict = True
+        self.count = count or self.count or len(self.expected)
+
+    def observe_echo(self, ordered):
+        """只用主会话的整组用户附件。恢复时没有原上传顺序，不能反推已核实顺序。"""
+        if not ordered or self.echo_conflict:
+            return
+        self.echo_count = len(ordered)
+        self.count = self.count or self.submitted_count or self.echo_count
+        originals = set(ordered)
+        if not all(ordered):
+            order = "incomplete"
+        elif len(originals) != len(ordered):
+            order = "duplicate"
+        elif len(ordered) < self.count:
+            order = "incomplete"
+        elif len(ordered) != self.count or (self.expected and originals != self.expected):
+            order = "different"
+        elif self.upload_order:
+            order = doubao_plan.reference_sequence(ordered, self.upload_order)
+        else:
+            order = "unverified"
+        self.echo_order = order
+        if order in ("same", "unverified"):
+            self.expect(originals, self.count)
+        elif self.upload_order or (self.expected and order == "different"):
+            # 有独立的原图清单才能断言冲突。恢复时的零散快照不可拼接或缩小预期张数。
+            self.input_conflict = self.echo_conflict = True
+        if self.trial and self.upload_order:
+            self.trial.update(echo_count=self.echo_count, echo_order=order)
+            if order != "same" and not self.trial.get("intent_at"):
+                self.trial.setdefault("confirmation_block", "reference_conflict")
+
+    def _binding_status(self, bindings):
+        if not self.count:
+            return "none", "none"
+        if self.search:
+            return "search", "image_search"
+        if "text_to_video" in self.tools:
+            return "mismatch", "text_to_video"
+        if self.echo_conflict:
+            return "mismatch", "echo_conflict"
+        if self.input_conflict:
+            return "mismatch", "reference_conflict" if self.conflict_matches is not None else "originals_rejected"
+        if not self.has_video:
+            return "pending", "waiting_video"
+        if self.count_conflict or len(self.expected) != self.count or self.echo_order in (
+                "incomplete", "duplicate", "different"):
+            return "unknown", "originals_missing"
+        if self.unreadable:
+            return "unknown", "details_unreadable"
+        if not bindings:
+            return "unknown", "details_missing"
+        return "verified", "all_originals_matched"
 
     def observe(self, raws, msgs, delegated, vid=""):
         from dola_pool.generation.doubao_threads import video_id
@@ -291,6 +427,8 @@ class Receipt:
         if None in bindings:
             self.unreadable = True
             bindings = [group for group in bindings if group]
+        if any("" in group for group in bindings):
+            self.unreadable = True
         expected = self.expected
         self.has_video |= bool(vid)
         # 原会话取回时用户上传消息也可能晚于成片。先按 VID 分开暂存各字段，
@@ -301,27 +439,23 @@ class Receipt:
             elif bindings:
                 self.deferred_bindings.setdefault(vid, set()).update(map(frozenset, bindings))
         matched = min((len(expected & group) for group in bindings), default=0)
-        if self.count and len(expected) == self.count and any(group != expected for group in bindings):
+        # 完整清单必须集合相等。部分标识不可读时只能证明外图，不能推断缺图。
+        if self.count and len(expected) == self.count and any(
+                (group - {""} - expected) if "" in group else group != expected for group in bindings):
             self.input_conflict = True
             self.conflict_matches = matched if self.conflict_matches is None else min(self.conflict_matches, matched)
         if self.conflict_matches is not None:
             matched = self.conflict_matches
-        if not self.count:
-            state = "none"
-        elif self.search:
-            state = "search"
-        elif self.input_conflict or "text_to_video" in self.tools:
-            state = "mismatch"
-        elif not self.has_video:
-            state = "pending"
-        elif not bindings or len(expected) != self.count or self.unreadable:
-            state = "unknown"
-        else:
-            state = "verified"
+        state, reason = self._binding_status(bindings)
         self.report = {"agent": self.agent, "confirmed": self.confirmed, "tool": " / ".join(sorted(self.tools)),
                        "model": " / ".join(sorted(self.models)), "delegated": bool(delegated),
                        "binding": state, "matched": matched, "expected": self.count, "has_video": self.has_video,
+                       "binding_reason": reason, "echo_order": self.echo_order, "echo_count": self.echo_count,
                        "submitted_count": self.submitted_count, "unreadable": self.unreadable}
+        if self.direct_accepted:
+            self.report["direct_accepted"] = True
+        if self.count_conflict:
+            self.report["count_conflict"] = True
         if vid and self.count:
             self.report["video_identity"] = hashlib.sha256(vid.encode()).hexdigest()
         if self.trial:
@@ -353,6 +487,8 @@ class Receipt:
         if state == "search":
             return "检测到联网搜图（image_search），已拦截交付，未重提"
         if state == "mismatch":
+            if self.echo_conflict:
+                return "用户附件回显与上传原图的数量、标识或顺序不匹配，已拦截交付"
             return f"实际参考图与全部原图不匹配（交集 {self.report['matched']}/{self.count}），已拦截交付"
         return ""
 
@@ -526,8 +662,8 @@ def failure_stage(row):
         return "acceptance_unconfirmed"
     if row.get("doubao_chat_plan") and not row.get("attempt") and not row.get("conversation_id"):
         return "pre_submission"
-    if (receipt.get("agent") == "普通助手" and not receipt.get("delegated")
-            and not receipt.get("tool") and not receipt.get("has_video")
+    if (receipt.get("agent") in ("普通助手", "Agent-Creation") and not receipt.get("delegated")
+            and not receipt.get("tool") and not receipt.get("has_video") and not receipt.get("model")
             and ("视频创作智能体未接管" in error or "确认回复被普通对话接走" in error)):
         return "acceptance_unconfirmed"
     return None
@@ -575,8 +711,12 @@ def _handoff_miss(attempt, receipt):
                 and _decode(trial.get("review"), dict).get("kind") == "generation"
                 and (bool(trial.get("handoff_stalled_at"))
                      or "等待出片超时" in error or "未见视频工具受理" in error))
-    return (not receipt.get("tool") and not receipt.get("has_video") and not receipt.get("delegated")
-            and receipt.get("agent") == "普通助手"
+    if receipt.get("tool") or receipt.get("model") or receipt.get("has_video") or receipt.get("delegated"):
+        return False
+    if receipt.get("agent") == "Agent-Creation":
+        # 创作助手的角色在普通回复到来后仍保留。只有确认回显且明确交接失败才记一次。
+        return bool(receipt.get("confirmed") and "确认回复被普通对话接走" in error)
+    return (receipt.get("agent") == "普通助手"
             and any(tag in error for tag in ("视频技能未生效", "未接管", "被普通对话接走", "未取得创作回执")))
 
 
@@ -618,9 +758,13 @@ def route_stats(rows):
             verified = bool(delivered and creator and image and receipt.get("model") == video.FAST
                             and receipt.get("binding") == "verified")
             stats["verified_creator"] += int(verified)
+            # 同一账号曾在双图和单图先后出现创作确认落到普通助手。按最近一次明确结果
+            # 暂时后排，后续交付自动恢复。沿用最近 200 单的窗口，不改变账号准入或配额。
+            miss = not delivered and _handoff_miss(attempt, receipt)
+            if delivered or (miss and creator and not receipt.get("trial") and last and row["status"] == "failed"):
+                stats.setdefault("creator_missed", not delivered)
             if not isinstance(receipt["expected"], int) or receipt["expected"] < 2:
                 continue
-            miss = not delivered and _handoff_miss(attempt, receipt)
             stats["handoff_misses"] += int(miss)
             if not limited and stats["recent_outcomes"] < 3 and (delivered or miss or receipt.get("tool")):
                 stats["recent_outcomes"] += 1
@@ -639,15 +783,15 @@ def route_preference(stats):
 
 
 def route_rank(stats, used, *, multi):
-    """多图先看近期实际交付、限流和接管表现，同档均衡用量。单图沿用原排序。"""
+    """创作确认明确失接时单图和多图都暂时后排。同档均衡用量。"""
     if not multi:
-        return used, 0, -route_preference(stats)
+        return int(bool(stats.get("creator_missed"))), used, -route_preference(stats)
     verified, misses = stats.get("recent_verified", 0), stats.get("recent_misses", 0)
     delivered = stats.get("recent_delivered", verified)
     limits = stats.get("recent_limits", 0)
     if limits:
         priority = 2
-    elif misses > delivered:
+    elif stats.get("creator_missed") or misses > delivered:
         priority = 1
     elif delivered:
         priority = -1

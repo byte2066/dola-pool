@@ -273,18 +273,50 @@ def test_receipt_before_result_is_read_only(tmp_path, monkeypatch, model):
     assert not dp.replies and ("Mini" in result["validation_error"]) == (model == "Mini")
 
 
+@pytest.mark.parametrize("text,buttons,expected", [
+    ("将消耗付费额度。是否继续生成？", [], True),
+    ("是否按所选参数使用**付费 额度**？", [], True),
+    ("是否继续生成？", [None, {"scene": "gen_video_by_downgraded_model"}], True),
+    ("是否继续生成？", [{"scene": "other"}], False),
+    ("将消耗付费额度。请确认生成视频。", [], False),
+    ("本次将消耗付费额度，继续吗？", [], False),
+    ("将消耗付费额度，并使用优先生成通道。是否接收提醒？", [], False),
+    ("将消耗付费额度，并使用优先生成通道。是否接收提醒？",
+     [{"scene": "gen_video_by_downgraded_model"}], True),
+])
+def test_paid_prompt_matches_upstream_v2121(text, buttons, expected):
+    assert g.looks_like_paid_prompt(text, buttons) is expected
+
+
 @pytest.mark.parametrize("enabled", [False, True])
-def test_paid_request_without_whether_respects_switch(tmp_path, monkeypatch, enabled):
+@pytest.mark.parametrize("suffix,paid", [
+    ("将消耗付费额度。是否继续生成视频？", True),
+    ("是否使用现有订阅额度开始生成视频？", False),
+    ("是否使用当前订阅中的付费额度继续生成视频？", True),
+    ("请确认使用现有订阅额度生成视频。", False),
+    ("将消耗付费额度。请确认生成视频。", False),
+    ("车费八十元，房租￥2800，账单显示余额与扣费记录。请确认生成视频。", False),
+])
+def test_fast_paid_prompt_uses_original_switch(tmp_path, monkeypatch, enabled, suffix, paid):
     monkeypatch.setattr(g.config, "DOUBAO_ALLOW_PAID", enabled)
-    text = "模型：Seedance 2.0 Fast，时长：13秒，比例：16:9。将消耗付费额度。请确认生成视频。"
+    text = "模型：Seedance 2.0 Fast，时长：13秒，比例：16:9。" + suffix
     dp = _FakeDP([(0, text, [], CREATOR)], vid_after=1)
-    if enabled:
-        assert run(tmp_path, monkeypatch, dp)["doubao_paid"]
-        assert dp.replies == ["确认生成"]
-    else:
+    if paid and not enabled:
         with pytest.raises(g.DoubaoQuotaError):
             run(tmp_path, monkeypatch, dp)
         assert not dp.replies
+    else:
+        assert run(tmp_path, monkeypatch, dp)["doubao_paid"] is paid
+        assert dp.replies == ["确认生成"]
+
+
+def test_paid_switch_never_authorizes_a_combined_purchase(tmp_path, monkeypatch):
+    monkeypatch.setattr(g.config, "DOUBAO_ALLOW_PAID", True)
+    question = "Seedance 2.0 Fast，请先购买年度会员，是否使用付费额度继续生成视频？"
+    dp = _FakeDP([(0, question, [], CREATOR)], vid_after=1)
+    with pytest.raises(UpstreamReplyError, match="独立交易"):
+        run(tmp_path, monkeypatch, dp)
+    assert not dp.replies
 
 
 def test_submitted_notification_never_reconfirmed(tmp_path, monkeypatch):

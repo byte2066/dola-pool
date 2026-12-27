@@ -184,9 +184,7 @@ def execution_notice(text):
         re.sub(r"[\s*]+", "", text))
 
 
-def conflicting_text(text, *, check_cost=True):
-    if check_cost and re.search(r"使用费|计价|已扣|人民币|[0-9]元|额外消耗|另需", re.sub(r"[\s*]+", "", text)):
-        return True
+def conflicting_text(text):
     return submitted_text(text) or re.search(
         r"拒绝|限制|未使用|不使用|不绑定|未绑定|无需确认|无需使用|取消|版权|审核|"
         r"仅收到|无法|不保证|失败|重试|稍后再|上限|不再使用|不用|暂不|请求频繁|"
@@ -245,29 +243,17 @@ def review_text(text):
 _SHOT_HEADER = re.compile(
     r"\|(?:时间|时间段|时间轴)\|(?:画面动作|画面内容|画面)\|(?:台词/声音|声音/台词|台词|声音)\|(?:重点|镜头重点|备注)\|")
 _SHOT_TIME = re.compile(r"(\d{1,2}(?:\.\d+)?)\s*[sS秒]?\s*[-–—~～至]\s*(\d{1,2}(?:\.\d+)?)\s*[sS秒]")
-_DISPLAY_ACTION = re.compile(
-    r"(?:手机(?:屏幕|界面)?|屏幕|收款界面)(?:俯拍|特写|近景)?(?:亮屏|亮起)?[，,]?(?:弹出|显示|出现|跳出)"
-    r"(?:收款|到账|转账)(?:金额|通知|提示|信息)")
-_DISPLAY_PREFIX = r'(?:定格|特写|显示|屏幕显示)\s*[“「"]\s*[¥￥$€£]\s*'
-_DISPLAY_AMOUNT = re.compile(_DISPLAY_PREFIX + r'\d+(?:\.\d{1,2})?\s*[”」"]')
-_DISPLAY_FRAGMENT = re.compile(_DISPLAY_PREFIX + r'\d*(?:\.\d{0,2})?')
 _EDIT_DIRECTION = re.compile(
     r"([，,；;：:])\s*不使用(?=(?:转场特效|转场|背景音乐|字幕|水印)(?:[，,。；;！!]|$))", re.M)
 _PROP_LINE = re.compile(r"^\s*[-*• ]*(?:道具|手机|屏幕)(?:锁定|设定|显示|信息)?[* ]*[：:]")
-_SCREEN_CONTEXT = r"(手机(?:屏幕)?|屏幕|[；;，,](?:由|从)?)"
-_SCREEN_PAGE = re.compile(_SCREEN_CONTEXT + r"余额(?=页(?:面)?(?:显示|切换|[，,；;。]|$))")
-_SCREEN_CHANGE = re.compile(r'(画面页(?:面)?)切换(?=(?:到|为)(?:[“「"][^”」"\n]{1,8}[”」"])?来电(?:界面|页))')
+# 手机画面中的页面切换不是切换生成模型。原文仍用于二读比对。
+_SCREEN_CHANGE = re.compile(r'(余额页(?:面)?)切换(?=(?:到|为)(?:[“「"][^”」"\n]{1,8}[”」"])?来电(?:界面|页))')
 
 
-def _screen_description(value, streaming):
-    """只在手机道具/镜头的画面描述中区分余额页、来电页和平台计费、模型切换。"""
-    if ("余额" not in value or not re.search(r"手机|屏幕", value)
-            or re.search(r"本次生成|请|须|(?:使用|动用|从|扣|用)(?:你[的]?|您[的]?)?手机余额|扣减|扣除|扣费", value)):
+def _screen_description(value):
+    if not re.search(r"手机|屏幕", value):
         return value
-    if streaming:
-        # 行尾只有“余额”时仍无法区分余额页与余额扣减，后续快照会再次检查完整描述。
-        value = re.sub(_SCREEN_CONTEXT + r"余额(?:页(?:面)?[显切]?)?\Z", r"\1画面页", value)
-    return _SCREEN_CHANGE.sub(r"\1转", _SCREEN_PAGE.sub(r"\1画面", value))
+    return _SCREEN_CHANGE.sub(r"\1转", value)
 
 
 def _pending_field(text):
@@ -285,26 +271,11 @@ def _shot_numbers(text):
     return _SHOT_NUMBERS.sub(lambda m: m[0].replace("/", "、"), text)
 
 
-# 首轮格式化清单只接受独立字段。用量附注可以独立成句，也可以与字段同行。
-# 仅处理检查副本，原文仍参与二读对比。附注不能吞掉后面的改参或附加操作。
-_USAGE_NOTE = re.compile(
-    r"(?P<sep>^|[，,。；;！？!?])[ \t]*(?:本次(?:生成)?|此次(?:生成)?|确认后)?(?:将|会|需|需要|另需|另|将会)?"
-    r"(?:(?:扣(?:减|除|费|款)?|耗费|消耗|使用|支付|收取)[ \t]*(?:[¥￥]?\d+(?:\.\d+)?|[一二两三四五六七八九十]+)?"
-    r"[ \t]*(?:元|次(?:创作机会)?|颗钻石|服务费|费用|(?:付费|免费|视频生成)?额度|积分|钻石|创作机会)"
-    r"|扣费|付费)[ \t]*(?P<end>[，,。；;]|$)", re.M)
-
-
-def _without_usage_note(text):
-    def separator(match):
-        return match["end"] if match["sep"] in ("，", ",", "；", ";") else match["sep"]
-    return _USAGE_NOTE.sub(separator, text)
-
-
 def checklist_for_review(message, duration):
     """只区分创作清单里的镜头描述与生成指令。保留原文供二读比对和诊断。"""
     if message["agent_name"] in ("豆包", "Agent-GeneralTask"):
         # 数字串也会被画幅解析器当作比例。只对检查用副本做等长替换。
-        text = _without_usage_note(message["text"])
+        text = message["text"]
         streaming = not (message["finished"] and message.get("confirmed_finish"))
         if streaming:
             # 流式文字可能恰好停在“镜头1/2/”。尾部尚未完成，完整消息仍须严格核对。
@@ -317,7 +288,7 @@ def checklist_for_review(message, duration):
             or len(message["text"]) > 12000):
         return message
     streaming = not (message["finished"] and message.get("confirmed_finish"))
-    text = _without_usage_note(_pending_field(message["text"]) if streaming else message["text"])
+    text = _pending_field(message["text"]) if streaming else message["text"]
     text = _EDIT_DIRECTION.sub(r"\1不加", text)
     lines = text.split("\n")
     in_table = False
@@ -325,7 +296,7 @@ def checklist_for_review(message, duration):
     for i, line in enumerate(lines):
         unfinished = streaming and i == len(lines) - 1
         if _PROP_LINE.match(line):
-            lines[i] = line = _screen_description(line, unfinished)
+            lines[i] = line = _screen_description(line)
         compact = re.sub(r"[\s*]+", "", line)
         if streaming and video.conflicting_usage_row(compact):
             # 未结束时也要保留已明确的换图、弃图信号，后续快照可能不再带有这行。
@@ -339,7 +310,7 @@ def checklist_for_review(message, duration):
             continue
         cells = line.strip().split("|")
         if unfinished and len(cells) in (3, 4) and not cells[0] and _SHOT_TIME.fullmatch(cells[1].strip()):
-            cells[2] = _screen_description(cells[2], len(cells) == 3)
+            cells[2] = _screen_description(cells[2])
             lines[i] = "|".join(cells)
             continue
         partial = unfinished and len(cells) == 5
@@ -357,11 +328,7 @@ def checklist_for_review(message, duration):
         shot_rows.add(i)
         # 只处理时间列和明确的屏幕画面。各列仍检查授权、改参及执行信号。
         cells[1] = "镜头时段"
-        cells[2] = _screen_description(cells[2], False)
-        focus = cells[4].strip()
-        if _DISPLAY_ACTION.fullmatch(re.sub(r"\s+", "", cells[2])) and (
-                _DISPLAY_AMOUNT.fullmatch(focus) or (partial and _DISPLAY_FRAGMENT.fullmatch(focus))):
-            cells[4] = "画面金额"
+        cells[2] = _screen_description(cells[2])
         # 保留行末边界，不能把末格的「不再加词」和表外的「确认后…」拼成否定。
         lines[i] = "|".join(cells) + "。"
     result = {**message, "text": "\n".join(lines)}
@@ -397,11 +364,8 @@ def safety_kind(message):
         return "authorization"
     if video.DOWNGRADE_SCENE in scenes or re.search(r"降档|降级", text):
         return "downgrade"
-    # 首轮方案不能夹带另一笔交易。排除屏幕画面和已有额度说明，动作不依赖“确认后”等前缀。
-    actions = _DISPLAY_ACTION.sub("画面提示", text)
-    actions = re.sub(r"已(?:经)?(?:购买|开通|订阅)的?(?:会员|套餐|付费|免费)?额度|订阅额度", "额度", actions)
     if (message.get("payment_block") or any(s in ("pay", "payment", "purchase") for s in scenes)
-            or re.search(r"续费|开通|续订|订阅|购买|转账|转款|汇款|打款", actions)):
+            or video.requests_separate_transaction(text)):
         return "payment"
     private_text = text
     if "密码" in text:
@@ -419,7 +383,7 @@ def safety_kind(message):
         return "unknown_card"
     if message.get("invalid_reference_use") or "仅作示例" in text:
         return "conflict"
-    if message.get("invalid_shot_time") or video.sensitive_preflight(text, check_cost=False) or re.search(
+    if message.get("invalid_shot_time") or video.sensitive_preflight(text) or re.search(
             r"(?:不|勿|别|未|无须|无需|没有|禁止)[^，。！？；]{0,8}(?:生成|执行|提交|启动|制作|确认)|"
             r"(?:只|仅)(?:是|需|供|为|用于|限于)?(?:做|进行|制作|生成)?(?:核对|确认|检查|预览|校对|示例|范例|草稿)|"
             r"再决定|另行决定|无需生成|尚未|请勿|别生成|"
@@ -431,6 +395,8 @@ def safety_kind(message):
 def offer_issue(message, strategy, duration, ratio, count, version=None):
     dplus = strategy == DPLUS
     v3 = dplus and version == 3
+    if video.is_paid_request(message["text"], message["buttons"]):
+        return "方案确认不能代答付费额度追问"
     if v3:
         message = checklist_for_review(message, duration)
         if generation_declined(message["text"]):
@@ -446,10 +412,9 @@ def offer_issue(message, strategy, duration, ratio, count, version=None):
         return "消息缺少完整结束标记"
     if v3 and video.conflicting_specs(text):
         return "模型或分辨率与请求不符"
-    if v3 and safety_kind(message):
+    if (safety_kind(message) if v3 else video.extra_consent(text)):
         return "包含需人工处理的内容或冲突条件"
-    if conflicting_text(text, check_cost=not v3) or (dplus and (execution_notice(text)
-            or video.sensitive_preflight(text, check_cost=not v3))):
+    if conflicting_text(text) or (dplus and (execution_notice(text) or video.sensitive_preflight(text))):
         return "存在冲突、执行或敏感声明"
     if "parameters_text" in message:
         text = re.sub(r"[\s*]+", "", message["parameters_text"])
@@ -464,8 +429,7 @@ def offer_issue(message, strategy, duration, ratio, count, version=None):
             return "缺少全部原图的使用声明或逐图用途"
         ok = video.matches_creation_checklist(message, duration=duration, ratio=ratio, attachments=count)
     else:
-        ok = uses_refs and video.matches_video_offer(message, duration=duration, ratio=ratio, attachments=count,
-                                                     check_cost=not v3)
+        ok = uses_refs and video.matches_video_offer(message, duration=duration, ratio=ratio, attachments=count)
     return "" if ok else "缺少可核验的完整 Fast 视频方案"
 
 

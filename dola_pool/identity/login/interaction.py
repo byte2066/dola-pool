@@ -16,6 +16,8 @@ class LoginTimeout(RuntimeError):
 class LoginControl:
     def __init__(self, update):
         self.update = update
+        self.phone_trace = None
+        self.replace_phone_proxy = None
         self.challenge_id = ""
         self.kind = ""
         self.code_length = 6

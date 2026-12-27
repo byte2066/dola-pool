@@ -55,6 +55,7 @@ def test_all_attempts_and_delivery(videos):
     eligible = []
     for i, row in enumerate(videos, 1):
         attempts = receipts.history(row["attempt_history"])
+        is_route = row["model"] == receipts.FAST_ID and row["reference_count"]
         assert len(attempts) == row["attempt"], i
         counts[row["status"]] += 1
         last = receipts.latest(row)
@@ -68,9 +69,9 @@ def test_all_attempts_and_delivery(videos):
             assert current.search == (saved.get("binding") == "search"), i
             assert current.input_conflict == (saved.get("binding") == "mismatch"), i
             assert not current.expected, i  # 不能把历史摘要当作原始上传清单
-            if saved.get("expected"):
+            if is_route and saved.get("expected"):
                 counts["routes"] += 1
-        if row["model"] == receipts.FAST_ID and row["reference_count"]:
+        if is_route:
             eligible.append(row)
         stage = receipts.failure_stage(row)
         public = receipts.execution_stage(row)
@@ -144,6 +145,7 @@ def _replay(row, tmp_path, monkeypatch):
 
 # 只锁定已人工核对的旧误拦文本。未收录的新失败不能仅因类别相似就期望被放行。
 _REVIEWED = {
+    "3d411c539f0093de",  # 声明按上传顺序使用全部 8 张，另以图1至图8简写
     "0013c673a6378f61", "c5475f4165837d76",  # 9 图的道闸与人物、车辆、物件位置说明
     "d6bf8fd5f1c71b6a", "a965b8d88f15629b",  # 两条九图场景中的收费亭
     "2d16325b5fb51ea4", "2164ed3b9b40d03f",  # 剧中屏幕、用图表
