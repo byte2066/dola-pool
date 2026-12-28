@@ -18,6 +18,16 @@ def offer(suffix):
     return general_plan(SPEC_LINES + USES_WITH_NAMES.replace("外观与材质。", "外观与材质" + suffix + "。") + QUESTION)
 
 
+def test_numbered_scene_in_general_review(api, monkeypatch):
+    dp = upstream(monkeypatch)
+    text = SPEC_LINES + USES_WITH_NAMES.replace("图3（公园）", "图3三洋巷尾") + QUESTION
+    dp.mains[:2] = [general_plan(text)] * 2
+    row, public = asyncio.run(finish(api))
+    assert public.status == "completed" and public.reference_binding == "verified", public.error
+    assert dp.submits == 1 and dp.replies == [ACK_TEXT]
+    assert receipts.latest(row)["trial"]["review"]["text"] == text
+
+
 @pytest.mark.parametrize("description", [
     "；用于第一镜头", "；用于第一人称镜头", "；用于第2个镜头", "；用于第十二个镜头",
     "；全片仅出现一部", "；画面中仅出现一面", "；保持五官与体型",

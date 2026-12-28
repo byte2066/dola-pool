@@ -216,6 +216,37 @@ assert.doesNotMatch(taskRow(record),/203.0.113.5/);
 """)
 
 
+@pytest.mark.parametrize("legacy", [True, False])
+def test_local_offer_guard_is_identified_in_admin_history_only(admin, legacy):
+    from dola_pool.dialogue import failure_text
+    from dola_pool.dialogue.generation_errors import UpstreamReplyError
+    from dola_pool.generation import doubao_receipts
+
+    if legacy:
+        raw = "【参考图不可用】上游方案存在少图、换图、搜图或改用文生视频的冲突，停止确认及重提"
+        stored = "【上游·参考图问题】" + raw
+    else:
+        with pytest.raises(UpstreamReplyError) as exc:
+            doubao_receipts.guard_offer("图10其他场景", 9)
+        raw = str(exc.value)
+        stored = failure_text.summarize(raw)
+        assert "图号" in stored and "上游·" not in stored
+    admin.store.enable_account_generations(admin.pool.generation_identity)
+    task = "video_guard"
+    history = json.dumps([dict(account="db1", outcome="failed", error=raw, started_at=admin.time.time())])
+    admin.store.create(task, doubao_receipts.FAST_ID, "山", "9:16", 7)
+    admin.store.update(task, account="db1", status="failed", error=stored, attempt=1,
+                       attempt_history=history, upstream_error='{"ai_creation_res_code":"710082041"}')
+    item, = asyncio.run(admin.admin_tasks(x_admin_key=None))["tasks"]
+    record, = asyncio.run(admin.admin_account_generations("db1", limit=10, offset=0))["records"]
+    assert item["error"].startswith("【本地参考图校验】") and "上游·" not in item["error"]
+    assert json.loads(item["attempt_history"])[0]["error"] == record["error"] == item["error"]
+    assert item["failure_stage"] is None and item["status"] == "failed"
+    assert admin.store.get(task)["error"] == stored and admin.store.get(task)["attempt_history"] == history
+    upstream = "【参考图不可用】参考图无法读取，请更换参考图。"
+    assert failure_text.summarize(upstream).startswith("【上游·参考图问题】")
+
+
 def test_no_attempt_queue_timeout_not_an_upstream_rejection(admin):
     from dola_pool.dialogue import failure_text
     text = "能接这一单的号都在出片中，排队到任务时限仍未空出；请稍后重试"

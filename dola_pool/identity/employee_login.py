@@ -80,6 +80,9 @@ class EmployeeLogin:
                 raise LoginRejected("登录任务不一致，已停止保存")
             save = partial(self.save, expected_phone=req.phone, trace=control.phone_trace)
             actions = replace(actions, import_cookies=save)
+            if provider.key == "phone" and actions.phone_hub is not None:
+                from dola_pool.phone_workers.integration import employee_route
+                actions = replace(actions, phone=employee_route(actions.phone_hub, self, actions.phone))
             if self.relogin:
                 actions = replace(actions, qr=partial(actions.qr, relogin=True),
                                   phone=partial(actions.phone, relogin=True))

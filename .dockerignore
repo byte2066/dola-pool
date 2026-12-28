@@ -39,3 +39,9 @@ service.sh
 healthcheck.sh
 DEPLOY-BT.md
 dl_now.py
+build/
+dist/
+pilot.invite
+pilot.stop
+pilot.status
+worker-check.json

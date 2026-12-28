@@ -2,6 +2,7 @@
 const PhoneLogins=(()=>{
   const cards=new Map();
   let host,grid,search,limit,timer,revision=0;
+  let pasteRun=null,pasteTimer=null,pasteDialogToken=0;
 
   let preview;
   async function viewScreenshot(id,employee=false){
@@ -44,6 +45,8 @@ const PhoneLogins=(()=>{
   function reset(){
     preview?.close();
     clearTimeout(timer);
+    stopPaste();
+    pasteDialogToken++;
     for(const card of cards.values()){
       card.input.value='';
       showMfa(card,'');
@@ -58,12 +61,15 @@ const PhoneLogins=(()=>{
     host=q('#phoneLogins');
     host.innerHTML=`<div class="sms-head"><strong>短信登录</strong><span class="tiny" role="status"></span>
       <input type="search" placeholder="查找账号或手机尾号" aria-label="查找短信登录窗口" autocomplete="off">
-      <button type="button" class="link-btn" hidden>清除已结束</button></div>
+      <button type="button" class="btn" data-paste-codes>一键粘贴验证码</button>
+      <span class="tiny" data-paste-status role="status"></span>
+      <button type="button" class="link-btn" data-clear-done hidden>清除已结束</button></div>
       <div class="sms-grid"></div><p class="hint" hidden>没有匹配的登录窗口</p>`;
     grid=host.querySelector('.sms-grid');
     search=host.querySelector('input');
     search.oninput=filter;
-    host.querySelector('button').onclick=()=>{
+    host.querySelector('[data-paste-codes]').onclick=openPaste;
+    host.querySelector('[data-clear-done]').onclick=()=>{
       for(const [id,card] of cards)if(card.done&&!card.inline&&!card.pending){card.el.remove();cards.delete(id);}
       summary();
     };
@@ -95,7 +101,7 @@ const PhoneLogins=(()=>{
       '待填验证码 '+ready,'进行中 '+running,waiting?'排队 '+waiting:'',
       limit==null?'':limit===0?'并发不限':'并发上限 '+limit
     ].filter(Boolean).join('  ·  ');
-    host.querySelector('button').hidden=running===total;
+    host.querySelector('[data-clear-done]').hidden=running===total;
     if(!total)search.value='';
     filter();
   }
@@ -416,6 +422,178 @@ const PhoneLogins=(()=>{
     card.actions.append(terms);
   }
 
+  const PASTE_PHONE=/(?:^|[^\d])(?:\+?86[ \t-]*)?(1[3-9]\d[ \t-]*\d{4}[ \t-]*\d{4})(?!\d)/;
+  const PASTE_CODE=/(?:^|[^\d])(\d{4,6})(?!\d)/;
+
+  function parsePasted(text){
+    const entries=new Map();
+    let duplicates=0,unmatched=0;
+    for(const line of String(text||'').normalize('NFKC').split(/\r?\n/)){
+      if(!line.trim())continue;
+      const phone=PASTE_PHONE.exec(line);
+      if(!phone){unmatched++;continue;}
+      const number=phone[1].replace(/\D/g,'');
+      const start=phone.index+phone[0].indexOf(phone[1]);
+      const after=line.slice(phone.index+phone[0].length);
+      const code=PASTE_CODE.exec(after)||PASTE_CODE.exec(line.slice(0,start));
+      if(!code){unmatched++;continue;}
+      if(entries.has(number))duplicates++;
+      entries.set(number,{phone:number,code:code[1]});
+    }
+    return {entries:[...entries.values()],duplicates,unmatched};
+  }
+
+  function answerable(card){
+    if(!card||card.done||card.pending||cards.get(card.id)!==card)return null;
+    const job=card.job||{};
+    const code=job.status==='running'&&job.challenge?.kind==='code'?job.challenge:null;
+    if(!code||card.challenge!==code.id||card.sent===code.id)return null;
+    if(card.form?.hidden||card.input?.disabled)return null;
+    return code;
+  }
+
+  function matchCard(phone){
+    let fallback=null;
+    for(const card of cards.values()){
+      if(card.name!==phone&&!(card.name.startsWith(phone)&&!/\d/.test(card.name.charAt(phone.length))))continue;
+      if(answerable(card))return card;
+      if(!card.done&&!fallback)fallback=card;
+    }
+    return fallback;
+  }
+
+  function pasteSummary(entries){
+    let ready=0,blocked=0,missing=0;
+    for(const entry of entries){
+      const card=matchCard(entry.phone),code=card&&answerable(card);
+      if(!card)missing++;
+      else if(code&&(!card.length||entry.code.length===card.length))ready++;
+      else blocked++;
+    }
+    return {ready,blocked,missing};
+  }
+
+  function setPasteStatus(text){
+    for(const selector of ['#phoneLogins [data-paste-status]','#phoneBatch [data-paste-status]']){
+      const node=q(selector);
+      if(node)node.textContent=text;
+    }
+  }
+
+  function stopPaste(){
+    if(pasteTimer)clearTimeout(pasteTimer);
+    pasteTimer=null;
+    pasteRun=null;
+  }
+
+  function stepPaste(){
+    pasteTimer=null;
+    const run=pasteRun;
+    if(!run)return;
+    const wait=run.last?1000-(performance.now()-run.last):0;
+    if(wait>0){
+      pasteTimer=setTimeout(stepPaste,wait);
+      return;
+    }
+    while(run.index<run.entries.length){
+      const entry=run.entries[run.index++];
+      const card=matchCard(entry.phone),code=card&&answerable(card);
+      let skip='';
+      if(!card)skip='未匹配登录窗口';
+      else if(!code)skip='当前不可填写';
+      else if(card.length&&entry.code.length!==card.length)skip='验证码位数不符';
+      if(skip){
+        run.skipped++;
+        run.notes.push(entry.phone+' '+skip);
+        continue;
+      }
+      card.input.value=entry.code;
+      run.last=performance.now();
+      run.submitted++;
+      act(card,'answer');
+      setPasteStatus('正在自动提交验证码 '+run.index+'/'+run.total+'…');
+      break;
+    }
+    if(run.index>=run.entries.length){
+      pasteRun=null;
+      setPasteStatus('已自动提交 '+run.submitted+' 个验证码'+
+        (run.skipped?'，跳过 '+run.skipped+' 个（'+run.notes.slice(0,3).join('；')+(run.notes.length>3?' 等':'')+'）':''));
+      return;
+    }
+    pasteTimer=setTimeout(stepPaste,1000);
+  }
+
+  function startPaste(entries){
+    stopPaste();
+    pasteRun={entries,index:0,submitted:0,skipped:0,total:entries.length,last:0,notes:[]};
+    setPasteStatus('准备自动提交 '+entries.length+' 个验证码…');
+    stepPaste();
+  }
+
+  function showPasteDialog(text=''){
+    const token=++pasteDialogToken;
+    showDlg(`<h2>一键粘贴验证码</h2>
+      <p class="hint">每行一个手机号和验证码（Tab 或空格分隔）。打开时会尝试读取剪贴板，若手机号全部匹配待填窗口会直接开始提交；也可在下方粘贴或调整。每隔 1 秒自动填入并提交一个，未匹配或暂不可填的会跳过。</p>
+      <textarea id="smsPaste" rows="7" autocomplete="off" spellcheck="false" translate="no" placeholder="13800000001&#9;222222&#10;13800000002&#9;333333"></textarea>
+      <p class="hint" id="smsPastePreview" role="status"></p>
+      <div class="row"><button type="button" class="btn" id="smsPasteCancel">取消</button>
+      <button type="button" class="btn btn-p" id="smsPasteGo">自动填入并提交</button></div>`);
+    const input=q('#smsPaste'),preview=q('#smsPastePreview'),go=q('#smsPasteGo');
+    input.value=text;
+    let parsed;
+    const refresh=()=>{
+      parsed=parsePasted(input.value);
+      if(!parsed.entries.length){
+        preview.textContent='尚未识别到手机号和验证码';
+        go.disabled=true;
+        return;
+      }
+      const {ready,blocked,missing}=pasteSummary(parsed.entries);
+      preview.textContent=[
+        '识别 '+parsed.entries.length+' 个手机号','可提交 '+ready+' 个',
+        blocked?'暂不可填或位数不符 '+blocked+' 个':'',
+        missing?'未匹配 '+missing+' 个':'',
+        parsed.duplicates?'重复 '+parsed.duplicates+' 个':'',
+        parsed.unmatched?'未识别 '+parsed.unmatched+' 行':''
+      ].filter(Boolean).join(' · ');
+      go.disabled=false;
+    };
+    const close=()=>{pasteDialogToken++;hide('dlg');};
+    input.oninput=refresh;
+    q('#smsPasteCancel').onclick=close;
+    go.onclick=()=>{
+      if(pasteRun)return alert('正在自动提交验证码，请稍候。');
+      refresh();
+      if(!parsed.entries.length)return alert('请粘贴「手机号 验证码」清单，每行一条。');
+      const {ready}=pasteSummary(parsed.entries);
+      if(!ready)return alert('没有可提交的验证码窗口，请确认手机号与待填窗口匹配。');
+      close();
+      startPaste(parsed.entries);
+    };
+    const epoch=typeof dialogEpoch==='number'?dialogEpoch:0;
+    input.onkeydown=e=>{
+      if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();go.click();}
+    };
+    refresh();
+    input.focus();
+    if(!text&&typeof navigator!=='undefined'&&navigator.clipboard?.readText){
+      navigator.clipboard.readText().then(clip=>{
+        if(token!==pasteDialogToken||(typeof dialogEpoch==='number'&&dialogEpoch!==epoch))return;
+        if(!clip||!clip.trim()||input.value)return;
+        const attempt=parsePasted(clip);
+        const {ready}=attempt.entries.length?pasteSummary(attempt.entries):{ready:0};
+        if(ready&&ready===attempt.entries.length){close();startPaste(attempt.entries);return;}
+        input.value=clip;
+        refresh();
+      }).catch(()=>{});
+    }
+  }
+
+  function openPaste(){
+    if(pasteRun)return alert('正在自动提交验证码，请稍候。');
+    showPasteDialog();
+  }
+
   function releaseBatch(){
     if(!host)return;
     for(const card of cards.values()){
@@ -456,7 +634,8 @@ const PhoneLogins=(()=>{
     // 本次提交可能与旧列表请求交错，再补一次刷新。
     poll();
   }
-  return {sync,started,reset,makeCard,releaseBatch,syncRetries,viewScreenshot,get revision(){return revision;}};
+  return {sync,started,reset,makeCard,releaseBatch,syncRetries,viewScreenshot,openPaste,parsePasted,
+    get revision(){return revision;}};
 })();
 
 /* 号码清单仅在本页内存中保存。整理清单不调用登录接口。 */
@@ -680,8 +859,10 @@ const PhoneIntake=(()=>{
     host.innerHTML=`<div class="sms-head"><strong>手机号登录</strong>
       <span class="tiny" data-count role="status"></span>
       <button class="btn btn-p" type="button" data-send-all>全部发送</button>
+      <button class="btn" type="button" data-paste-codes>一键粘贴验证码</button>
       <button class="btn" type="button" data-edit>编辑清单</button>
       <button class="btn" type="button" data-next>下一批</button>
+      <span class="tiny" data-paste-status role="status"></span>
       <button class="link-btn" type="button" data-clear>清空清单</button></div>
       <div class="sms-consent">
         <label><input type="checkbox" autocomplete="off" checked><span>${loginForms.phone.terms}</span></label>
@@ -691,6 +872,7 @@ const PhoneIntake=(()=>{
     const consent=host.querySelector('.sms-consent input');
     const list=host.querySelector('.sms-numbers');
     host.querySelector('[data-send-all]').onclick=()=>sendAll(consent);
+    host.querySelector('[data-paste-codes]').onclick=()=>PhoneLogins.openPaste();
     host.querySelector('[data-edit]').onclick=()=>open(employee);
     host.querySelector('[data-next]').onclick=()=>{stopBatch();current=remaining.splice(0,size);render();};
     host.querySelector('[data-clear]').onclick=async()=>{

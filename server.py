@@ -56,6 +56,7 @@ from dola_pool.identity.user_store import list_users as user_list
 from dola_pool.identity.user_store import update_user as user_update
 from dola_pool.identity.user_store import verify_login as user_verify
 from dola_pool.api import openapi_docs
+from dola_pool.phone_workers import integration as phone_workers
 from dola_pool.api.employee import employee_router, phone_screenshot_response
 from dola_pool.api.admin_schemas import (
     AccountAdd,
@@ -1557,6 +1558,7 @@ async def resume_incomplete_tasks():
     PHONE_LOGINS.slots.set_limit(config.DOUBAO_PHONE_CONCURRENCY)
     print(f"[startup] 豆包手机号登录并发数 {PHONE_LOGINS.slots.limit or '不限'}", flush=True)
     proxy_store.recover_reservations(Path("accounts"))
+    await phone_workers.startup(app)
     # 15 秒额度锁在号池库里；按任务记录补齐，升级前用过的号不必各撞一次上限
     work_since = time.time() - work_reply.WORK_QUOTA_SECONDS
     restored = pool.restore_work_quota(store.work_videos_since(work_since))
@@ -3911,8 +3913,11 @@ async def admin_account_generations(name: str, status: Literal["completed", "fai
     identity = pool.generation_identity(name)
     if not identity or name not in pool.accounts:
         raise HTTPException(404, "account not found")
-    return store.generation_page(identity["account_no"], status=status, task_type=task_type,
+    page = store.generation_page(identity["account_no"], status=status, task_type=task_type,
                                  limit=limit, offset=offset)
+    for row in page["records"]:
+        failure_text.admin_reference_errors(row)
+    return page
 
 
 @app.get("/api/admin/accounts")
@@ -5242,6 +5247,7 @@ async def admin_import_accounts(body: ImportTextBody,
 
 @app.on_event("shutdown")
 async def stop_upload_watch():
+    await phone_workers.shutdown(app)
     task = getattr(app.state, "upload_watch", None)
     if task:
         task.cancel()
@@ -5593,6 +5599,7 @@ def _login_service() -> LoginService:
         import_cookies=import_cookie_account, bind_proxy=bind_selected_proxy,
         get_proxy=get_account_proxy, set_proxy=set_account_proxy,
         record_login_environment=proxy_store.record_login_environment,
+        phone_hub=getattr(app.state, "phone_hub", None),
     )
     return LoginService(LOGIN_REGISTRY, actions, pool=pool, jobs=JOBS, controls=LOGIN_CONTROLS,
                         tasks=LOGIN_TASKS, semaphore=ADD_ACCOUNT_SEM, holder=ADD_SEM_HOLDER,
@@ -5942,6 +5949,7 @@ async def admin_tasks(limit: int | None = None, q: str = "", x_admin_key: str | 
         t["upscale_public_url"] = _upscale_public_url(t)
         t["mode"] = _task_mode(t)
         t["retry_block"] = _retry_block(t) if t.get("status") == "failed" else ""
+        failure_text.admin_reference_errors(t)
         _sanitize_task_public(t)   # 剔除签名直链、vid、续签元数据与本地路径
         # 排队中 / 生成中的视频任务带上预计耗时（生图任务为同步短任务，不套用视频 ETA）
         if t.get("status") in ("queued", "processing") and t["task_type"] != "image":
@@ -6151,6 +6159,7 @@ async def admin_key_delete(key: str, x_admin_key: str | None = Header(default=No
     return {"ok": True}
 
 
+app.include_router(phone_workers.router(app, _owner_auth))
 app.include_router(employee_router(_session_user, _login_service, _doubao_desktop_notice,
                                    lambda: store.busy_account_ids()))
 

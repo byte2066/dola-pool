@@ -6,16 +6,18 @@ import inspect
 import os
 import re
 from contextlib import AsyncExitStack, asynccontextmanager
-from functools import partial
 from pathlib import Path
-
-from dola_pool.automation import browser
 
 from .login.interaction import LoginCancelled, LoginTimeout
 from .login.platforms import DOUBAO
 from .login.runtime import login_window
 
-proxy_kwargs_for = partial(browser.proxy_kwargs_for, site=DOUBAO.key)
+
+def proxy_kwargs_for(name):
+    from dola_pool.automation import browser
+    return browser.proxy_kwargs_for(name, site=DOUBAO.key)
+
+
 DOUBAO_CHAT = DOUBAO.chat_url
 LOGIN_SECONDS = 300
 OPEN_DIALOG_SECONDS = 90
@@ -535,13 +537,19 @@ async def _route_login_media(page):
 
 
 @asynccontextmanager
-async def doubao_page(name: str, stage, *, method: str, on_page=None, relogin=False, window_timeout=None):
+async def doubao_page(name: str, stage, *, method: str, on_page=None, relogin=False, window_timeout=None,
+                      worker_proxy=None):
     """登录监听器可返回异步清理函数，在关闭独立浏览器前执行。"""
-    if not relogin and (Path("accounts") / name).exists():
+    if worker_proxy is None and not relogin and (Path("accounts") / name).exists():
         raise DoubaoLoginError("账号资料目录已存在，请使用新的账号名")
     failure = "无法获取豆包登录代理，请检查账号代理配置和可用节点"
     try:
-        proxy = await asyncio.to_thread(proxy_kwargs_for, name)
+        if worker_proxy is not None:
+            if not worker_proxy.get("server"):
+                raise DoubaoLoginError("远程登录需要独立账号代理")
+            proxy = worker_proxy
+        else:
+            proxy = await asyncio.to_thread(proxy_kwargs_for, name)
         if relogin and not proxy:
             raise DoubaoLoginError("原代理不可用，请联系管理员")
         failure = f"无法启动豆包{method}登录浏览器，请检查服务主机的 Chromium 安装及运行库"

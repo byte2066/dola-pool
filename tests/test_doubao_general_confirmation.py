@@ -148,8 +148,9 @@ def mini_offer(*, changes=None, suffix="", **extra):
                  bot(3, text, agent_intention="multi_agent", chat_ability={"ability_param": params}, **extra))
 
 
-def test_general_mini_confirms_original_offer_once(tmp_path, monkeypatch):
-    offer = mini_offer()
+@pytest.mark.parametrize("suffix", ["", "图3三洋巷尾。"])
+def test_general_mini_confirms_original_offer_once(tmp_path, monkeypatch, suffix):
+    offer = mini_offer(suffix=suffix)
     dp = Flow([offer, offer, chain(parent(text="已提交生成"))],
               [chain(video(req_key="seedance_v20_mini_flow"))])
     result = run(dp, tmp_path, monkeypatch, model="doubao-seedance-2.0-mini", duration=6, count=3)
@@ -162,6 +163,7 @@ def test_general_mini_confirms_original_offer_once(tmp_path, monkeypatch):
     {"commerce_model_data_v1": {"tracking_params": {"model_keys": ["seedance_2_0_fast"]}}},
     {"tools": [{"tool_name": "image_to_video", "status": 0, "req_key": "seedance_v20_fast_flow"}]},
     {"suffix": "将从钱包划扣本次款项。"}, {"suffix": "仅使用 2 张参考图。"},
+    {"suffix": "图3三洋巷尾，弃用图2。"},
 ])
 def test_general_mini_does_not_confirm_changed_request(tmp_path, monkeypatch, override):
     dp = Flow([mini_offer(**override)], [])

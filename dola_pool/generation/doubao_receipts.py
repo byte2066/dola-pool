@@ -19,7 +19,21 @@ _PICTURE_SEARCH = (
     rf"{_WEB}{_LOOKUP}|(?:{_LOOKUP}|{_WEB})[^，,。；;、！？!?]{{0,24}}?(?:图|素材|照片|相片)"
     r"|网图|搜图|image_search"
 )
-_NUMERALS = str.maketrans("零一二两三四五六七八九", "01223456789")
+_NUMERALS = video.REFERENCE_DIGITS
+_HAN_NUMBER = r"[零〇一二两三四五六七八九十百]"
+_NUMBER = rf"(?:\d+|{_HAN_NUMBER}+)"
+# 阿拉伯数字和汉字不能连读为一个编号。「图3三洋巷尾」是图3，「图33」仍是图33。
+_FIGURE = re.compile(rf"(?:参考图|原图|(?<![构截地])图)片?({_NUMBER})")
+_RATIO_SUFFIX = re.compile(r"[:：](\d+)(?=$|[，,。；;！!、|）)]|竖屏|横屏|画幅)")
+_NEXT_INDEX = re.compile(rf"(至|到|[-~～—–、])({_NUMBER})")
+_MIXED_END = re.compile(rf"{_HAN_NUMBER}+(?=$|[：:,，、。；;！!|])")
+_UNIT = r"(?:岁|秒|年|号车|人|位|名|个|分钟)"
+_IMAGE_LABEL = rf"(?:(?:参考|原)?图片?{_NUMBER}|第{_NUMBER}张(?:原始?)?(?:参考图|图片?|素材|照片)?)"
+_ONLY_USE = re.compile(r"(?:只|仅)(?:会|将)?(?:使用|选用|选取|选择|选|采用|保留|取|用|绑定)")
+_DISCARD = r"(?:舍弃|弃用|删除|丢弃|排除|跳过|忽略|停用|停止使用|剔除|移除)"
+_NOT_USED = r"(?:不再?|未|没有)(?:使用|用|采用|绑定|纳入|参与|保留|作为参考)"
+_DETAIL = r"(?:[中内里]?的(?:文字|背景|水印|字幕|角标)|字幕|角标|水印)"
+_CLAUSE_END = r"(?=$|[，,。；;！!、|])"
 
 
 def reference_instruction(count):
@@ -49,42 +63,101 @@ def searched(t):
     return any(str(n).strip().lower() == "image_search" for n in [t.get("tool_name"), *names])
 
 
-def guard_offer(text, count):
-    """只拦截明确换图或少用图的方案，不把镜头中出现的角色数当作附件数。"""
-    if not count:
-        return
+def _number_conflict(text, count):
+    # 其他规则去空格以识别跨行的变更指令。图号后有明确单位的独立数值不能拼成图28。
+    clean = re.sub(rf"(?<=\d)\s+(?=\d+\s*{_UNIT})", "，", text.replace("*", ""))
+    clean = re.sub(r"\s+", "", clean)
+    indices = {str(i) for i in range(1, count + 1)}
+    for match in _FIGURE.finditer(clean):
+        number = match[1]
+        end = match.end()
+        # 画幅只豁免已知比例，不让「图10：3位人物」或「图10共用背景」绕过越界检查。
+        ratio = _RATIO_SUFFIX.match(clean, end)
+        if ratio and f"{number}:{ratio[1]}" in video._RATIOS:
+            continue
+        # 汉字图号后紧接数字开头的名称（图三三洋巷尾）。裸混合编号和中文十位数仍拦截。
+        if (re.fullmatch(r"[一二两三四五六七八九]{2,}", number)
+                and re.match(r"[\u4e00-\u9fff]", clean[end:end + 1])):
+            number = number[0]
+        mixed = number.isdecimal() and _MIXED_END.match(clean, end)
+        if mixed or number.translate(_NUMERALS) not in indices:
+            return f"方案中的图号超出范围或格式有误（已上传 {count} 张）"
+        # 省写图字的范围、枚举也要核对，不能把「图1、三洋巷尾」当作枚举。
+        while following := _NEXT_INDEX.match(clean, end):
+            end = following.end()
+            if re.match(_UNIT, clean[end:end + 2]):
+                break
+            if (following[1] not in ("至", "到") and not following[2].isdecimal()
+                    and re.match(r"[\u4e00-\u9fff]", clean[end:end + 1])):
+                break
+            if following[2].translate(_NUMERALS) not in indices:
+                return f"方案中的图号区间超出范围（已上传 {count} 张）"
+    for ordinal, number in video.reference_counts(clean):
+        if ordinal:
+            if number not in indices:
+                return f"方案中的图号超出范围（已上传 {count} 张）"
+        elif number != str(count):
+            return f"方案中的参考图张数与上传的 {count} 张不符"
+    return ""
+
+
+def _selects_subset(clean, count):
+    # 限定到当前“只使用…”所在的分句。完整范围或完整枚举不能掩盖后续的二次选图。
+    expected = [str(i) for i in range(1, count + 1)]
+    for match in _ONLY_USE.finditer(clean):
+        clause = re.split(r"[，,。；;！？!?|]", clean[match.end():], maxsplit=1)[0]
+        if re.match(r"其中|前|后|第|部分|首图|首张|最后|尾图", clause):
+            return True
+        if not re.match(_IMAGE_LABEL, clause):
+            continue
+        figures = re.sub(r"(?:原|参考)?图片?", "", clause).translate(_NUMERALS)
+        figures = re.sub(r"(?:进行)?生成(?:视频)?$|进行创作$|作为参考$", "", figures)
+        if re.fullmatch(rf"1(?:至|到|[-~～—–]){count}", figures):
+            continue
+        if re.split(r"[、和与及]", figures) != expected:
+            return True
+    return False
+
+
+def _offer_conflict(text, count):
+    if reason := _number_conflict(text, count):
+        return reason
     clean = video.offer_constraints(text)
     # 只消去独立的否定承诺，不能把「不得不联网搜图」中的后半句抹掉。
     clean = re.sub(r"(^|[（(，,、。；;：:！!])(?:我(?:会)?|本次)?(?:不(?:会|要|再|允许)?|禁止|无需|避免|严禁)"
                    r"(?:使用|进行|调用|用|采用|引入)?(?:" + _PICTURE_SEARCH + ")", r"\1", clean, flags=re.I)
-    # 即使前文确认了全部张数，也要检查后文的选图限制。不能把“一张桌子”当成一张原图。
-    # “第一张参考图”是序号，不是总张数。
-    counts = re.findall(r"(第?)([\d零一二两三四五六七八九十]+)张(?:原始?|上传的?)?(?:参考图|素材|图|[，。；,;]|$)", clean)
-    indices = {str(i) for i in range(1, count + 1)}
-    wrong = any(n.translate(_NUMERALS) not in (indices if ordinal else {str(count)}) for ordinal, n in counts)
-    subset = count > 1 and re.search(
-        r"(?:只|仅)(?:会|将)?(?:使用|选用|采用|保留|取|用|绑定)(?:其中|前|后|第|部分|首图|首张|最后|尾图|图[一二三四五六七八九\d])"
-        r"|(?:舍弃|排除|跳过|忽略|停用|停止使用)(?:(?:参考)?图[一二三四五六七八九\d]"
-        r"|第[一二三四五六七八九\d]+张(?:(?:参考)?图|素材|[，。；,;]|$))", clean)
-    # 普通助手首轮也会直接问「是否确认生成」，此时没有后续方案核对兜底。
-    changed = re.search(
-        r"文生视频|text[_-]?to[_-]?video|(?:改为|改用|改成|切换到?)纯?(?:文字|文本)生成"
-        r"|(?:替换|更换|增删|改用|换用)[^，,。；;、！？!?]{0,12}(?:图|素材|照片)", clean, re.I)
-    # 图号介绍可按人物、场景分组。仅否决显式弃图、越界或改变绑定顺序的指令。
-    invalid_index = any(n.translate(_NUMERALS) not in indices for n in re.findall(
-        r"(?:参考图|原图|(?<![构截地])图)([\d零一二两三四五六七八九十]+)(?![\d零一二两三四五六七八九十]|[:：]\d|共)", clean))
-    dropped = re.search(
-        r"(?:图[\d零一二两三四五六七八九]+|第[\d零一二两三四五六七八九]+张(?:参考图)?)"
-        r"[：:,，、]?(?:将|已|暂|被)?(?:(?:不再?|未|没有)(?:使用|用|采用|绑定|纳入|参与|保留)|"
-        r"舍弃|弃用|删除|剔除|移除|跳过|忽略|排除)(?:了|生成|创作|本次生成)?(?=$|[，,。；;！!、|])", clean)
+    clean = re.sub(rf"(^|[，,、。；;：:！!])(?:全程|我|本次|也)?(?:不|不会|禁止|严禁|避免)"
+                   rf"(?:(?:{_DISCARD}|替换|更换|换掉){_IMAGE_LABEL}|换图){_CLAUSE_END}", r"\1", clean)
+    if any(video.conflicting_usage_row(re.sub(r"[\s*]+", "", line)) for line in text.splitlines()):
+        return "逐图用途表含替换、弃用或未指定用途的条目"
+    if count > 1 and _selects_subset(clean, count):
+        return "方案仅使用部分参考图"
+    if re.search(rf"(?:{_DISCARD}|{_NOT_USED}){_IMAGE_LABEL}(?!{_DETAIL})", clean):
+        return "方案要求弃用参考图"
+    # 图号与弃用声明之间可能夹着名称。限定在同一短句，排除「图3不使用字幕」等局部限制。
+    subject = rf"{_IMAGE_LABEL}(?!{_DETAIL})[^图的不未无，,。；;、！？!?|]{{0,20}}?[：:,，、]?(?:将|已|暂|被)?"
+    if re.search(rf"{subject}(?:{_NOT_USED}|{_DISCARD})(?:了|于?生成|创作|本次生成|成片)?{_CLAUSE_END}", clean):
+        return "方案标明有参考图被弃用"
+    if re.search(r"文生视频|text[_-]?to[_-]?video|(?:改为|改用|改成|切换到?)纯?(?:文字|文本)生成", clean, re.I):
+        return "方案改用文生视频"
+    if re.search(_PICTURE_SEARCH, clean, re.I):
+        return "方案涉及外部搜图"
+    if (re.search(r"(?<!切)换图|(?:替换|更换|增删|改用|换用|替代|换掉)[^，,。；;、！？!?]{0,12}(?:图|素材|照片)", clean)
+            or re.search(rf"{subject}(?:替换|更换|换掉|换)(?:为|成|{_CLAUSE_END})", clean)):
+        return "方案涉及替换或增删参考图"
     reversal = (r"(?:按)?(?:逆序|倒序|相反顺序|反向顺序)(?:使用|绑定|采用)"
                 r"(?:全部|所有)?(?:\d+张)?(?:原始?|上传的?)?(?:参考图|图|素材)")
     order = re.sub(r"(^|[，,。；;！!])(?:不|不会|禁止|不要)" + reversal + r"(?=$|[，,。；;！!])", r"\1", clean)
-    reversed_order = re.search(reversal + r"|(?:参考图|原图)(?:的)?(?:绑定|上传|使用)?顺序(?:颠倒|反转|倒置)", order)
-    table_conflict = any(video.conflicting_usage_row(re.sub(r"[\s*]+", "", line)) for line in text.splitlines())
-    if (wrong or subset or changed or invalid_index or dropped or reversed_order or table_conflict
-            or re.search(_PICTURE_SEARCH, clean, re.I)):
-        raise UpstreamReplyError("参考图不可用", "上游方案存在少图、换图、搜图或改用文生视频的冲突，停止确认及重提",
+    if (re.search(reversal + r"|(?:参考图|原图)(?:的)?(?:绑定|上传|使用)?顺序(?:颠倒|反转|倒置|对调)", order)
+            or re.search(rf"{_IMAGE_LABEL}[与和、]{_IMAGE_LABEL}(?:的)?(?:绑定)?顺序(?:对调|交换|颠倒)", order)):
+        return "方案要求改变原图绑定顺序"
+    return ""
+
+
+def guard_offer(text, count):
+    """只拦截方案中的明确冲突，不从角色或场景的介绍顺序推断绑定顺序。"""
+    if count and (reason := _offer_conflict(text, count)):
+        raise UpstreamReplyError("参考图不可用", f"本地方案校验未通过，{reason}，未确认或重提",
                                  generation_started=False, allow_account_retry=False)
 
 

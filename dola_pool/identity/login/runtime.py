@@ -38,7 +38,7 @@ def account_profile(name: str, *, allow_existing=False):
 @asynccontextmanager
 async def login_window(platform: Platform, proxy, *, profile: Path | None = None, headless: bool = False):
     from patchright.async_api import async_playwright
-    from dola_pool.automation.browser import LAUNCH_ARGS
+    from .launch_args import LAUNCH_ARGS
 
     settings = {"locale": platform.locale}
     if platform.timezone:

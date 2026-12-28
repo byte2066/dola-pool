@@ -88,6 +88,7 @@
 .sidebar{gap:6px}
 .brand::after{content:"星环工作台";font-size:12px;letter-spacing:.04em;font-weight:400;color:var(--muted)}
 .nav-item{width:100%;height:42px;flex:none}
+.nav-item[hidden]{display:none}
 .nav-item svg{width:18px;height:18px;flex:none;stroke:var(--muted);fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
 .nav-item.on svg{stroke:#b6d3ff;filter:drop-shadow(0 0 6px #8eb4ff70)}
 .side-nav.has-ind .nav-item.on{box-shadow:none}
@@ -228,6 +229,28 @@ main>section>*+*{margin-top:var(--gap)}
 @container(max-width:760px){
   .list-page>.card{padding:0;background:none;border:0;box-shadow:none}
 }
+
+/* 上号设备 */
+#tab-phone-devices [hidden],#pdStatus:empty{display:none}
+#pdStatus{color:var(--positive);overflow-wrap:anywhere}
+#pdStatus.error{color:var(--negative)}
+#tab-phone-devices .pd-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,350px),1fr));gap:16px}
+#tab-phone-devices .card{min-width:0;background:var(--panel)}
+#tab-phone-devices h2{font-size:16px;line-height:24px;font-weight:600;overflow-wrap:anywhere}
+#tab-phone-devices :is(form,label,.pd-row){display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#tab-phone-devices .pd-row{justify-content:space-between}
+#tab-phone-devices form{margin-top:16px}
+#tab-phone-devices label{font-size:13px;color:var(--label)}
+#tab-phone-devices input{width:76px;padding:0 10px}
+#tab-phone-devices .card .hint{margin-top:6px}
+#pdSecret{margin-top:14px}
+#tab-phone-devices #pdToken{flex:1;min-width:100px;font:13px var(--mono)}
+#pdRemote{margin:26px 0 14px}
+#pdRemote .badge{margin-left:10px;vertical-align:middle}
+#pdDevices .pd-empty{padding:32px 12px;text-align:center;border:1px dashed var(--control);border-radius:var(--radius-card)}
+#pdDevices progress{display:block;width:100%;height:7px;accent-color:var(--accent);margin-top:10px}
+#pdDevices .btn-danger{margin-left:auto}
+#pdHelp{margin-top:18px}
 
 /* 今日概况 */
 .cards{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:16px}
@@ -1408,7 +1431,7 @@ input[type=checkbox]:active{transform:scale(.88)}
 .dialog .phone-batch-action::after{content:"";width:7px;height:7px;transform:rotate(45deg);
   border-top:2px solid currentColor;border-right:2px solid currentColor;margin-right:3px}
 @media(max-width:400px){.dialog .phone-batch-action small{display:none}.dialog .phone-batch-action::after{margin-left:auto}}
-#phoneList{width:100%;padding:10px;resize:vertical;font-family:var(--mono)}
+#phoneList,#smsPaste{width:100%;padding:10px;resize:vertical;font-family:var(--mono)}
 .sms-size{display:flex;align-items:center;gap:10px;margin:12px 0}
 .sms-size label{margin:0}
 .sms-size #phoneCount{width:76px;padding:0 8px}
@@ -1475,6 +1498,7 @@ input[type=checkbox]:active{transform:scale(.88)}
 .sms-head{flex-wrap:wrap;margin:0 0 10px}
 .sms-head input{max-width:100%;width:196px;padding:0 10px;font-size:13px}
 .sms-head .link-btn,.sms-foot .link-btn{margin:0 0 0 auto;flex:none}
+.sms-head [data-paste-status]:empty{display:none}
 .sms-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,296px),1fr));gap:10px}
 .sms-card{display:flex;flex-direction:column;gap:10px;padding:14px;background:var(--raised);border:1px solid var(--border);
   border-radius:10px;min-width:0;overflow-wrap:anywhere;scroll-margin-block:160px 24px}
@@ -1562,6 +1586,7 @@ input[type=checkbox]:active{transform:scale(.88)}
     <button class="nav-item" data-tab="tasks" onclick="switchTab('tasks')"><svg viewBox="0 0 24 24"><path d="M9.5 6h10.5M9.5 12h10.5M9.5 18h10.5"/><circle cx="4.8" cy="6" r="1.4"/><circle cx="4.8" cy="12" r="1.4"/><circle cx="4.8" cy="18" r="1.4"/></svg><span>任务<span class="nav-full">列表</span></span></button>
     <button class="nav-item" data-tab="videos" onclick="switchTab('videos')"><svg viewBox="0 0 24 24"><rect x="2.8" y="5" width="18.4" height="14" rx="2.6"/><path d="M10.2 9.3l5.2 2.7-5.2 2.7z" fill="currentColor" stroke="none"/></svg><span>视频<span class="nav-full">管理</span></span></button>
     <button class="nav-item" data-tab="keys" onclick="switchTab('keys')"><svg viewBox="0 0 24 24"><circle cx="8" cy="14.4" r="4.3"/><path d="M11.2 11.2l8-8M17 5.4l2.4 2.4M14.4 8l2.4 2.4"/></svg><span><span class="nav-full">API </span>密钥</span></button>
+    <button class="nav-item" id="phoneDevicesNav" data-tab="phone-devices" onclick="switchTab('phone-devices')" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="15" height="12" rx="2"/><path d="M9.5 16v4M6 20h7"/><rect x="15" y="9" width="7" height="12" rx="1.5" fill="var(--frame)"/><path d="M18 18.5h1"/></svg><span><span class="nav-full">上号</span>设备</span></button>
     <button class="nav-item" data-tab="settings" onclick="switchTab('settings')"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span>设置</span></button>
   </nav>
   <button type="button" class="nav-item side-toggle" id="sideToggle" onclick="toggleSide()" aria-expanded="true" title="收起菜单"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.6"/><path d="M9 4v16M15.5 9.5 13 12l2.5 2.5"/></svg><span>收起菜单</span></button>
@@ -1580,6 +1605,42 @@ input[type=checkbox]:active{transform:scale(.88)}
 </aside>
 
 <main>
+  <section id="tab-phone-devices" style="display:none">
+    <h1 class="page-title">上号设备</h1>
+    <p class="hint set-lead">员工手机号登录优先分配给在线且有空位的电脑。每个号码使用独立浏览器和代理。</p>
+    <p id="pdStatus" role="status"></p>
+    <div id="pdManagement" hidden>
+      <div class="pd-grid">
+        <section class="card">
+          <div class="pd-row"><h2>Mac 本机</h2><span class="badge b-blue" id="pdMac"></span></div>
+          <p class="hint">设为 0 后，远程设备都忙或离线时员工任务排队。管理员仍可在本机登录。</p>
+          <form id="pdLocal">
+            <label>本机并发 <input type="number" min="0" max="32" required></label>
+            <button class="btn">保存</button>
+          </form>
+        </section>
+        <section class="card">
+          <h2>配对新电脑</h2>
+          <p class="hint">首次运行 DolaWorker.exe 时，粘贴下方生成的一次性配对串。</p>
+          <form id="pdPair">
+            <label>初始并发 <input type="number" value="2" min="1" max="32" required></label>
+            <button class="btn btn-p">生成配对串</button>
+          </form>
+          <div id="pdSecret" hidden>
+            <div class="pd-row">
+              <input readonly id="pdToken" aria-label="一次性配对串" autocomplete="off">
+              <button class="btn" id="pdCopy">复制配对串</button>
+            </div>
+            <p class="hint">5 分钟内有效，仅供一台可信电脑使用。离开此页后将不再显示。</p>
+          </div>
+        </section>
+      </div>
+      <h2 id="pdRemote">Windows 设备<span id="pdSummary" class="badge b-gray"></span></h2>
+      <div class="pd-grid" id="pdDevices"></div>
+      <p class="hint" id="pdHelp">设备每 5 秒报告一次状态，超过 15 秒没有心跳时停止分配。暂停仅影响新任务。已获发码许可的任务中断后不会自动重发。</p>
+    </div>
+  </section>
+
   <section id="tab-settings" style="display:none">
     <h1 class="page-title">设置</h1>
     <p class="hint set-lead">每一项单独保存；保存后立即生效，重启后保留。</p>
@@ -1910,6 +1971,7 @@ input[type=checkbox]:active{transform:scale(.88)}
 </div>
 
 <script src="phone-logins.js"></script>
+<script src="phone-devices.js"></script>
 <script src="upload-health.js"></script>
 <script src="/employee.js"></script>
 <script src="orbit.js"></script>
@@ -1918,6 +1980,7 @@ let panelUser=null;
 function setPanelUser(user){
   panelUser=user;
   const owner=user.role==='owner';
+  q('#phoneDevicesNav').hidden=!owner;
   q('[data-for="setEmployees"]').hidden=!owner;
   if(owner&&!SETTINGS_CARDS.some(([id])=>id==='setEmployees'))
     SETTINGS_CARDS.splice(-2,0,['setEmployees',host=>EmployeePanel.manage(host)]);
@@ -1937,7 +2000,7 @@ let autoRefresh=true, curTab='dash', timer=null;
 function q(s){return document.querySelector(s);}
 let dialogEpoch=0;
 function show(id){document.getElementById(id).style.display='flex';}
-function hide(id){if(id==='dlg'){dialogEpoch++;stopLoginProgress();closeSelPick();if(typeof closeModelList==='function')closeModelList();if(typeof closePriorityList==='function')closePriorityList();['#f_ppass','#f_pass','#f_totp','#f_cookies','#f_phone','#phoneList','#f_name','#loginCode','#kdl_id','#kdl_secret'].forEach(s=>{const pw=q(s);if(pw)pw.value='';});const pw=q('#f_ppass');if(pw)pw.type='password';}document.getElementById(id).style.display='none';}
+function hide(id){if(id==='dlg'){dialogEpoch++;stopLoginProgress();closeSelPick();if(typeof closeModelList==='function')closeModelList();if(typeof closePriorityList==='function')closePriorityList();['#f_ppass','#f_pass','#f_totp','#f_cookies','#f_phone','#phoneList','#smsPaste','#f_name','#loginCode','#kdl_id','#kdl_secret'].forEach(s=>{const pw=q(s);if(pw)pw.value='';});const pw=q('#f_ppass');if(pw)pw.type='password';}document.getElementById(id).style.display='none';}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 /** 用户 / 上游数据（账号名、代理名、备注、dola 原话…）：转义并标 translate="no"，面板多语言不会把它当文案改写 */
 function noTr(s){return '<span translate="no">'+esc(s)+'</span>';}
@@ -1990,6 +2053,7 @@ function api(path,opts={}){
 
 let loginExitTimer=0;
 function showLogin(){
+  if(curTab==='phone-devices')leavePhoneDevices();
   if(typeof PhoneLogins!=='undefined')PhoneLogins.reset();
   if(typeof PhoneIntake!=='undefined')PhoneIntake.reset();
   clearTimeout(loginExitTimer);
@@ -2045,7 +2109,7 @@ async function submitLogin(){
   if((panelUser&&panelUser.role!==r.role)||curTab==='employee'){location.reload();return;}
   if(setPanelUser(r)){leaveLogin();return;}
   ENTER_PENDING.add(curTab);
-  leaveLogin();refresh();setTimeout(shellEnter,700);
+  leaveLogin();openPanel();setTimeout(shellEnter,700);
   checkUpdateBadge();        // 登录页开着时服务器换了版本：这里发现后自动刷新
 }
 async function logout(){
@@ -2056,14 +2120,33 @@ async function logout(){
   location.reload();
 }
 
+function openPanel(){
+  if(location.hash==='#phone-devices'&&panelUser?.role==='owner')switchTab('phone-devices');
+  else refresh();
+}
+function leavePhoneDevices(){
+  refreshingTabs.delete('phone-devices');
+  PhoneDevices.reset();
+}
+function scheduleRefresh(){
+  clearInterval(timer);
+  timer=setInterval(()=>{
+    if(autoRefresh&&(curTab!=='phone-devices'||!document.hidden))refresh();
+  },curTab==='phone-devices'?5000:10000);
+}
 function switchTab(t){
+  if(t==='phone-devices'&&panelUser?.role!=='owner')return;
   if(listDetail)closeListDetail();
+  if(curTab==='phone-devices'&&t!==curTab)leavePhoneDevices();
+  if(t==='phone-devices'||location.hash==='#phone-devices')
+    history.replaceState(history.state,'',location.pathname+location.search+(t==='phone-devices'?'#phone-devices':''));
   curTab=t;
+  scheduleRefresh();
   if(t==='settings')settingsStale=true;
   else if(q('#settingsBody'))q('#settingsBody').innerHTML='';
   q('main').classList.toggle('wide-tasks',t==='tasks');
   document.querySelectorAll('.side-nav .nav-item').forEach(b=>b.classList.toggle('on',b.dataset.tab===t));
-  ['dash','accounts','proxies','tasks','videos','keys','settings'].forEach(x=>{q('#tab-'+x).style.display=x===t?'block':'none';});
+  ['dash','accounts','proxies','tasks','videos','keys','phone-devices','settings'].forEach(x=>{q('#tab-'+x).style.display=x===t?'block':'none';});
   tabLoadingNote(t,!LOADED_TABS.has(t));
   // 已有数据（预取过 / 来过）的页：只淡入一次；数据刷新回来后不再把表格行清空重播，
   // 否则同一批行先显示、又变透明逐行出现，看起来像「弹一下」
@@ -2167,7 +2250,9 @@ function refresh(){
   if(curTab==='employee')return EmployeePanel.load();
   const tab=curTab;
   if(refreshingTabs.has(tab))return refreshingTabs.get(tab);
-  const run=refreshTab(tab).finally(()=>refreshingTabs.delete(tab));
+  const run=refreshTab(tab).finally(()=>{
+    if(refreshingTabs.get(tab)===run)refreshingTabs.delete(tab);
+  });
   refreshingTabs.set(tab,run);
   return run;
 }
@@ -2194,6 +2279,10 @@ async function refreshTab(tab){
     else if(tab==='tasks')await loadTasks();
     else if(tab==='videos')await loadVideos();
     else if(tab==='keys')await loadKeys();
+    else if(tab==='phone-devices'){
+      try{if(!await PhoneDevices.refresh())return;}
+      finally{tabLoadingNote(tab,false);}
+    }
     else if(tab==='settings')await loadSettings();
     LOADED_TABS.add(tab);tabLoadingNote(tab,false);rowsEnter(tab);
     q('#lastUpdate').textContent='更新于 '+new Date().toLocaleTimeString();
@@ -7633,11 +7722,11 @@ window.matchMedia?.('(min-width:1101px)')?.addEventListener?.('change',moveNavIn
   try{
     const me=await api('/api/admin/me');
     if(setPanelUser(me)){hide('loginMask');return;}
-    const initial=await api('/api/admin/accounts');loginPlatforms=initial.login_platforms||{}; hide('loginMask'); shellEnter(); refresh(); checkUpdateBadge(); }
+    const initial=await api('/api/admin/accounts');loginPlatforms=initial.login_platforms||{}; hide('loginMask'); shellEnter(); openPanel(); checkUpdateBadge(); }
   catch(e){ if(e.message!=='unauthorized')showLogin(); }
   finally{document.documentElement.classList.remove('booting');}
 })();
-timer=setInterval(()=>{if(autoRefresh)refresh();},10000);
+scheduleRefresh();
 setInterval(checkUpdateBadge,5*60*1000);
 setInterval(checkPageVersion,60*1000);
 </script>

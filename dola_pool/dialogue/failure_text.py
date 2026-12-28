@@ -22,6 +22,7 @@
 """
 from __future__ import annotations
 
+import json
 import re
 import time
 
@@ -161,6 +162,41 @@ def _strip_all(text: str, part: str) -> str:
 
 
 QUEUE_BUSY = "能接这一单的号都在出片中，排队到任务时限仍未空出"
+_OLD_OFFER_ERROR = "【参考图不可用】上游方案存在少图、换图、搜图或改用文生视频的冲突，停止确认及重提"
+_LOCAL_OFFER_PREFIX = "【参考图不可用】本地方案校验未通过，"
+
+
+def _admin_offer_error(error):
+    # 旧单没有分项证据，不能推断具体原因，也不能把豆包真实的读图失败改成本地校验。
+    if error in (_OLD_OFFER_ERROR, "【上游·参考图问题】" + _OLD_OFFER_ERROR):
+        return "【本地参考图校验】旧版未通过方案校验，未确认或重提"
+    if isinstance(error, str) and error.startswith(_LOCAL_OFFER_PREFIX):
+        return "【本地参考图校验】" + error.removeprefix(_LOCAL_OFFER_PREFIX)
+    return error
+
+
+def admin_reference_errors(row):
+    """只整理管理端返回的任务、尝试和账号历史，保留库内分类及原始记录。"""
+    if row.get("error"):
+        row["error"] = _admin_offer_error(row["error"])
+    raw = row.get("attempt_history")
+    if not isinstance(raw, str) or "error" not in raw:
+        return
+    try:
+        attempts = json.loads(raw)
+    except (ValueError, RecursionError):
+        return
+    if not isinstance(attempts, list):
+        return
+    changed = False
+    for item in attempts:
+        if isinstance(item, dict) and item.get("error"):
+            display = _admin_offer_error(item["error"])
+            if display != item["error"]:
+                item["error"] = display
+                changed = True
+    if changed:
+        row["attempt_history"] = json.dumps(attempts, ensure_ascii=False)
 
 
 def admin_queue_error(row):
@@ -184,7 +220,7 @@ def summarize(text: str, *, limit: int = 1500) -> str:
     if cleaned.startswith(QUEUE_BUSY):
         return ("【本地排队超时】" + cleaned)[:limit]
     # 本地校验里的“敏感信息”并非平台内容审核结果。
-    if cleaned.startswith("【创作参数未确认】"):
+    if cleaned.startswith(("【创作参数未确认】", _LOCAL_OFFER_PREFIX)):
         return cleaned
     label = label_for(raw)
     if not label:

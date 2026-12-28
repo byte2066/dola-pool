@@ -601,7 +601,140 @@ async function retryAcrossBatches(){
   next.sendAll.onclick();
   assert.deepEqual(pasted.writes.map(call=>call.opts.body.phone),names.slice(0,2));
 }
+// 粘贴「手机号 验证码」清单后按手机号回填，并每隔 1 秒提交一个。
+async function pasteAnswers(){
+  const root=element(),q=s=>root.querySelector(s),writes=[],alerts=[];
+  let now=5000,seq=0,clipboardText='';
+  const timers=new Map();
+  function advance(ms){
+    const target=now+ms;
+    for(;;){
+      let next=null;
+      for(const [id,t] of timers)
+        if(t.at<=target&&(!next||t.at<next.at))next={id,...t};
+      if(!next)break;
+      now=next.at;
+      timers.delete(next.id);
+      next.fn();
+    }
+    now=target;
+  }
+  const ctx=vm.createContext({
+    q,document:{createElement:element},loginShowing:()=>false,hide(){},refresh(){},showDlg(){},
+    curTab:'test',alert:m=>alerts.push(m),loginForms:{phone:{terms:'协议'}},
+    navigator:{clipboard:{readText:()=>Promise.resolve(clipboardText)}},
+    setTimeout(fn,ms){const id=++seq;timers.set(id,{fn,at:now+ms});return id;},
+    clearTimeout(id){timers.delete(id);},performance:{now:()=>now},
+    api:(path,opts)=>new Promise((resolve,reject)=>writes.push({path,opts,resolve,reject})),
+  });
+  const {PhoneLogins,PhoneIntake}=vm.runInContext(
+    fs.readFileSync(process.argv[2],'utf8')+'\n;({PhoneLogins,PhoneIntake})',ctx);
+
+  const parsed=PhoneLogins.parsePasted(
+    '13800000001\t222222\n13800000002 333333\n+86 138-0000-0001\t111111\n说明文字\n');
+  assert.deepEqual([...parsed.entries].map(x=>({phone:x.phone,code:x.code})),[
+    {phone:'13800000001',code:'111111'},{phone:'13800000002',code:'333333'}]);
+  assert.equal(parsed.duplicates,1);
+  assert.equal(parsed.unmatched,1);
+
+  const numbers=['13800000001','13800000002','13800000003','13800000004'];
+  const jobs=Object.fromEntries(numbers.map((n,i)=>[n,{
+    job_id:'paste'+i,kind:'add',method:'phone',status:'running',phase:'waiting_user',cancellable:true,
+    challenge:{kind:'code',id:'p'+i,code_length:i===2?4:6},
+  }]));
+  PhoneLogins.sync(jobs,32,true,{add:true});
+  const grid=q('#phoneLogins').querySelector('.sms-grid').children;
+  PhoneLogins.openPaste();
+  const input=q('#smsPaste'),go=q('#smsPasteGo'),preview=q('#smsPastePreview');
+  assert.equal(go.disabled,true);
+  input.value=[
+    numbers[0]+'\t222222',numbers[1]+'\t333333','13800000000\t123456',
+    numbers[2]+'\t123456',numbers[3]+'\t333333',
+  ].join('\n');
+  input.oninput();
+  assert.match(preview.textContent,/识别 5 个手机号 · 可提交 3 个 · 暂不可填或位数不符 1 个 · 未匹配 1 个/);
+  go.onclick();
+  assert.equal(writes.length,1);
+  assert.equal(writes[0].path,'/api/admin/employee/login/paste0');
+  assert.deepEqual({...writes[0].opts.body},{action:'answer',challenge_id:'p0',code:'222222'});
+  assert.equal(field(grid[0]).value,'');
+  advance(999);
+  assert.equal(writes.length,1);
+  advance(1);
+  assert.equal(writes.length,2);
+  assert.equal(writes[1].path,'/api/admin/employee/login/paste1');
+  assert.equal(writes[1].opts.body.code,'333333');
+  advance(999);
+  assert.equal(writes.length,2);
+  advance(1);
+  assert.equal(writes.length,3);
+  assert.equal(writes[2].path,'/api/admin/employee/login/paste3');
+  assert.equal(writes[2].opts.body.code,'333333');
+  assert.match(q('#phoneLogins [data-paste-status]').textContent,/已自动提交 3 个验证码，跳过 2 个/);
+
+  PhoneLogins.reset();
+  PhoneLogins.sync({[numbers[0]]:jobs[numbers[0]]},32);
+  PhoneLogins.openPaste();
+  q('#smsPaste').value=numbers[0]+'\t654321';
+  q('#smsPaste').oninput();
+  q('#smsPasteGo').onclick();
+  assert.equal(writes.length,4);
+  assert.equal(writes[3].path,'/api/admin/jobs/'+numbers[0]+'/login-answer');
+  assert.deepEqual({...writes[3].opts.body},{challenge_id:'p0',code:'654321'});
+
+  // 剪贴板里全部手机号都可提交时，一键粘贴直接开始自动提交，无需再点确认。
+  PhoneLogins.reset();
+  PhoneLogins.sync({[numbers[0]]:jobs[numbers[0]]},32);
+  clipboardText=numbers[0]+'\t444444';
+  PhoneLogins.openPaste();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(writes.length,5);
+  assert.equal(writes[4].path,'/api/admin/jobs/'+numbers[0]+'/login-answer');
+  assert.deepEqual({...writes[4].opts.body},{challenge_id:'p0',code:'444444'});
+  clipboardText='';
+
+  // 批量发送后的内联待登录行也可直接粘贴手机号回填验证码。
+  PhoneLogins.reset();
+  PhoneIntake.reset();
+  PhoneIntake.open(true);
+  q('#phoneList').value=numbers.slice(0,2).join('\n');
+  q('#phoneCount').value='2';
+  q('#phoneList').oninput();
+  q('#phonePrepare').onclick();
+  const host=q('#phoneBatch'),list=host.querySelector('.sms-numbers');
+  const rows=list.children;
+  assert.equal(rows.length,2);
+  const sendButton=el=>el.children.find(x=>x.className==='btn sms-send');
+  for(const [index,id] of ['inline0','inline1'].entries()){
+    if(index)advance(1000);
+    const request=sendButton(rows[index]).onclick();
+    const write=writes.at(-1);
+    assert.equal(write.path,'/api/admin/employee/login');
+    assert.equal(write.opts.body.phone,numbers[index]);
+    write.resolve({job_id:id});
+    await request;
+  }
+  PhoneLogins.sync({
+    [numbers[0]]:{...jobs[numbers[0]],job_id:'inline0',challenge:{kind:'code',id:'i0',code_length:6}},
+    [numbers[1]]:{...jobs[numbers[1]],job_id:'inline1',challenge:{kind:'code',id:'i1',code_length:6}},
+  },32,true,{add:true});
+  PhoneLogins.openPaste();
+  q('#smsPaste').value=numbers[0]+'\t555555\n'+numbers[1]+'\t666666';
+  q('#smsPaste').oninput();
+  q('#smsPasteGo').onclick();
+  assert.equal(writes.length,8);
+  assert.equal(writes[7].path,'/api/admin/employee/login/inline0');
+  assert.deepEqual({...writes[7].opts.body},{action:'answer',challenge_id:'i0',code:'555555'});
+  advance(999);
+  assert.equal(writes.length,8);
+  advance(1);
+  assert.equal(writes.length,9);
+  assert.equal(writes[8].path,'/api/admin/employee/login/inline1');
+  assert.deepEqual({...writes[8].opts.body},{action:'answer',challenge_id:'i1',code:'666666'});
+  assert.equal(alerts.length,0);
+}
+
 Promise.all([inlineRows(true),inlineRows(false),sendAllSequence(),sendAllStopAndConsent(),sendAllSkipsAndRetries(),
   existingEmployeeAccounts(),restartSms(true,false),restartSms(false,true),restartSms(false,false),
-  restartQr(true),restartQr(false),retryGuards(),retryAcrossBatches()])
+  restartQr(true),restartQr(false),retryGuards(),retryAcrossBatches(),pasteAnswers()])
   .catch(e=>{console.error(e);process.exitCode=1;});

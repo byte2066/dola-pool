@@ -47,6 +47,44 @@ def flow(*snapshots):
     return dp
 
 
+@pytest.mark.parametrize("count,seconds,description", [
+    (7, 7, "图1为甲，图2为乙。场景锁定：图3三洋巷尾。道具锁定：图4纸袋、图5饼、图6餐车、图7价牌。"),
+    (9, 7, "图1甲与图2乙。道具锁定：价牌、餐车、煎锅、锅铲、饼、双拐。场景锁定：图3三洋巷尾。"),
+    (9, 8, "图2三洋巷尾，手机悬浮面板显示“10:00”“考验首日剩余72小时0/10”，手机跳至“10:00”。"),
+])
+def test_numbered_scene_in_creator_offer(tmp_path, monkeypatch, count, seconds, description):
+    # 保留真实方案结构，附件、角色和结果使用离线桩。原会话确认前还会二读方案。
+    original = first_turn(count, seconds, description + "确认后我再开始生成视频。")
+    result = card(*(f"ref{i}" for i in range(count)))
+    final = after(original, result, expected(count, seconds))
+    dp = flow(original, original, final)
+    response = run(dp, tmp_path, monkeypatch, duration=seconds, count=count)
+    assert dp.submits == 1 and dp.replies == [expected(count, seconds)]
+    assert response["doubao_receipt"]["binding"] == "verified"
+    assert response["doubao_receipt"]["matched"] == count
+
+
+@pytest.mark.parametrize("conflict", ["改为16:9", "比例为“10:00”", "比例0/10", "画幅4:5", "比例改为16:09"])
+def test_clock_in_numbered_scene_does_not_mask_ratio_change(tmp_path, monkeypatch, conflict):
+    dp = flow(first_turn(9, 8, f"图2三洋巷尾，手机显示“10:00”“剩余72小时0/10”。{conflict}。确认后我再开始生成视频。"))
+    with pytest.raises(UpstreamReplyError, match="参数不符"):
+        run(dp, tmp_path, monkeypatch, duration=8, count=9)
+    assert dp.submits == 1 and not dp.replies
+
+
+@pytest.mark.parametrize("conflict", [
+    "图10另一场景。", "仅使用前两张参考图。", "图4不使用。", "替换图3。", "将联网搜图。",
+    "改用文生视频。", "按倒序使用全部9张原图。", "\n| 图2 | 人物 | 弃用 |\n",
+])
+def test_numbered_scene_cannot_mask_a_real_conflict(tmp_path, monkeypatch, conflict):
+    original = first_turn(9, 7, "图3三洋巷尾。" + conflict + "确认后我再开始生成视频。")
+    dp = flow(original)
+    with pytest.raises(UpstreamReplyError) as caught:
+        run(dp, tmp_path, monkeypatch, duration=7, count=9)
+    assert not caught.value.allow_account_retry and caught.value.generation_started is False
+    assert dp.submits == 1 and not dp.replies and not dp.downloaded
+
+
 @pytest.mark.parametrize("count,seconds", [(1, 4), (2, 6), (2, 12)])
 def test_creator_matches_original_and_reuses_web_reply(tmp_path, monkeypatch, count, seconds):
     original = first_turn(count, seconds)

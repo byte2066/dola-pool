@@ -192,6 +192,12 @@ async def _request_sms(page, phone: str, control: LoginControl, *, can_send) -> 
     _check_page(page)
     if button is None or not can_send():
         return False
+    # 远端必须在首次可能触发短信的点击前取得主机许可。失联的旧任务无法继续发码。
+    if gate := getattr(control, "before_sms", None):
+        await gate()
+        _check_page(page)
+        if not can_send():
+            return False
     control.stage("正在向豆包官网请求短信验证码")
     try:
         await button.click(timeout=5000)
@@ -312,6 +318,7 @@ async def _wait_for_sms(page, phone, *, can_send, trace):
                     raise DoubaoLoginError(_FORM_ERRORS[state])
                 clicked = True
                 try:
+                    # can_send 为真要求上一步已取得许可并成功点击，整次任务只申请一次许可。
                     await send.click(timeout=3000)
                 except BrowserError as exc:
                     if page.is_closed() or official._is_closed_error(exc):
@@ -458,7 +465,8 @@ async def doubao_phone_flow(name: str, phone: str, control: LoginControl, *, rel
         async def open_page():
             return await stack.enter_async_context(official.doubao_page(
                 name, control.stage, method="手机号", on_page=trace.attach if trace else None, relogin=relogin,
-                window_timeout=window_timeout))
+                window_timeout=window_timeout,
+                **({"worker_proxy": control.worker_proxy} if hasattr(control, "worker_proxy") else {})))
 
         # 只在进入浏览器上下文、等待首页首响时换一次。整个发码流程在异常捕获范围之外。
         try:

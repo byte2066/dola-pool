@@ -76,10 +76,9 @@ def _specs_match(text, receipt):
     # 只比较完整的参数值，避免 14 秒、19:16 或分镜结束时间冒充请求值。
     # 图号可能按人物、道具、场景分组，或以区间合写。真实顺序由上传回显核实，
     # 文字中是否漏图、调换用途由结构化语义判断核实。
-    ratio = receipt.ratio.replace(":", r"\s*:\s*")
     return (set(video.stated_models(value)) == {video.FAST}
             and re.search(r"(?<![\d.])720\s*p(?![a-z0-9])", value, re.I)
-            and re.search(rf"(?<![\d.]){ratio}(?![\d.])", value)
+            and video._offer_ratio_matches(value, receipt.ratio)
             and re.search(rf"(?<![\d.～~–—-]){receipt.duration}\s*(?:秒|s(?![a-z]))", value, re.I)
             and not video.conflicting_specs(value)
             and not video.confirm_mismatch(value, duration=receipt.duration, model_display=video.FAST,

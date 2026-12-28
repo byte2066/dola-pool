@@ -349,5 +349,60 @@ const reply = (index,data,status=200) => requests[index].resolve({ok:status===20
   classes.add('is-filling');
   await execute('submitLogin()');
   assert.equal(requests.length,before+1);
+
+  // 上号设备紧挨设置，复用工作台切页与刷新，仅主管理员可见。
+  const nav=html.match(/<nav class="side-nav"[^>]*>([\s\S]*?)<\/nav>/)[1];
+  assert.match(nav,/<button [^>]*id="phoneDevicesNav"[^>]*onclick="switchTab\('phone-devices'\)"[^>]*hidden/);
+  assert.deepStrictEqual([...nav.matchAll(/data-tab="([^"]+)"/g)].slice(-2).map(m=>m[1]),['phone-devices','settings']);
+  assert(html.includes('<section id="tab-phone-devices"'));
+  assert(html.includes('<script src="phone-devices.js"></script>'));
+  ctx.location={pathname:'/',search:'',hash:'#phone-devices'};
+  ctx.history={replaceState:(_,__,path)=>ctx.location.hash=new URL(path,'http://localhost/').hash};
+  ctx.window.addEventListener=()=>{};
+  node('main').classList={toggle(){}};
+  node('#pdStatus').classList={toggle(){}};
+  node('#pdDevices').replaceChildren=()=>{};
+  node('#pdDevices').contains=()=>false;
+  for(const form of ['#pdLocal','#pdPair']){
+    node(form).querySelector=s=>node(form+' '+s);
+    node(form).reset=()=>{};
+  }
+  vm.runInContext(fs.readFileSync(require('path').join(require('path').dirname(process.argv[2]),'phone-devices.js'),'utf8'),ctx);
+  execute("setPanelUser({role:'owner'});openPanel()");
+  assert.equal(execute('curTab'),'phone-devices');
+  assert.equal(node('#tab-phone-devices').style.display,'block');
+  assert.equal(node('#tab-dash').style.display,'none');
+  const read=execute("refreshTab('phone-devices')");
+  assert.equal(requests.at(-1).path,'/api/admin/phone-devices');
+  reply(requests.length-1,{local:2,local_active:1,devices:[]});
+  await read;
+  assert.equal(node('#pdMac').textContent,'运行中 1 / 2');
+  assert.equal(node('#pdManagement').hidden,false);
+
+  const invite=()=>node('#pdPair').onsubmit({preventDefault(){}});
+  const first=invite();
+  assert.equal(requests.at(-1).path,'/api/admin/phone-devices/invite');
+  reply(requests.length-1,{invite:'fake',expires_in:300});
+  await first;
+  assert.equal(node('#pdToken').value,'fake');
+  const late=invite();
+  execute("switchTab('settings')");
+  assert.equal(ctx.location.hash,'');
+  assert.equal(node('#tab-phone-devices').style.display,'none');
+  assert.equal(node('#tab-settings').style.display,'block');
+  assert.equal(node('#pdToken').value,'');
+  reply(requests.length-1,{invite:'late',expires_in:300});
+  await late;
+  assert.equal(node('#pdToken').value,'');
+  assert(node('#pdSecret').hidden);
+  ctx.EmployeePanel={mount(){}};
+  for(const role of ['owner','admin','owner','employee']){
+    execute(`setPanelUser({role:'${role}'})`);
+    assert.equal(node('#phoneDevicesNav').hidden,role!=='owner');
+    if(role!=='owner'){
+      execute("switchTab('phone-devices')");
+      assert.notEqual(execute('curTab'),'phone-devices');
+    }
+  }
   console.log('local controls, pending GET deduplication, immediate dialogs, input preservation, stale response and retry: passed');
 })().catch(e=>{console.error(e);process.exit(1)});

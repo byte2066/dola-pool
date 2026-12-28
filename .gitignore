@@ -66,3 +66,11 @@ dola.env
 debug/
 .handoff/
 HANDOFF.md
+
+# Windows 上号助手构建产物和一次性演练材料
+/build/
+/dist/
+pilot.invite
+pilot.stop
+pilot.status
+worker-check.json

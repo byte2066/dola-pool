@@ -16,9 +16,24 @@ _MODEL = re.compile(
     r"(?:(?=Seedance[\s_-]*v?\d+(?:\.\d+)?[\s_-]*(?:mini|fast|std))|模型\s*(?:[：:]|为|是)?|改用|使用|选用|用|切换到|切换为|改为)\s*"
     r"(?:Seedance[\s_-]*v?(\d+(?:\.\d+)?)(?:[\s_-]*(mini|fast|std))?|"
     r"(mini|fast)(?![a-z]))", re.I)
-_DURATION = re.compile(r"(?:时长\s*(?:[：:]|为|是)?\s*|生成\s*(?:一(?:条|段))?\s*)(\d{1,2})\s*(?:秒|s\b)", re.I)
-_RATIO = re.compile(r"(?<!\d)(\d{1,2})\s*[:：]\s*(\d{1,2})(?!\d)")
+_SET_VALUE = (r"(?:将|统一|实际|最终|默认)?(?:调整|更改|修改|设定|设置|切换|保持|固定|锁定|选择|"
+              r"采用|使用|缩短|延长|增加|减少|压缩|缩减|减|降|升|改|换|变|设)?(?:为|成|至|到|是|用)?了?")
+_DURATION = re.compile(
+    rf"(?:(?:时长|片长|视频长度)\s*[：:]?\s*{_SET_VALUE}|生成\s*(?:一(?:条|段))?)\s*"
+    r"(\d{1,3})\s*(?:秒|s(?![a-z]))", re.I)
 _RATIOS = {"16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "9:21", "3:2", "2:3"}
+_FORMAT_VALUE = re.compile(
+    r"(?<![\d.])(\d{1,4})[比∶/／：:](\d{1,4})(?!\d)|"
+    r"([横竖])(?:屏版?|版|向|幅|构图)|(?<![a-z])(landscape|horizontal|portrait|vertical)(?![a-z])", re.I)
+_FORMAT_FIELD = re.compile(
+    rf"(?:比例|画幅|宽高比|长宽比|尺寸|视频方向|构图|格式|参数|规格|成片|视频|输出|生成|制作)"
+    rf"[：:=|]?{_SET_VALUE}[：:=|]?[“「『【（(\"']?$")
+_FORMAT_ACTION = re.compile(
+    r"(?:调整|切换|修改|设定|设置|改|换|变|设|采用|使用|按|保持|锁定|固定)"
+    r"(?:为|成|至|到|是|用)?了?[：:=|]?[“「『【（(\"']?$")
+_FORMAT_TAIL = re.compile(
+    r"^的?(?:构图|画幅|画面|比例|格式|视频|成片|输出|生成|制作|拍摄|渲染|短片|短剧|模式|版本|呈现)")
+_SPEC_BOUNDARY = r"[，,。；;！!？?、\n]"
 _CONFIRM = re.compile(
     r"确认后(?:我再|将按.{0,18}?)开始|请先确认|参数确认|请确认|"
     r"是否继续(?:生成(?:视频)?)?(?:[？?]|$)|(?:要开始|开始生成|确认生成)(?:吗|么|[？?])|"
@@ -66,14 +81,39 @@ def confirm_mismatch(text: str, *, duration: int, model_display: str, ratio: str
     for seconds in _DURATION.findall(clean):
         if int(seconds) != int(duration):
             return f"豆包把时长改成了 {seconds} 秒（请求 {duration} 秒）"
-    if ratio in _RATIOS:
-        candidates = {f"{int(left)}:{int(right)}" for left, right in _RATIO.findall(clean)}
-        if candidates.intersection(_RATIOS) - {ratio}:
-            return f"豆包确认的画幅与请求 {ratio} 不符"
+    if ratio in _RATIOS and not _offer_ratio_matches(clean, ratio, optional=True):
+        return f"豆包确认的画幅与请求 {ratio} 不符"
     return ""
 
 
 _USAGE_HEADER = re.compile(r"\|(?:参考图|图片|图号)\|(?:用途|对应内容|作用)\|(?:锁定内容|锁定要素|说明)\|")
+REFERENCE_DIGITS = str.maketrans("零〇一二两三四五六七八九０１２３４５６７８９", "0012234567890123456789")
+_REFERENCE_COUNT = re.compile(
+    r"(第?)(\d+|[零〇一二两三四五六七八九十百]+)张"
+    r"(原始?(?:参考)?图片?|上传的?(?:参考)?图片?|参考图片?|参考素材|图片?|照片|素材|图像)?")
+_REFERENCE_ACTION = re.compile(
+    r"(?:使用|选用|采用|选取|选择|挑选|选出|绑定|沿用|保留|上传|参考|(?:只|仅|实际|将|只能|改)(?:用|取|选))"
+    r"(?:其中的?|全部|所有|前|后|这|了|共|仅|只|剩下的?)*$")
+_REFERENCE_FIELD = re.compile(
+    rf"(?:参考图片?|原图|上传图片?|参考素材|素材)(?:数量|张数|总数)?[：:]?{_SET_VALUE}"
+    r"(?:仅|只|一共|共)?(?:有|剩|限)?[：:]?$")
+_REFERENCE_PURPOSE = re.compile(r"将?(?:作为|用于|进行创作|参与生成|(?:来|进行)?生成|做视频|即可)")
+
+
+def reference_counts(text):
+    """数量必须指向参考素材或选图动作。分镜中单独出现的量词“张”不作附件声明。"""
+    for match in _REFERENCE_COUNT.finditer(text):
+        ordinal, number, noun = match.groups()
+        left = text[max(0, match.start() - 24):match.start()]
+        right = text[match.end():match.end() + 10]
+        action = _REFERENCE_ACTION.search(left) or _REFERENCE_FIELD.search(left)
+        named = noun and (ordinal or noun.startswith(("参考", "原", "上传")) or left.endswith("按"))
+        purpose = _REFERENCE_PURPOSE.match(right)
+        if (named or (purpose and (ordinal or noun))
+                or (action and (noun or purpose or not right or right[0] in "，,。；;！!？?、|"))):
+            yield ordinal, number.translate(REFERENCE_DIGITS)
+
+
 _USAGE_CONFLICT = re.compile(
     r"换(?:图|用|成|为|作|掉)|更换|替换|替代|取代|代替|代用|调换|置换|改用|另(?:选|找|用)|"
     r"舍弃|弃用|放弃|丢弃|剔除|排除|跳过|去掉|移除|移出|删除|删去|忽略|"
@@ -122,29 +162,59 @@ def _reference_sections_match(text: str, count: int) -> bool:
 def _references_match(text: str, count: int, *, all_declared=False) -> bool:
     """通用任务会写「4 张参考图」，也会按上传顺序逐图列举。"""
     # 收到全部图片不等于全部使用。拒绝另选子集、排除素材和相互矛盾的张数。
+    declared = {n for ordinal, n in reference_counts(text) if not ordinal}
     if (re.search(r"(?:其中|部分|选取|挑选|任选|舍弃|排除|跳过|去掉|(?:仅|只)(?:使|采)?用(?:前|后|第))"
                   r".{0,10}(?:张|图|素材)", text)
-            or any(int(n) != count for n in re.findall(r"(\d+)张", text))):
+            or declared - {str(count)}):
         return False
     indices = [int(n) for n in re.findall(r"(?:参考)?图(\d+)", text)]
     if indices:
         return indices == list(range(1, count + 1))
     if count:
-        return all_declared or bool(re.search(r"\d+张(?:原始?)?(?:参考图|图片|上传图|图像|素材|图)", text))
+        return all_declared or str(count) in declared
     return not re.search(r"参考图|上传图|上传的图片", text)
 
 
+def _format_declarations(text):
+    """只取参数项、输出要求和明确的改参指令。时间、进度和动作方向本身不声明画幅。"""
+    compact = re.sub(r"[^\S\n]+|[*`]", "", text)
+    for clause in re.split(_SPEC_BOUNDARY, compact):
+        clause = clause.lstrip("-•✅")
+        # 允许“比例：9:16竖屏”、“横屏16比9”和“参数：9:16或16:9”。
+        # 每个分句单独取证，台词或表格中另写的改参指令也不能被跳过。
+        previous = None
+        for match in _FORMAT_VALUE.finditer(clause):
+            left = clause[max(0, match.start() - 24):match.start()]
+            right = clause[match.end():match.end() + 16]
+            following = _FORMAT_VALUE.match(right)
+            paired = following and bool(match[1]) != bool(following[1])
+            listed = previous is not None and clause[previous:match.start()] in ("", "或", "或者", "→", "/")
+            # “横向”“横幅”等还可修饰动作或道具。即使前面有“视频采用”，
+            # 也必须独立成项、紧邻比例或直接修饰构图等输出规格。
+            complete = not right or right[0] in "”」』）)|并再或" or right.startswith("进行")
+            if match[3] and match[0][1] in "向幅版" and not complete:
+                if not (paired or _FORMAT_TAIL.match(right)):
+                    continue
+            explicit = _FORMAT_ACTION.search(left) and (match[1] or complete)
+            standalone = not left and not right and (not match[1] or f"{match[1]}:{match[2]}" in _RATIOS)
+            if not (explicit or listed or paired or standalone or _FORMAT_FIELD.search(left) or _FORMAT_TAIL.match(right)):
+                continue
+            previous = match.end()
+            if match[1]:
+                yield f"{int(match[1])}:{int(match[2])}"
+            elif match[3]:
+                yield match[3]
+            else:
+                yield "横" if match[4].lower() in ("landscape", "horizontal") else "竖"
+
+
 def _offer_ratio_matches(text: str, ratio: str, *, optional=False) -> bool:
-    normalized = re.sub(r"(?<=\d)\s*[比∶/：:]\s*(?=\d)", ":", text)
-    ratios = {f"{int(a)}:{int(b)}" for a, b in _RATIO.findall(normalized)}
-    if ratios != {ratio} and (ratios or not optional):
-        return False
+    declarations = set(_format_declarations(text))
     width, height = map(int, ratio.split(":"))
-    if width <= height and re.search(r"横(?:屏|幅(?!\s*(?:通知|提示|消息))|版|向|构图)|landscape|horizontal", text, re.I):
+    if (width <= height and "横" in declarations) or (width >= height and "竖" in declarations):
         return False
-    if width >= height and re.search(r"竖(?:屏|幅|版|向|构图)|portrait|vertical", text, re.I):
-        return False
-    return True
+    ratios = declarations - {"横", "竖"}
+    return ratios == {ratio} or (optional and not ratios)
 
 
 _IMAGE_CHANGE = r"(?:增删|更换|替换|联网搜图)"
@@ -153,14 +223,14 @@ _NO_MODEL_CHANGE = re.compile(
     r"(^|[（(，,、。；;：:])(?:我|本次|全程)?(?:绝不|不会|不|禁止|严禁)"
     r"(?:使用其他模型|切换模型|更换(?:其他)?模型|降级|降档)(?=$|[）)，,、。；;！!✅])")
 _NO_CHANGE = re.compile(
-    rf"(^|[（(，,、。；;：:]){_NEGATION}"
+    rf"(^|[（(，,、。；;：:])(?:全程|本次|我)?(?:{_NEGATION}|避免)"
     rf"(?:更换其他模型|{_IMAGE_CHANGE}(?:[、或和及/／]{_IMAGE_CHANGE})*"
     r"(?:任何|全部)?(?:原始?|上传的?)?(?:参考图(?:片)?|素材|图片|图)?"
     r"(?:或改(?:用|成|为)(?:纯)?文字生成)?)"
     r"(?=$|[）)，,、。；;！!✅])"
 )
 _NO_TEXT_SWITCH = re.compile(
-    rf"(^|[（(，,、。；;：:])(?:{_NEGATION}|避免)(?:改为|改成|改用|切换(?:为|成|到)?|转[为成]?)"
+    rf"(^|[（(，,、。；;：:])(?:全程|本次|我)?(?:{_NEGATION}|避免)(?:改为|改成|改用|使用|采用|切换(?:为|成|到)?|转[为成]?)"
     r"(?:(?:纯?文字|纯?文本|文字设定|文字描述)生成|文生视频|text[_-]?to[_-]?video)"
     r"(?=$|[）)，,、。；;！!✅])", re.I
 )
@@ -344,7 +414,7 @@ def check_direct_confirmation(message, *, model, duration, ratio, on_block=None)
     other = MINI if model == FAST_ABILITY else FAST
     if (message["usage_model"] == other or any(t["model"] == other for t in message["tools"])
             or not _ability_matches(message["chat_ability"], model, duration, ratio, assistant_reply=True)
-            or (ratio in _RATIOS and not _offer_ratio_matches(text, ratio, optional=True))
+            or (ratio in _RATIOS and not _offer_ratio_matches(message["text"], ratio, optional=True))
             or conflicting_specs(text, model=model)
             or _model_change(message["text"])
             or any(int(n) != duration for n in re.findall(r"改(?:为|成)(\d+)秒", text))):
@@ -373,7 +443,8 @@ def conflicting_specs(text, *, model=FAST_ABILITY):
     # 中文和 K 都是 Unicode 单词字符。“4K超清”不能用 \b 判断结尾。
     return bool((model == FAST_ABILITY and _MINI.search(text))
                 or any(n != "720" for n in re.findall(r"(\d+)[pP]", clean))
-                or re.search(r"\d{3,}[xX×]\d{3,}|[248][kK](?![a-zA-Z0-9])|(?:降|升)至|(?:横屏|竖屏)改成", clean))
+                or re.search(r"\d{3,}[xX×]\d{3,}|[248][kK](?![a-zA-Z0-9])|"
+                             r"(?:分辨率|清晰度|画质|模型|档位)[降升]至|(?:横屏|竖屏)改成", clean))
 
 
 def creation_checklist_issue(message, *, duration, ratio, attachments):
@@ -492,10 +563,9 @@ def check_handoff(message, *, model, duration, ratio, attachments, redirected, m
     if redirected:
         clean = text.replace("*", "")
         lengths = {int(n) for n in _DURATION.findall(clean)}
-        ratios = {f"{int(a)}:{int(b)}" for a, b in _RATIO.findall(clean)}
         # 纠偏之后，不允许普通助手、模糊的追问或第二次改参进入通用代答。
         if (not message["creation"] or general or model not in models or mismatch
-                or duration not in lengths or (ratio in _RATIOS and ratio not in ratios)
+                or duration not in lengths or (ratio in _RATIOS and not _offer_ratio_matches(clean, ratio))
                 or not is_confirmation(text)):
             raise UpstreamReplyError(
                 "创作参数未确认", f"已要求视频创作智能体使用 {model}，仍未确认原参数，停止代答。"

@@ -45,3 +45,4 @@ class LoginActions:
     get_proxy: Callable
     set_proxy: Callable
     record_login_environment: Callable | None = None
+    phone_hub: object | None = None

@@ -1,0 +1,7 @@
+patchright==1.64.4
+aiohttp==3.14.5
+psutil==7.2.2
+pystray==0.19.5
+Pillow==13.0.0
+pywin32==312
+pyinstaller==6.22.3
