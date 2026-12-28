@@ -751,7 +751,8 @@ class TaskStore:
         with _LOCK:
             rows = self._conn.execute(
                 "SELECT * FROM tasks WHERE recover_state='watching' "
-                "AND conversation_id IS NOT NULL AND account IS NOT NULL "
+                "AND (conversation_id IS NOT NULL OR (delivery_status='link_unavailable' "
+                "AND COALESCE(doubao_download_vid, '') != '')) AND account IS NOT NULL "
                 "ORDER BY created_at"
             ).fetchall()
         return [dict(r) for r in rows]

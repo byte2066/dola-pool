@@ -794,13 +794,8 @@ async def _run_task_once(task_id, model, prompt, ratio, duration, reference_imag
             _requeue_interrupted(task_id)
             raise stop from e
         if isinstance(e, OfficialDeliveryError):
-            fields = dict(e.internal_fields())
-            if fields.get("quota_claimed"):
-                fields["quota_claim_state"] = "completed"
-            store.update(task_id, status="failed", queue_note="",
-                         error=failure_text.summarize(str(e)),
-                         **fields,
-                         **upstream_error.failure_fields(e), finished_at=time.time())
+            _finish_official_delivery_failure(task_id, store.get(task_id) or {}, e,
+                                              stop_watch=False, auto_refresh=True)
             return
         if getattr(e, "result", None):
             fields = await _completion_fields(task_id, e.result, duration, ratio)
@@ -1001,6 +996,9 @@ async def _recover_loop(task_id: str, delegation: doubao_threads.Delegation | No
                 store.update(task_id, recover_state="gave_up")
                 print(f"[recover] {task_id} 盯守到期仍未出片，放弃", flush=True)
                 return
+            if _watching_link(row):
+                await _recover_official_link(task_id, row)
+                return
             account, conv = row["account"], row["conversation_id"]
             res = None
             if pool.egress_throttle_remaining(account) <= 0:   # 出口被限流时这一轮先不查
@@ -1010,8 +1008,14 @@ async def _recover_loop(task_id: str, delegation: doubao_threads.Delegation | No
                     from dola_pool.dialogue.generation_errors import OfficialDeliveryError
                     if isinstance(exc, OfficialDeliveryError):
                         async with _recover_locks.setdefault(task_id, asyncio.Lock()):
-                            if fresh := _watching_original(task_id, initial):
-                                _finish_official_delivery_failure(task_id, fresh, exc, stop_watch=True)
+                            fresh = _watching_original(task_id, initial)
+                            if not fresh:
+                                return
+                            _finish_official_delivery_failure(task_id, fresh, exc, stop_watch=True, auto_refresh=True)
+                            # 切换为直链取回后期限可能已缩短，旧快照不再匹配。离开锁后沿用当前协程。
+                            link = store.get(task_id) or {}
+                        if _watching_link(link):
+                            await _recover_official_link(task_id, link)
                         return
                     print(f"[recover] {task_id} 查询失败（稍后再试）: {str(exc)[:160]}", flush=True)
             if res and (res.get("local_path") or res.get("delivery") == "link"):
@@ -1325,7 +1329,7 @@ async def _resume_pure_conversation(row: dict) -> None:
                 except Exception as exc:  # noqa: BLE001 - 单次查询失败下一轮再试
                     from dola_pool.dialogue.generation_errors import OfficialDeliveryError
                     if isinstance(exc, OfficialDeliveryError):
-                        _finish_official_delivery_failure(task_id, row, exc, stop_watch=False)
+                        _finish_official_delivery_failure(task_id, row, exc, stop_watch=False, auto_refresh=True)
                         return
                     print(f"[resume] {task_id} 查询失败（稍后再试）: {str(exc)[:160]}", flush=True)
             store.update(task_id, last_poll_at=time.time())   # 心跳：别让看门狗当成卡住
@@ -2250,7 +2254,66 @@ def _validate_link_only_request(model: str, duration: int | None, execution_mode
         raise HTTPException(422, f"仅直链模式不支持 {req_res} 转码/超分（请使用原片 720p 直链）")
 
 
-def _finish_official_delivery_failure(task_id: str, row: dict, exc, *, stop_watch: bool) -> None:
+def _watching_link(row: dict) -> bool:
+    return bool(row.get("recover_state") == "watching" and row.get("status") == "failed"
+                and row.get("delivery_status") == "link_unavailable"
+                and row.get("doubao_download_vid") and row.get("account")
+                and video_link.is_link_only(row.get("delivery_policy"))
+                and sites.is_doubao_model(row.get("model")) and not _is_work_task(row))
+
+
+async def _refresh_official_source(row: dict):
+    account, vid = row["account"], row["doubao_download_vid"]
+    req_unwm = bool(row.get("require_unwatermarked"))
+    refresh_kwargs = dict(require_unwatermarked=req_unwm, strict=True)
+    if row.get("source_strategy") and _accepts_kwarg(pool.refresh_doubao_download, "source_strategy"):
+        refresh_kwargs["source_strategy"] = row["source_strategy"]
+    if row.get("source_strategy") and _accepts_kwarg(pool.refresh_doubao_download, "allow_source_fallback"):
+        refresh_kwargs["allow_source_fallback"] = bool(row.get("allow_source_fallback"))
+    if row.get("video_model") and _accepts_kwarg(pool.refresh_doubao_download, "video_model"):
+        refresh_kwargs["video_model"] = row["video_model"]
+    return await asyncio.to_thread(pool.refresh_doubao_download, account, vid, **refresh_kwargs)
+
+
+async def _recover_official_link(task_id: str, original: dict) -> None:
+    """Only retry the bound download. The deadline survives process restarts."""
+    vid = original["doubao_download_vid"]
+    deadline = float(original["recover_until"])
+    lock = _recover_locks.setdefault(task_id, asyncio.Lock())
+    while True:
+        async with lock:
+            row = _watching_original(task_id, original)
+            if not row or not _watching_link(row) or row.get("doubao_download_vid") != vid:
+                return
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                store.update(task_id, recover_state="gave_up")
+                return
+            try:
+                source = None
+                if pool.egress_throttle_remaining(row["account"]) <= 0:
+                    source = await asyncio.wait_for(_refresh_official_source(row), remaining)
+                fresh = _watching_original(task_id, original)
+                if not fresh or fresh.get("doubao_download_vid") != vid or not _watching_link(fresh):
+                    return
+                if source and source.get("ok") and source.get("video_url"):
+                    outcome = await _apply_recovered_delivery(
+                        task_id, fresh, {**source, "delivery": "link", "delivery_policy": "link_only",
+                                        "doubao_download_vid": source.get("doubao_download_vid") or vid,
+                                        "video_model": fresh.get("video_model") or ""},
+                        from_refresh=True, queue_note="")
+                    if outcome.get("identity_mismatch"):
+                        store.update(task_id, recover_state="gave_up", error=outcome["error"])
+                    return
+            except Exception as exc:  # Transient upstream failures stay inside the same bounded watch.
+                print(f"[recover] {task_id} 原视频直链暂不可用：{type(exc).__name__}", flush=True)
+        await asyncio.sleep(max(0, min(max(1, config.RECOVER_INTERVAL_SECONDS), deadline - time.time())))
+
+
+def _finish_official_delivery_failure(task_id: str, row: dict, exc, *, stop_watch: bool,
+                                      auto_refresh: bool = False) -> None:
+    if auto_refresh and (not row or row.get("status") == "completed"):
+        return
     account = row.get("account") or exc.account
     claimed_here = False
     if not exc.quota_claimed and account and not _is_work_task(row):
@@ -2262,11 +2325,24 @@ def _finish_official_delivery_failure(task_id: str, row: dict, exc, *, stop_watc
     if claimed_here:
         fields.pop("quota_claimed", None)
         fields.pop("quota_claim_state", None)
+    elif exc.quota_claimed:
+        fields["quota_claim_state"] = "completed"
     if stop_watch:
         fields["recover_state"] = "gave_up"
+    # Publish failure and watch atomically. A bare failure makes clients stop polling and refund.
+    watch = (auto_refresh and config.RECOVER_TIMEOUT_SECONDS > 0
+             and not exc.validation_error and not row.get("validation_error")
+             and _watching_link({**row, **fields, "status": "failed", "recover_state": "watching"}))
+    if watch:
+        until = time.time() + min(900, config.RECOVER_TIMEOUT_SECONDS)
+        if row.get("recover_state") == "watching":
+            until = min(until, float(row.get("recover_until") or 0))
+        fields.update(recover_state="watching", recover_until=until)
     store.update(task_id, status="failed", queue_note="",
                  error=failure_text.summarize(str(exc)),
                  **upstream_error.failure_fields(exc), finished_at=time.time(), **fields)
+    if watch and task_id not in RECOVERING:
+        asyncio.create_task(_recover_loop(task_id))
 
 
 def _watermark_ok_for_access(row: dict) -> bool:
@@ -2740,6 +2816,8 @@ def _client_video(row: dict) -> tuple[str, str | None, str | None]:
     请求了 1080p 等并自动超分的任务：库里出片后就是 completed（看门狗、重启恢复都按原逻辑走），
     但对客户在超分完成前仍显示 processing；超分成功交高清地址，失败交原片。
     """
+    if _watching_link(row):
+        return "processing", None, None
     status, url, hd = row["status"], row.get("storage_url") or row.get("video_url"), _upscale_public_url(row)
     if row.get("upscale_auto") and status == "completed":
         state = row.get("upscale_status")
@@ -3334,7 +3412,11 @@ async def get_video(task_id: str, authorization: str | None = Header(default=Non
     progress = _progress_payload(status=status, created_at=row["created_at"], duration=row["duration"])
     stage = doubao_receipts.execution_stage(row)
     failed_at = doubao_receipts.failure_stage(row)
-    if "error" in failure:
+    if _watching_link(row):
+        failure = {}
+        failed_at = None
+        progress.update(state="running", message="视频已生成，正在取回原视频直链", eta_text="", eta_seconds=0)
+    elif "error" in failure:
         progress["message"] = failure["error"]
         if row.get("recover_state") == "watching":
             progress["state"] = "running"
@@ -4979,10 +5061,14 @@ async def admin_work_task_recover(task_id: str, x_admin_key: str | None = Header
                 "quota_claim_state": claim_state,
                 "reconciled_only": True,
             }
+        if _watching_link(row) and (task_id in RECOVERING or float(row.get("recover_until") or 0) > time.time()):
+            # 自动取回已经绑定原视频。手动操作复用它，避免回查会话改写正在等待的状态。
+            if task_id not in RECOVERING:
+                asyncio.create_task(_recover_loop(task_id))
+            return {"ok": True, "task_id": task_id, "recover_state": "watching"}
         if _can_recover_delivery(row):
             account = row["account"]
             vid = row.get("doubao_download_vid") or ""
-            req_unwm = bool(row.get("require_unwatermarked"))
             if _is_work_task(row) and row.get("conversation_id"):
                 if row.get("recover_state") == "watching" and float(row.get("recover_until") or 0) > time.time():
                     return {"ok": True, "task_id": task_id, "recover_state": "watching"}
@@ -4992,14 +5078,7 @@ async def admin_work_task_recover(task_id: str, x_admin_key: str | None = Header
             detail = ""
             if vid and pool.site_of(account) == sites.DOUBAO:
                 try:
-                    refresh_kwargs = dict(require_unwatermarked=req_unwm, strict=True)
-                    if row.get("source_strategy") and _accepts_kwarg(pool.refresh_doubao_download, "source_strategy"):
-                        refresh_kwargs["source_strategy"] = row["source_strategy"]
-                    if row.get("source_strategy") and _accepts_kwarg(pool.refresh_doubao_download, "allow_source_fallback"):
-                        refresh_kwargs["allow_source_fallback"] = bool(row.get("allow_source_fallback"))
-                    if row.get("video_model") and _accepts_kwarg(pool.refresh_doubao_download, "video_model"):
-                        refresh_kwargs["video_model"] = row["video_model"]
-                    source = await asyncio.to_thread(pool.refresh_doubao_download, account, vid, **refresh_kwargs)
+                    source = await _refresh_official_source(row)
                 except Exception as exc:  # noqa: BLE001
                     source = None
                     detail = redact_error(exc, limit=200)

@@ -540,6 +540,7 @@ GET /v/<任务ID>.mp4           # 无需鉴权，支持 HEAD
 - `queued`：已受理、等并发额度或等账号。
 - `processing`：已经开始出片（内部可能因失败在换号重试）。
 - `completed`：`video_url` 就绪。
+- 豆包对话模式仅直链任务已出片、已保存原视频标识且链接暂不可用时，查询返回 `processing`。后台立即按原标识刷新，随后按 `DOLA_RECOVER_INTERVAL_SECONDS` 重试，最多 15 分钟且不超过 `DOLA_RECOVER_TIMEOUT_SECONDS`（设为 0 关闭）。不重新生成。取回成功转为 `completed`，超时转为 `failed`，仍可由管理员取回原片。
 - `failed`：`error` 仅供展示。若 `failure_stage=recovering`，请继续查询原任务，避免重复提交。
 
 | 场景 | 建议 |
@@ -678,8 +679,11 @@ open("out.mp4", "wb").write(requests.get(url, timeout=120).content)
 | 形式 | `http(s)://` 公网 URL，或 `data:image/...;base64,...` |
 | 禁止 | 内网/环回/保留地址、URL 里带用户名密码、非图片内容 |
 | 超时 | 拉取 60 秒（`DOLA_REFERENCE_DOWNLOAD_TIMEOUT`） |
+| DNS 解析 | 解析失败后最多重试 2 次，分别等待 0.2 秒、0.5 秒。仅重试域名解析，不重新提交生成任务 |
 
-失败一律 `422`，`detail` 里会写清是哪一条不合法。
+提交校验和后台下载各自按域名复用本批已校验的公网地址。下载时会重新解析，直连使用本次校验结果。每条 URL 和重定向目标仍单独检查，内网或保留地址直接拒绝。
+
+提交时参考图校验失败返回 `422`，原因见 `detail`。已建单的视频任务如果在准备参考图时失败，任务状态为 `failed`，具体原因可在管理面板查看。
 
 ---
 
