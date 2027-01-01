@@ -15,6 +15,7 @@ from urllib.parse import unquote, urlsplit
 
 from PIL import Image
 
+from dola_pool.dialogue import upstream_error
 from dola_pool.generation import doubao_receipts as receipts
 from dola_pool.media.video_link import OFFICIAL_HOSTS
 
@@ -137,6 +138,8 @@ def cases(root, work, *, prepare_media=False):
                         stage=receipts.failure_stage(row), claim=claims[row["id"]],
                         quota_marked=bool(row["quota_claimed"]), recovered=bool(row["recovered_at"]),
                         seconds=round(row["finished_at"] - row["created_at"], 2) if row["finished_at"] else None)
+            if item["expected"] == "failed":
+                item["copyright"] = upstream_error.public_fields(row, item["stage"])["failure_code"] == "content_copyright"
             if item["expected"] == "completed":
                 path = (fixture_file(work, case_id, item["duration"], create=prepare_media)
                         if linked else media_file(root, row))

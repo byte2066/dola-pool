@@ -130,12 +130,12 @@ def test_risk_and_repeated_refusal(api, monkeypatch):
         dp.mains = [proposal(REFUSED, agent="", chat_ability=DIALOGUE, risk_fake_item="1")]
         row, public = asyncio.run(finish(api, prompt=prompt))
         assert dp.submits == 1 and not dp.replies
-        assert public.failure_stage == "upstream_refused" and public.error == "视频生成失败"
-        assert public.upstream_error == {"risk_fake_item": "1"}
+        assert public.failure_stage == "generation_failed" and public.error == "视频生成失败"
+        assert public.upstream_error is None and public.failure_hint is None
         panel = asyncio.run(api.admin_tasks(limit=1, x_admin_key=None))["tasks"][0]
-        assert panel["risk_fake_item"] == "1" and panel["failure_hint"] == public.failure_hint
-        assert ("连续" in public.failure_hint) == repeated
-        assert "参考图" in public.failure_hint and REFUSED not in public.failure_hint
+        assert panel["risk_fake_item"] == "1" and panel["failure_stage"] == "upstream_refused"
+        assert ("连续" in panel["failure_hint"]) == repeated
+        assert "参考图" in panel["failure_hint"] and REFUSED not in panel["failure_hint"]
         assert row["quota_claimed"] == 0
         group = receipts.latest_attempt(row)["input_group"]
         assert api.store.previous_fast_input("new", "other_client", group) is None
@@ -147,7 +147,8 @@ def test_risk_and_repeated_refusal(api, monkeypatch):
     dp = upstream(monkeypatch)
     dp.mains = [proposal(REFUSED, agent="", chat_ability=DIALOGUE, risk_fake_item=1)]
     _, public = asyncio.run(finish(api, prompt="相同分镜"))
-    assert "连续" not in public.failure_hint
+    assert public.failure_hint is None
+    assert "连续" not in asyncio.run(api.admin_tasks(limit=1, x_admin_key=None))["tasks"][0]["failure_hint"]
     for bad in ("0", 2, "1secret", True, ["1"]):
         assert upstream_error.normalize({"risk_fake_item": bad}) == {}
 

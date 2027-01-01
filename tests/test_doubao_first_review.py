@@ -89,12 +89,12 @@ def test_no_unsafe_fallback(api, monkeypatch, first_ai, change):
     assert not trial.get("intent_at") and not trial.get("reply_ack_at")
     assert len(first_ai["calls"]) == int(change not in ("disabled", "private"))
     if change == "limited":
-        assert trial["first_verdict"] == "ai_limited" and "429" in public.failure_hint
+        assert trial["first_verdict"] == "ai_limited" and public.failure_hint is None
         assert not api.pool.list_accounts()[0]["throttle_review"]
     if change == "declined":
         assert "图1、图3" in row["error"] and "图1、图3" in trial["review"]["reason"]
     if change not in ("changed_user", "stale"):
-        assert public.failure_stage == "plan_blocked" and trial["review"]["blocked"]
+        assert public.failure_stage == "generation_failed" and trial["review"]["blocked"]
 
 
 @pytest.mark.parametrize("change", ["missing", "stop", "time", "index", "blocked", "body"])

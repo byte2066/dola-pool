@@ -57,18 +57,16 @@ class TaskResponse(BaseModel):
     video_url: str | None = None
     videos: list[dict] | None = None
     error: str | None = None
-    failure_code: str | None = None
-    failure_stage: Literal["recovering", "rate_limited", "acceptance_unconfirmed", "generation_failed",
-                           "delivery_validation", "pre_submission",
-                           "generation_unconfirmed", "delivery_incomplete", "upstream_refused",
-                           "plan_blocked", "quota_exhausted"] | None = None
+    failure_code: Literal["content_copyright"] | None = None
+    failure_stage: Literal["recovering", "acceptance_unconfirmed", "generation_failed",
+                           "delivery_validation", "generation_unconfirmed", "delivery_incomplete"] | None = None
     failure_hint: str | None = None
     execution_stage: Literal["conversation", "plan_verified", "confirmation_pending", "acknowledged",
                              "execution_notice", "delegated", "tool_seen", "executing", "video_received",
                              "awaiting_confirmation", "delivered"] | None = None
     doubao_strategy: Literal["dialogue_specs"] | None = None
     strategy_version: int | None = None
-    upstream_error: dict | None = None
+    upstream_error: None = None
     # 实际执行方式 chat / work；还没派到号、要看账号类型才能定的豆包 auto 任务显示 auto
     execution_mode: str | None = None
     reference_binding: Literal["unknown", "verified"] | None = None

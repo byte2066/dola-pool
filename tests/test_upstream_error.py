@@ -73,7 +73,7 @@ def test_legacy_sqlite_migration_and_reopen(tmp_path):
     reopened = TaskStore(str(path))
     row = reopened.get("case")
     assert row["error"] == "unchanged" and row["failure_code"] == "710082023"
-    assert diagnostics.public_fields(row)["upstream_error"]["ai_creation_res_code"] == "710082023"
+    assert diagnostics.public_fields(row)["upstream_error"] is None
     assert diagnostics.public_fields({**row, "status": "completed"}) == {"failure_code": None, "upstream_error": None}
     reopened.update("case", status="completed")
     assert reopened.get("case")["failure_code"] is None
@@ -152,10 +152,10 @@ def test_pool_admin_db_and_public_api_roundtrip(monkeypatch, tmp_path):
         response = client.get(path)
         assert response.status_code == 200
         body = response.json()
-        assert body["failure_code"] == "710082023"
+        assert body["failure_code"] is None
         assert body["error"] == "视频生成失败"
         assert "生成额度未扣除" not in response.text
-        assert body["upstream_error"]["ai_creation_tool_list"][0]["fail_code"] == "710082023"
+        assert body["upstream_error"] is None and "710082023" not in response.text
     monkeypatch.setattr(server, "_auth", lambda _: {"api_key_hash": "another-client"})
     assert client.get("/v1/videos/case").status_code == 404
     client.close(); store._conn.close()
@@ -302,3 +302,53 @@ def test_work_recovery_mismatched_clip_clears_the_old_code(tmp_path, monkeypatch
     _run(server._recover_loop("video_t1"))
     row = server.store.get("video_t1")
     assert row["status"] == "failed" and row["failure_code"] is None and row["upstream_error"] is None
+
+
+@pytest.mark.parametrize("code,detail,watching,allowed", [
+    ("710092006", "private", False, True),
+    (None, "【上游·版权/侵权】当前生成内容因为视频画面涉及到版权或第三方权利限制，暂无法提供。技术细节：private", False, True),
+    ("710082023", "【上游·内容审核】private", False, False),
+    (None, "private 提示词回显：涉及版权限制", False, False),
+    (None, "【上游·版权/侵权】无版权限制的舞台\n技术细节：private", False, False),
+    (None, "【上游·版权/侵权】未知失败\n技术细节：生成的视频可能涉及版权限制，请更换输入内容后重试", False, False),
+    (None, "【上游·版权/侵权】【生成结果审核未通过】生成的视频可能涉及版权限制，请更换输入内容后重试", False, True),
+    (None, "【上游·肖像保护】private", False, False),
+    (None, "【上游·版权/侵权】【输入审核未通过】输入图片可能涉及版权限制，请更换输入内容后重试", False, True),
+    (None, "【上游·版权/侵权】【内容拒绝】生成的音频可能涉及版权限制，请更换输入内容后重试", False, True),
+    (None, "【上游·版权/侵权】【输入审核未通过】该图片无版权限制", False, False),
+    ("710092006", "private", True, False),
+])
+def test_video_receipts_only_disclose_confirmed_copyright(monkeypatch, tmp_path, code, detail, watching, allowed):
+    import server
+    from dola_pool.tasks.store import TaskStore
+    from fastapi.testclient import TestClient
+
+    store = TaskStore(str(tmp_path / "tasks.db"))
+    monkeypatch.setattr(server, "store", store)
+    monkeypatch.setattr(server, "_auth", lambda _: {"api_key_hash": None})
+    client = TestClient(server.app)
+    try:
+        store.create("case", "doubao-seedance-2.0-fast", "synthetic", "16:9", 9)
+        store.update("case", status="failed", execution_mode="chat", error=detail, failure_code=code,
+                     recover_state="watching" if watching else "",
+                     watermark_reason="private", source_fallback_reason="private",
+                     requested_resolution="1080p", upscale_error="private",
+                     delivery_status="watermark_rejected", watermark_status="private",
+                     upstream_error=json.dumps({"ai_creation_tool_list": [{"status": "5", "failure_reason": "tool_failed"}]}))
+        for base in ("/v1/videos", *server.ARK_TASK_PATHS):
+            response = client.get(f"{base}/case")
+            body = response.json()
+            assert response.status_code == 200
+            assert body["failure_code"] == ("content_copyright" if allowed else None)
+            assert body["upstream_error"] is None
+            assert all(x not in response.text for x in ("710092006", "710082023", "private", "tool_failed"))
+            assert body["error"] == (diagnostics.COPYRIGHT_MESSAGE if allowed else
+                                     "视频仍在处理中，请稍后查看" if watching else "视频生成失败")
+            if base == "/v1/videos":
+                assert body["failure_stage"] == ("recovering" if watching else "generation_failed")
+                assert body["progress"]["message"] == body["error"]
+                assert body["failure_hint"] == (body["error"] if allowed else None)
+        assert store.get("case")["error"] == detail
+    finally:
+        client.close()
+        store._conn.close()

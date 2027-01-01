@@ -423,7 +423,7 @@ def test_fast_failure_stages_are_scoped_and_do_not_change_status(tmp_path, monke
     assert query(error="确认回复被普通对话接走", attempt_history=json.dumps([attempt])) == "acceptance_unconfirmed"
     assert query(recover_state="watching") == "recovering"
     assert query(recover_state="gave_up", conversation_id="other") is None
-    assert query(error="【提交受限】", failure_code="710022004") == "rate_limited"
+    assert query(error="【提交受限】", failure_code="710022004") == "generation_failed"
     assert query(error="上游生成失败", failure_code=None, conversation_id="conv1",
                  upstream_error=json.dumps({"ai_creation_tool_list": [{"status": 5}]})) == "generation_failed"
     attempt["doubao_receipt"] = {"has_video": True, "binding": "unknown"}

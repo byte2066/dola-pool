@@ -470,7 +470,7 @@ def test_admin_counts_no_conversation_and_direct_delivery(api, monkeypatch):
 
     dp.submit_chat_completion = limited
     failed, public = asyncio.run(finish(api))
-    assert public.failure_stage == "rate_limited" and not failed["conversation_id"] and dp.submits == 1
+    assert public.failure_stage == "generation_failed" and not failed["conversation_id"] and dp.submits == 1
     result = asyncio.run(api.admin_tasks(limit=1))
     summary = result["doubao_dplus_stats"]["v3"]
     assert summary == dict(samples=2, submitted=2, conversations=1, handoffs=1, confirmations=0,

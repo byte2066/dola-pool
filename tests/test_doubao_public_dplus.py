@@ -156,7 +156,7 @@ def test_failed_intent_write_blocks_send(api, monkeypatch, boundary):
     assert public.status == "failed" and "模拟持久化失败" in row["error"]
     assert public.error == "视频生成失败"
     assert dp.submits == int(boundary == "confirm") and not dp.replies
-    assert public.failure_stage == ("pre_submission" if boundary == "initial" else "acceptance_unconfirmed")
+    assert public.failure_stage == ("generation_failed" if boundary == "initial" else "acceptance_unconfirmed")
     assert bool(api._retry_block(row)) is (boundary == "confirm")
 
 
@@ -309,7 +309,7 @@ def test_stale_thread_cannot_overwrite_state_or_send(api, monkeypatch):
 
     monkeypatch.setattr(api.pool, "_generate_effective", hold)
     row, public = asyncio.run(finish(api))
-    assert public.failure_stage == "pre_submission"
+    assert public.failure_stage == "generation_failed"
     with pytest.raises(RuntimeError):
         calls[0](time.time(), doubao_submitting=True)
     assert api.store.get(row["id"]) == row
@@ -337,7 +337,7 @@ def test_storage_compare_and_set_rejects_changed_attempt(api, field, value):
     ({"has_video": True}, {}, "delivery_incomplete"),
     ({"has_video": True}, {"validation_status": "failed"}, "delivery_validation"),
     ({"tool": "image_to_video"}, {"recover_state": "watching"}, "recovering"),
-    ({}, {"failure_code": "710022002"}, "rate_limited"),
+    ({}, {"failure_code": "710022002"}, "generation_failed"),
 ])
 def test_public_failure_evidence(api, receipt, extra, expected):
     attempt = dict(doubao_strategy=plan.DPLUS, strategy_version=2, submit_intent_at=1,
@@ -368,7 +368,7 @@ def test_default_reference_source_preserves_material_checks(api, monkeypatch, al
         assert AI_REFERENCE_NOTE in dp.first["messages"][0]["content_block"][1]["content"]["text_block"]["text"]
         assert dp.submits == len(dp.replies) == 1
     else:
-        assert public.status == "failed" and public.failure_stage == "pre_submission"
+        assert public.status == "failed" and public.failure_stage == "generation_failed"
         assert not dp.uploads and not dp.submits and not api._retry_block(row)
 
 

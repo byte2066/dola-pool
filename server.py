@@ -3408,10 +3408,13 @@ async def get_video(task_id: str, authorization: str | None = Header(default=Non
     attempt = doubao_receipts.public_dplus(row)
     binding = (doubao_receipts.latest(row).get("binding")
                if status == "completed" and row["model"] == doubao_receipts.FAST_ID else None)
-    failure = upstream_error.public_fields(row)
     progress = _progress_payload(status=status, created_at=row["created_at"], duration=row["duration"])
     stage = doubao_receipts.execution_stage(row)
     failed_at = doubao_receipts.failure_stage(row)
+    failure = upstream_error.public_fields(row, failed_at)
+    if failed_at in upstream_error.TERMINAL_STAGES:
+        failed_at = "generation_failed"
+    hide_diagnostics = row["status"] in ("failed", "风控")
     if _watching_link(row):
         failure = {}
         failed_at = None
@@ -3429,24 +3432,26 @@ async def get_video(task_id: str, authorization: str | None = Header(default=Non
     return TaskResponse(
         id=row["id"], status=status, model=row["model"],
         reference_binding=binding if binding in ("verified", "unknown") else None,
-        failure_stage=failed_at, failure_hint=doubao_receipts.failure_hint(row, failed_at),
+        failure_stage=failed_at,
+        failure_hint=(failure["error"] if failure.get("failure_code") else
+                      doubao_receipts.failure_hint(row, failed_at) if failed_at == "recovering" else None),
         execution_stage=stage,
         doubao_strategy=attempt.get("doubao_strategy"), strategy_version=attempt.get("strategy_version"),
         prompt=row["prompt"], video_url=video_url, videos=_task_videos(row) or None,
         progress=progress, **failure,
         video_url_hd=video_url_hd,
-        resolution=row.get("requested_resolution"), upscale_note=_upscale_note(row),
+        resolution=row.get("requested_resolution"), upscale_note=None if hide_diagnostics else _upscale_note(row),
         execution_mode=_task_mode(row),
         delivery_policy=row.get("delivery_policy") or None,
         delivery=("bucket" if row.get("storage_url") else "link" if row.get("video_link") else ("download" if row.get("video_url") else None)),
-        delivery_status=row.get("delivery_status") or None,
-        watermark_status=row.get("watermark_status") or None,
-        watermark_reason=row.get("watermark_reason") or None,
+        delivery_status=None if hide_diagnostics else row.get("delivery_status") or None,
+        watermark_status=None if hide_diagnostics else row.get("watermark_status") or None,
+        watermark_reason=None if hide_diagnostics else row.get("watermark_reason") or None,
         source_origin=row.get("source_origin") or None,
         source_strategy=row.get("source_strategy") or None,
         allow_source_fallback=(bool(row.get("allow_source_fallback")) if row.get("source_strategy") else None),
         source_fallback_used=(bool(row.get("source_fallback_used")) if row.get("source_strategy") else None),
-        source_fallback_reason=row.get("source_fallback_reason") or None,
+        source_fallback_reason=None if hide_diagnostics else row.get("source_fallback_reason") or None,
         video_bitrate_estimated=bool(row.get("video_bitrate_estimated")) if row.get("video_bitrate") else None,
     )
 
@@ -3844,10 +3849,10 @@ async def ark_get_task(task_id: str, authorization: str | None = Header(default=
         result["content"] = {"video_url": video_url}
     if _task_videos(row):
         result["videos"] = _task_videos(row)
-    result.update(upstream_error.public_fields(row))
+    result.update(upstream_error.public_fields(row, doubao_receipts.failure_stage(row)))
     if row.get("requested_resolution"):
         result["resolution"] = row["requested_resolution"]
-        note = _upscale_note(row)
+        note = None if row["status"] in ("failed", "风控") else _upscale_note(row)
         if note:
             result["upscale_note"] = note
     return result

@@ -472,7 +472,7 @@ def test_upstream_out_of_quota_is_final_even_with_ai_enabled(api, monkeypatch, a
     else:
         dp.mains[2:] = [chain(bot(15, text, agent="Agent-Creation"))]
     row, public = asyncio.run(finish(api))
-    assert public.failure_stage == "quota_exhausted" and public.status == "failed"
+    assert public.failure_stage == "generation_failed" and public.status == "failed"
     trial = receipts.latest(row)["trial"]
     assert trial["terminal_refusal"] == "quota"
     assert trial["review"]["kind"] == ("quota_exhausted" if initial else "generation")

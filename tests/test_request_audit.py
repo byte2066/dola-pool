@@ -39,7 +39,7 @@ def test_video_throttle_stage_and_private_receipt(api, monkeypatch, confirm):
 
     dp.submit_chat_completion = post
     row, public = asyncio.run(finish(api))
-    assert public.status == "failed" and public.failure_stage == "rate_limited"
+    assert public.status == "failed" and public.failure_stage == "generation_failed"
     assert calls == ([False, True] if confirm else [False])
     attempt, = json.loads(row["attempt_history"])
     assert len(attempt["requests"]) == len(measured) == len(calls)

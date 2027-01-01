@@ -107,10 +107,36 @@ def known_fields(source, row):
     return {}
 
 
-def public_fields(row):
-    """视频查询只返回统一提示，任务原文留给管理面板和内部判定。"""
+COPYRIGHT_CODE = "content_copyright"
+COPYRIGHT_MESSAGE = "视频可能涉及版权或第三方权利限制，请调整参考素材或分镜后重试。"
+# These already terminate Relay polling. Do not promote ambiguous receipts to failures.
+TERMINAL_STAGES = frozenset({"upstream_refused", "plan_blocked", "pre_submission",
+                             "generation_failed", "quota_exhausted", "rate_limited"})
+
+
+def _copyright_failure(row):
+    code, _ = _failure(row)
+    if code:
+        return code == "710092006"
+    # Some final callbacks carry only tool_failed. Use the classified upstream
+    # rejection, never a keyword search through echoed prompts or diagnostics.
+    first_line = str(row.get("error") or "").partition("\n")[0]
+    return bool(re.match(
+        r"^【上游·版权/侵权】(?:【(?:生成结果审核未通过|输入审核未通过|内容拒绝)】)?(?:"
+        r"(?:当前生成内容因为)?视频画面涉及到版权或第三方权利限制，暂无法提供|"
+        r"(?:生成的视频|生成的音频|输入图片)可能涉及版权限制，请更换输入内容后重试|"
+        r"该参考图涉嫌侵权，未授权使用)",
+        first_line,
+    ))
+
+
+def public_fields(row, stage=None):
+    """Keep raw failure codes, risk flags and diagnostics on the admin side."""
+    fields = {"failure_code": None, "upstream_error": None}
     if row.get("status") not in ("failed", "风控"):
-        return {"failure_code": None, "upstream_error": None}
-    return {"error": "视频仍在处理中，请稍后查看" if row.get("recover_state") == "watching" else "视频生成失败",
-            "failure_code": _number(row.get("failure_code")),
-            "upstream_error": normalize(row.get("upstream_error")) or None}
+        return fields
+    if row.get("recover_state") == "watching":
+        return {**fields, "error": "视频仍在处理中，请稍后查看"}
+    if stage in ("generation_failed", "upstream_refused") and _copyright_failure(row):
+        return {**fields, "error": COPYRIGHT_MESSAGE, "failure_code": COPYRIGHT_CODE}
+    return {**fields, "error": "视频生成失败"}
