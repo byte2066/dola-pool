@@ -119,6 +119,18 @@ def _selects_subset(clean, count):
     return False
 
 
+def _changes_inputs(clean, subject):
+    # “森林替换为图4式黑雾”中，图号修饰目标效果。只略过有独立非素材
+    # 主语的“图N式…”修饰语。原图作主语、直接换图和同句其他换图仍需拦截。
+    for clause in re.split(r"[，,。；;、！？!?|]", clean):
+        if not re.search(r"图|素材|照片|原片|附件|参考|第.+张", re.split(r"替换为|更换为", clause, 1)[0]):
+            clause = re.sub(rf"^([^图，,。；;、！？!?]+?)(替换为|更换为)图{_NUMBER}式(?=[\u4e00-\u9fff])",
+                            r"\1\2", clause, count=1)
+        if re.search(r"(?<!切)换图|(?:替换|更换|增删|改用|换用|替代|换掉).{0,12}(?:图|素材|照片)", clause):
+            return True
+    return bool(re.search(rf"{subject}(?:替换|更换|换掉|换)(?:为|成|{_CLAUSE_END})", clean))
+
+
 def _offer_conflict(text, count):
     if reason := _number_conflict(text, count):
         return reason
@@ -142,8 +154,7 @@ def _offer_conflict(text, count):
         return "方案改用文生视频"
     if re.search(_PICTURE_SEARCH, clean, re.I):
         return "方案涉及外部搜图"
-    if (re.search(r"(?<!切)换图|(?:替换|更换|增删|改用|换用|替代|换掉)[^，,。；;、！？!?]{0,12}(?:图|素材|照片)", clean)
-            or re.search(rf"{subject}(?:替换|更换|换掉|换)(?:为|成|{_CLAUSE_END})", clean)):
+    if _changes_inputs(clean, subject):
         return "方案涉及替换或增删参考图"
     reversal = (r"(?:按)?(?:逆序|倒序|相反顺序|反向顺序)(?:使用|绑定|采用)"
                 r"(?:全部|所有)?(?:\d+张)?(?:原始?|上传的?)?(?:参考图|图|素材)")
@@ -350,6 +361,8 @@ class Receipt:
         self.report = {}
         self.trial = {}
         self.direct_accepted = False
+        self.direct_activity = False
+        self.decline_observation = None
 
     def restore(self, report):
         """重启后仅继承同一尝试的已知凭据，绑定通过必须重新从原图核验。"""
@@ -382,6 +395,9 @@ class Receipt:
             self.trial = dict(report["trial"])
         self.direct_accepted = (not self.trial and report.get("confirmed") is True
                                 and report.get("direct_accepted") is True)
+        self.direct_activity = bool(report.get("direct_activity") or report.get("direct_accepted")
+                                    or report.get("tool") or report.get("model") or report.get("delegated")
+                                    or report.get("has_video") or report.get("video_identity"))
 
     def expect(self, uploaded, count, *, duration=None, ratio=None):
         self.duration = self.duration or duration
@@ -527,6 +543,8 @@ class Receipt:
                        "submitted_count": self.submitted_count, "unreadable": self.unreadable}
         if self.direct_accepted:
             self.report["direct_accepted"] = True
+        if self.direct_activity:
+            self.report["direct_activity"] = True
         if self.count_conflict:
             self.report["count_conflict"] = True
         if vid and self.count:
@@ -675,6 +693,8 @@ def failure_hint(row, stage):
     if stage == "quota_exhausted":
         return "豆包已明确返回可用生成额度耗尽，无法继续本次生成。"
     if stage == "upstream_refused":
+        if latest(row).get("direct_stop") == "tool_unavailable":
+            return "原会话明确无法调用视频工具，持续复查未见受理或成片。"
         if latest_attempt(row).get("repeated_refusal"):
             return "相同分镜和参考图连续收到相同拒绝，请检查素材和分镜，避免原样重复提交。"
         return "豆包在视频工具启动前拒绝生成，请检查参考图和分镜。"
@@ -693,6 +713,45 @@ def _upstream_limited(row, error):
             or any(tag in error for tag in ("【提交受限】", "【确认请求受限】", "豆包提交受限", "上游限流")))
 
 
+def _direct_stop_stage(row, receipt):
+    """只认本次直提写入的结构化证据。旧错误文本、盯守到期或确认标志缺失都不算。"""
+    reason = receipt.get("direct_stop")
+    if reason not in ("offer_conflict", "parameter_mismatch", "tool_unavailable"):
+        return None
+    after_confirm = reason == "tool_unavailable"
+    if (row.get("execution_mode") != "chat" or row.get("doubao_chat_plan") or row.get("attempt") != 1
+            or not row.get("account") or not row.get("conversation_id") or not row.get("reference_count")
+            or (row.get("recover_state") or "") != ("gave_up" if after_confirm else "")
+            or row.get("failure_code") or row.get("quota_claimed")
+            or row.get("quota_claim_state") not in ("", None, "unclaimed")
+            or receipt.get("agent") != "Agent-Creation" or receipt.get("confirmed") is not after_confirm
+            or receipt.get("binding") != "pending" or receipt.get("expected") != row["reference_count"]
+            or receipt.get("submitted_count") != row["reference_count"]
+            or receipt.get("echo_count") != row["reference_count"]
+            or receipt.get("echo_order") not in ("same", "unverified")
+            or receipt.get("delegated") is not False or receipt.get("has_video") is not False
+            or receipt.get("tool") != "" or receipt.get("model") != ""
+            or any(receipt.get(k) for k in ("direct_activity", "direct_accepted", "trial", "video_identity",
+                                            "unreadable", "count_conflict"))):
+        return None
+    attempts = _decode(row.get("attempt_history"), list)
+    attempt = latest_attempt(row)
+    if (len(attempts) != 1 or attempt.get("outcome") != "failed" or attempt.get("attempt") != 1
+            or attempt.get("submit_intent_at") or attempt.get("recovered")):
+        return None
+    requests = attempt.get("requests")
+    stages = ["视频提交", "视频确认"] if after_confirm else ["视频提交"]
+    if (not isinstance(requests, list) or len(requests) != len(stages)
+            or any(not isinstance(r, dict) or r.get("stage") != stage or not r.get("finished_at")
+                   or r.get("errors") != [] or r.get("pending") or r.get("exception") or r.get("parse_failed")
+                   for r, stage in zip(requests, stages))):
+        return None
+    diagnostic = _decode(row.get("upstream_error"), dict)
+    if row.get("upstream_error") and diagnostic != {"ai_creation_res_code": doubao_plan.CREATION_PREFLIGHT}:
+        return None
+    return "upstream_refused" if after_confirm else "plan_blocked"
+
+
 def failure_stage(row):
     """只解释已有的 Fast 失败，取回中、非终态和证据不足时不推断上游已失败。"""
     if row.get("status") != "failed" or row.get("model") != FAST_ID or row.get("execution_mode") == "work":
@@ -705,6 +764,13 @@ def failure_stage(row):
     error = str(row.get("error") or "")
     if row.get("validation_status") == "failed":
         return "delivery_validation"
+    if (receipt.get("has_video") or receipt.get("video_identity")
+            or any(row.get(k) for k in ("doubao_download_vid", "video_url", "video_link", "storage_url",
+                                        "storage_key", "recovered_at", "video_size", "video_duration"))
+            or row.get("delivery_status") == "delivered" or row.get("validation_status") == "passed"):
+        return "delivery_incomplete"
+    if receipt.get("direct_stop"):
+        return _direct_stop_stage(row, receipt) or "acceptance_unconfirmed"
     tools = upstream_error.normalize(row.get("upstream_error")).get("ai_creation_tool_list", [])
     if not receipt.get("has_video") and tools and all(t.get("status") == "5" for t in tools):
         return "generation_failed"
@@ -712,8 +778,6 @@ def failure_stage(row):
         return "rate_limited"
     if attempt := public_dplus(row):
         trial = receipt.get("trial") or {}
-        if receipt.get("has_video") or row.get("doubao_download_vid"):
-            return "delivery_incomplete"
         if receipt.get("tool") or trial.get("execution_at"):
             return "generation_unconfirmed"
         if (trial.get("terminal_refusal") == "quota" or

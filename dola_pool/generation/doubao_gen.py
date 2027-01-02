@@ -1029,6 +1029,15 @@ def _remember_trial_blocks(receipt, msgs):
 def _report_receipt(watch, chain, msgs, vid="", on_poll=None):
     receipt = watch.receipt
     receipt.confirmed = watch.confirmed
+    # 曾出现过的执行线索即使从下次快照消失，也必须否决直提未受理结论。
+    if not receipt.trial and receipt.count:
+        section = msgs[-1]["section"] if msgs else ""
+        if (watch.active or watch.execution_seen or watch.usage_models or vid
+                or any(m["bot"] and (m["tools"] or m["usage_model"] or m["generating"] or
+                       ((not section or m["section"] in ("", section)) and
+                        (_creation_accepted(m) or doubao_plan.execution_notice(m["text"])
+                         or doubao_plan.submitted_text(m["text"])))) for m in msgs)):
+            receipt.direct_activity = True
     # 子线程可重复主消息，不把它的用户附件拼入主会话，也不靠成片列表推断上传顺序。
     primary = chain[0] if watch.active and isinstance(chain, list) and chain else chain
     receipt.observe_echo(_uploaded_sequence(primary, include_missing=True))
@@ -2186,6 +2195,14 @@ def generate_doubao_video(
         responder = dola_responder.DialogueResponder(
             prompt=prompt, ratio=ratio, duration=duration, attachments=len(images), model=display, site="豆包")
 
+        def note_local_stop(turn, reason):
+            receipt = delegation.receipt
+            if (display == doubao_video.FAST and not (accepted or delegation.read_only or trial
+                    or receipt.direct_activity or confirms or paid or authorized or redirected or creation_confirmation)
+                    and turn is msgs[-1] and _fast_confirmation_offer(turn["text"])
+                    and doubao_handoff.direct_creator_offer(msgs, receipt, conversation_id)):
+                receipt.report = {**receipt.report, "direct_stop": reason}
+
         def send(turn, text=CONFIRM_REPLY, **kwargs):
             if (display == doubao_video.FAST and plain_chat_reply(turn)
                     and text != CONFIRM_REPLY and not kwargs and display not in text):
@@ -2454,7 +2471,11 @@ def generate_doubao_video(
                     mini_offer = (display == doubao_video.MINI and m["agent_name"] == "Agent-GeneralTask"
                                   and looks_like_confirm_request(text))
                     if (display == doubao_video.FAST or mini_offer) and images:
-                        doubao_receipts.guard_offer(text, len(images))
+                        try:
+                            doubao_receipts.guard_offer(text, len(images))
+                        except UpstreamReplyError:
+                            note_local_stop(m, "offer_conflict")
+                            raise
                         if delegation.receipt.search or delegation.receipt.input_conflict:
                             raise UpstreamReplyError("参考图不可用", "上游已搜图或原图回显不符，未确认或重提",
                                                      generation_started=False, allow_account_retry=False)
@@ -2527,6 +2548,7 @@ def generate_doubao_video(
                             if confirms >= 2:
                                 raise TimeoutError(f"{account} 豆包反复要求确认，保留原会话核对：{text[:200]}")
                             if mismatch:
+                                note_local_stop(m, "parameter_mismatch")
                                 raise UpstreamReplyError("参数不符", mismatch, generation_started=False,
                                                          allow_account_retry=False)
                             doubao_video.check_direct_confirmation(
@@ -2966,10 +2988,14 @@ def fetch_conversation_video(cookie_state_path, conversation_id: str, *, proxy: 
             latest = next((m for m in reversed(msgs) if m["bot"]), {})
             uncertain = None
             observation = None
+            decline = None
             if failed and not failed["code"] and failed["category"] == "上游生成失败":
                 uncertain = failed["identity"]
             elif handoff_at:
-                uncertain = (handoff_at, latest["message_id"], latest["index"], latest["text"])
+                if isinstance(main, dict) and main.get("status_code") in (0, "0"):
+                    decline = doubao_handoff.direct_decline(msgs, _iter_raw_messages(main),
+                                                            delegation.receipt, conversation_id)
+                uncertain = (handoff_at, latest["message_id"], latest["index"], latest["text"], decline)
             elif not all_vids and not failed and not expected_vid and delegation.read_only:
                 observation = _after_ack_observation(msgs, delegation)
                 uncertain = observation
@@ -2978,6 +3004,9 @@ def fetch_conversation_video(cookie_state_path, conversation_id: str, *, proxy: 
                   and not any(m["bot"] and _creation_accepted(m) for m in msgs)
                   and not wants_authorization(latest) and reply_failure(latest["text"]) != "内容拒绝"):
                 uncertain = (latest["message_id"], latest["index"], latest["text"])
+            prior = delegation.receipt.decline_observation
+            if prior and decline != prior[0]:
+                delegation.receipt.decline_observation = None
             if not uncertain or uncertain == previous:
                 break
             if check:
@@ -3077,6 +3106,19 @@ def fetch_conversation_video(cookie_state_path, conversation_id: str, *, proxy: 
             expired = 0 < config.DOUBAO_HANDOFF_SECONDS <= time.time() - handoff_at
             video_trace.record("核对创作接管", elapsed_seconds=round(time.time() - handoff_at, 1),
                                window_seconds=config.DOUBAO_HANDOFF_SECONDS, expired=expired, read_only=True)
+            if delegation.receipt.direct_activity:
+                expired = False
+            elif decline:
+                # 首次查到旧回执也从现在开始计时。断网等长时间空白不能算作连续观察。
+                now = monotonic()
+                since = prior[1] if prior and 0 <= now - prior[2] <= 300 else now
+                delegation.receipt.decline_observation = (decline, since, now)
+                if expired and now - since >= doubao_handoff.DECLINE_WATCH_SECONDS:
+                    delegation.receipt.report = {**receipt, "direct_stop": "tool_unavailable"}
+                    return {"status": "tool_unavailable", "final": True, "local_path": "",
+                            "detail": "原会话明确无法调用视频工具，持续复查未见受理或成片",
+                            "conversation_id": conversation_id}
+                expired = False
             return {"status": "acceptance_unconfirmed" if expired else "pending", "final": expired,
                     "local_path": "", "detail": _NO_HANDOFF, "conversation_id": conversation_id}
         # 确认请求断线后，旧提案可能还停留在原处。等待迟到的工具卡，不能推断已确认。

@@ -626,6 +626,15 @@ class TaskStore:
                 return
             if last.get("doubao_receipt") == receipt:
                 return
+            # 管理员取回和后台轮询可能交错返回。迟到的空快照不能清除已见的
+            # 执行证据，否则普通回复可能被误判为未受理。
+            previous = last.get("doubao_receipt")
+            if isinstance(previous, dict) and not (previous.get("trial") or receipt.get("trial")):
+                if previous.get("has_video") and not receipt.get("has_video"):
+                    return
+                if any(previous.get(k) for k in ("direct_activity", "direct_accepted", "delegated",
+                                                 "tool", "model", "video_identity")):
+                    receipt = {**receipt, "direct_activity": True}
             last["doubao_receipt"] = receipt
             self._conn.execute("UPDATE tasks SET attempt_history=? WHERE id=?",
                                (json.dumps(attempts, ensure_ascii=False), task_id))

@@ -1,6 +1,7 @@
 """创作确认的纯判断。取回路径永远不持有首轮快照或发送能力。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import unicodedata
@@ -66,6 +67,61 @@ def direct_creator_offer(messages, receipt, conversation):
             return False
         previous = m["index"]
     return True
+
+
+# 普通助手有时先于视频卡到达。仅在完整的原方案、精确确认回显、普通文本模型
+# 明确无法调用工具三者同时成立时开始观察。重启后重新计时，不从订单年龄倒推。
+DECLINE_WATCH_SECONDS = 3600
+_CANNOT_CALL = re.compile(
+    r"^(?:很抱歉[，,])?(?:我当前|当前环境)(?:无法|暂不支持)直接调用Seedance2\.0Fast视频生成工具"
+    r"(?=[，,。！!]|完成该条视频的渲染输出[。！!]|$)", re.I)
+
+
+def direct_decline(messages, raws, receipt, conversation):
+    """返回本轮不可交付回复的内存指纹。缺字段、非纯文本模型或其他动作均不采信。"""
+    if (len(raws) != len(messages) or len(messages) < 4 or receipt.direct_activity
+            or not direct_creator_offer(messages[:-2], receipt, conversation)):
+        return None
+    offer, echo, last = messages[-3:]
+    if (echo["text"] != creator_reply(receipt) or echo["extra_action"] or echo["other_block"]
+            or last["agent_name"] != "豆包" or not last["bot"] or last["creation"]
+            or any(m["conversation"] != conversation or m["section"] != offer["section"]
+                   or m["thread_id"] not in ("", "0") or not m["message_id"]
+                   or not m["finished"] or not m["confirmed_finish"] or m["references"]
+                   or m["tools"] or m["usage_model"] or m["vids"] or m["generating"]
+                   or m["upstream_error"] or m["buttons"] for m in (echo, last))):
+        return None
+    text = re.sub(r"[\s*]+", "", last["text"])
+    if (not _CANNOT_CALL.match(text) or plan.execution_notice(text) or plan.submitted_text(text)
+            or re.search(r"已|正在|稍等|稍候|排队|队列|后台|等待|生成中|渲染中|请确认|(?<!提示词吗)[?？]", text)):
+        return None
+    raw = next((r for r in raws if str(r["message_id"]) == last["message_id"]), None)
+    if not raw:
+        return None
+    ext = raw["ext"]
+    model = receipts._decode(ext.get("commerce_model_data_v1"), dict)
+    usage = receipts._decode(ext.get("commerce_usage_data_v1"), dict)
+    if (receipts._decode(model.get("tracking_params"), dict).get("model_keys") != ["seed_default"]
+            or model.get("items") != [{"label": "调用", "value": "豆包大模型"}]
+            or usage.get("items") != [{"label": "本轮免费", "value": ""}]
+            or ext.get("finish_reason_chat") != "succeed:completion" or ext.get("user_creation")
+            or ext.get("ai_creation_tool_list") not in (None, "", "[]", [])):
+        return None
+    # 普通回复可附一段供用户复制的参数。拒绝工具、任务、未知卡片和混合输出。
+    for block in raw["content_block"]:
+        content = block["content"]
+        keys = set(content) - {"pc_event_block"}
+        if content.get("pc_event_block") not in (None, ""):
+            return None
+        if keys == {"text_block"} and block.get("block_type") == 10000:
+            continue
+        code = content.get("code_block")
+        if (keys != {"code_block"} or block.get("block_type") != 10008 or not isinstance(code, dict)
+                or code.get("tool_name") != "" or code.get("type") != 1
+                or plan.execution_notice(str(code)) or plan.submitted_text(str(code))):
+            return None
+    return hashlib.sha256(json.dumps([(m["message_id"], m["index"], m["text"]) for m in messages]
+                                     + [raw["content_block"]], sort_keys=True).encode()).digest()
 
 
 def _specs_match(text, receipt):
