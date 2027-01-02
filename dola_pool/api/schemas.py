@@ -57,7 +57,10 @@ class TaskResponse(BaseModel):
     video_url: str | None = None
     videos: list[dict] | None = None
     error: str | None = None
-    failure_code: Literal["content_copyright"] | None = None
+    failure_code: Literal["content_copyright", "content_rejected", "content_input_rejected",
+                          "content_duplicate"] | None = None
+    # Internal Relay receipt only. Never serialize a fingerprint or a prior task ID.
+    content_observed: bool = Field(default=False, exclude_if=lambda value: not value)
     failure_stage: Literal["recovering", "acceptance_unconfirmed", "generation_failed",
                            "delivery_validation", "generation_unconfirmed", "delivery_incomplete"] | None = None
     failure_hint: str | None = None

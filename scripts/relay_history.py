@@ -139,7 +139,7 @@ def cases(root, work, *, prepare_media=False):
                         quota_marked=bool(row["quota_claimed"]), recovered=bool(row["recovered_at"]),
                         seconds=round(row["finished_at"] - row["created_at"], 2) if row["finished_at"] else None)
             if item["expected"] == "failed":
-                item["copyright"] = upstream_error.public_fields(row, item["stage"])["failure_code"] == "content_copyright"
+                item["failure_code"] = upstream_error.public_fields(row, item["stage"])["failure_code"]
             if item["expected"] == "completed":
                 path = (fixture_file(work, case_id, item["duration"], create=prepare_media)
                         if linked else media_file(root, row))

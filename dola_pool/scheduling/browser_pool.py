@@ -3662,7 +3662,13 @@ class BrowserPool:
                                 self.note_doubao_quota(account, quota, time.time())
                             if getattr(e, "reply_throttled", False):
                                 self._note_video_throttle(account, e)
-                            if dplus or not e.allow_account_retry:
+                            # An explicit video moderation decision is terminal, even when a
+                            # legacy adapter marks its creation card retryable.
+                            if (dplus or not e.allow_account_retry
+                                    or str(getattr(e, "failure_code", "")) in upstream_error.CONTENT_CODES
+                                    or (model == doubao_receipts.FAST_ID and
+                                        (e.category in ("内容拒绝", "输入审核未通过", "生成结果审核未通过")
+                                         or portrait_refusal(e)))):
                                 raise
                             if (portrait_refusal(e) and portrait_retries < config.PORTRAIT_RETRIES
                                     and time_left()):

@@ -304,21 +304,44 @@ def test_work_recovery_mismatched_clip_clears_the_old_code(tmp_path, monkeypatch
     assert row["status"] == "failed" and row["failure_code"] is None and row["upstream_error"] is None
 
 
-@pytest.mark.parametrize("code,detail,watching,allowed", [
-    ("710092006", "private", False, True),
-    (None, "【上游·版权/侵权】当前生成内容因为视频画面涉及到版权或第三方权利限制，暂无法提供。技术细节：private", False, True),
-    ("710082023", "【上游·内容审核】private", False, False),
-    (None, "private 提示词回显：涉及版权限制", False, False),
-    (None, "【上游·版权/侵权】无版权限制的舞台\n技术细节：private", False, False),
-    (None, "【上游·版权/侵权】未知失败\n技术细节：生成的视频可能涉及版权限制，请更换输入内容后重试", False, False),
-    (None, "【上游·版权/侵权】【生成结果审核未通过】生成的视频可能涉及版权限制，请更换输入内容后重试", False, True),
-    (None, "【上游·肖像保护】private", False, False),
-    (None, "【上游·版权/侵权】【输入审核未通过】输入图片可能涉及版权限制，请更换输入内容后重试", False, True),
-    (None, "【上游·版权/侵权】【内容拒绝】生成的音频可能涉及版权限制，请更换输入内容后重试", False, True),
-    (None, "【上游·版权/侵权】【输入审核未通过】该图片无版权限制", False, False),
-    ("710092006", "private", True, False),
+REFUSAL = "【上游生成失败】我无法协助创作这类内容。你可以尝试其他主题，我会尽力为你提供帮助。本次未扣除额度。"
+
+
+def test_rejected_content_requires_a_final_receipt():
+    row = {"status": "failed", "error": REFUSAL}
+    assert diagnostics.public_fields(row, "generation_failed")["failure_code"] is None
+    row["upstream_error"] = {"ai_creation_tool_list": [{"status": "5", "fail_code": "710082022"}]}
+    assert diagnostics.public_fields(row, "generation_failed")["failure_code"] == "content_rejected"
+    for stage in ("delivery_validation", "generation_unconfirmed", "recovering", "rate_limited", None):
+        assert diagnostics.public_fields(row, stage)["failure_code"] is None
+    row["status"] = "completed"
+    assert diagnostics.public_fields(row, "generation_failed")["failure_code"] is None
+
+
+@pytest.mark.parametrize("code,detail,watching,expected", [
+    ("710092006", "private", False, "content_copyright"),
+    (None, "【上游·版权/侵权】当前生成内容因为视频画面涉及到版权或第三方权利限制，暂无法提供。技术细节：private", False, "content_copyright"),
+    ("710082023", "【上游·内容审核】private", False, None),
+    (None, "private 提示词回显：涉及版权限制", False, None),
+    (None, "【上游·版权/侵权】无版权限制的舞台\n技术细节：private", False, None),
+    (None, "【上游·版权/侵权】未知失败\n技术细节：生成的视频可能涉及版权限制，请更换输入内容后重试", False, None),
+    (None, "【上游·版权/侵权】【生成结果审核未通过】生成的视频可能涉及版权限制，请更换输入内容后重试", False, "content_copyright"),
+    (None, "【上游·肖像保护】private", False, None),
+    (None, "【上游·版权/侵权】【输入审核未通过】输入图片可能涉及版权限制，请更换输入内容后重试", False, "content_input_rejected"),
+    ("710092002", "private", False, "content_input_rejected"),
+    ("710082031", "private", False, "content_input_rejected"),
+    (None, "【上游·版权/侵权】【内容拒绝】生成的音频可能涉及版权限制，请更换输入内容后重试", False, "content_copyright"),
+    (None, "【上游·版权/侵权】【输入审核未通过】该图片无版权限制", False, None),
+    ("710092006", "private", True, None),
+    ("710082022", "【上游·版权/侵权】【上游生成失败】private", False, "content_rejected"),
+    ("710082022", "private", True, None),
+    (None, REFUSAL, False, "content_rejected"),
+    (None, REFUSAL, True, None),
+    (None, "private 提示词回显：" + REFUSAL, False, None),
+    (None, REFUSAL + " private", False, None),
+    ("710082023", REFUSAL, False, None),
 ])
-def test_video_receipts_only_disclose_confirmed_copyright(monkeypatch, tmp_path, code, detail, watching, allowed):
+def test_video_receipts_only_disclose_allowed_failures(monkeypatch, tmp_path, code, detail, watching, expected):
     import server
     from dola_pool.tasks.store import TaskStore
     from fastapi.testclient import TestClient
@@ -339,15 +362,17 @@ def test_video_receipts_only_disclose_confirmed_copyright(monkeypatch, tmp_path,
             response = client.get(f"{base}/case")
             body = response.json()
             assert response.status_code == 200
-            assert body["failure_code"] == ("content_copyright" if allowed else None)
+            assert body["failure_code"] == expected
             assert body["upstream_error"] is None
-            assert all(x not in response.text for x in ("710092006", "710082023", "private", "tool_failed"))
-            assert body["error"] == (diagnostics.COPYRIGHT_MESSAGE if allowed else
+            assert all(x not in response.text for x in ("710092006", "710082023", "710082022", "我无法协助", "private", "tool_failed"))
+            assert body["error"] == (diagnostics.COPYRIGHT_MESSAGE if expected == "content_copyright" else
+                                     diagnostics.INPUT_MESSAGE if expected == "content_input_rejected" else
+                                     "生成内容未通过审核，请检查是否涉及侵权或违规，并调整参考素材或提示词。" if expected == "content_rejected" else
                                      "视频仍在处理中，请稍后查看" if watching else "视频生成失败")
             if base == "/v1/videos":
                 assert body["failure_stage"] == ("recovering" if watching else "generation_failed")
                 assert body["progress"]["message"] == body["error"]
-                assert body["failure_hint"] == (body["error"] if allowed else None)
+                assert body["failure_hint"] == (body["error"] if expected else None)
         assert store.get("case")["error"] == detail
     finally:
         client.close()

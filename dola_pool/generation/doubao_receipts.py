@@ -699,6 +699,8 @@ def failure_stage(row):
         return None
     if row.get("recover_state") == "watching":
         return "recovering"
+    if row.get("failure_code") == upstream_error.DUPLICATE_CODE:
+        return "generation_failed"
     receipt = latest(row)
     error = str(row.get("error") or "")
     if row.get("validation_status") == "failed":

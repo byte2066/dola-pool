@@ -79,6 +79,9 @@ class TaskStore:
                 ("last_poll_at", "REAL"),
                 ("failure_code", "TEXT"),
                 ("upstream_error", "TEXT"),
+                ("relay_subject", "TEXT"),
+                ("risk_material", "TEXT"),
+                ("content_observed", "INTEGER DEFAULT 0"),
                 ("reference_images", "TEXT"),
                 ("reference_thumbs", "TEXT"),
                 ("reference_count", "INTEGER"),
@@ -212,6 +215,7 @@ class TaskStore:
                 "tasks_client_day ON tasks(api_key_hash, created_at, task_type)",
                 "tasks_eta ON tasks(duration, finished_at, started_at, task_type) WHERE status='completed'",
                 "tasks_recent ON tasks(created_at)",
+                "tasks_video_content ON tasks(risk_material,finished_at DESC) WHERE risk_material IS NOT NULL",
                 "tasks_fast_route ON tasks(model, created_at) WHERE execution_mode='chat' "
                 "AND reference_count>0 AND status IN ('failed','completed')",
                 "tasks_auto_upscale ON tasks(status, upscale_auto, upscale_status) WHERE upscale_auto=1",
@@ -339,6 +343,7 @@ class TaskStore:
         task_type="video",
         doubao_chat_plan="",
         video_request=None,
+        relay_subject=None,
     ):
         now = time.time()
         normalized_type = "image" if task_type == "image" else "video"
@@ -389,6 +394,7 @@ class TaskStore:
                 used = self._conn.execute(
                     "SELECT COUNT(*) FROM tasks "
                     "WHERE api_key_hash=? AND COALESCE(task_type, 'video') != 'image' "
+                    "AND COALESCE(failure_code,'')!='content_duplicate' "
                     "AND created_at>=? AND created_at<?",
                     (api_key_hash, midnight.timestamp(), tomorrow.timestamp()),
                 ).fetchone()[0]
@@ -402,8 +408,8 @@ class TaskStore:
                 "conversation_id,deadline_at,last_poll_at,failure_code,reference_images,"
                 "api_key_hash,api_key_name,started_at,finished_at,client_concurrency_limit,"
                 "reference_source,prompt_supplement,execution_mode,requested_mode,video_count,reference_count,"
-                "delivery_policy,require_unwatermarked,source_strategy,allow_source_fallback,task_type,doubao_chat_plan"
-                ") VALUES (?,?,?,?,?,'queued',?,?,?,NULL,NULL,0,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "delivery_policy,require_unwatermarked,source_strategy,allow_source_fallback,task_type,doubao_chat_plan,relay_subject"
+                ") VALUES (?,?,?,?,?,'queued',?,?,?,NULL,NULL,0,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     task_id,
                     clamped["model"],
@@ -431,8 +437,34 @@ class TaskStore:
                     1 if allow_source_fallback else 0,
                     clamped["task_type"],
                     doubao_chat_plan,
+                    relay_subject,
                 ),
             )
+
+    def content_history(self, task_id, material, prompt, since, *, observe=True):
+        """Only prior terminal receipts. Exact matches are never subject to the observation limit."""
+        base = (
+            "SELECT status,prompt,account,conversation_id,doubao_chat_plan,execution_mode,model,recover_state,validation_status,"
+            "failure_code,upstream_error,error,video_url,video_link,doubao_download_vid,attempt_history "
+            "FROM tasks WHERE risk_material=? AND id!=? AND finished_at>? AND task_type='video' "
+            "AND COALESCE(recover_state,'')!='watching' "
+            "AND (status='completed' OR (status='failed' AND upstream_error IS NOT NULL "
+            "AND COALESCE(failure_code,'')!='content_duplicate')) "
+        )
+        args = (material, task_id, since, prompt)
+        with _LOCK:
+            exact = self._conn.execute(
+                base + "AND prompt=? ORDER BY finished_at DESC,rowid DESC", args)
+            rows = []
+            for row in exact:
+                if row["status"] == "completed":
+                    break
+                rows.append(dict(row))
+            if not observe:
+                return rows, []
+            recent = self._conn.execute(
+                base + "AND prompt!=? AND status='failed' ORDER BY finished_at DESC LIMIT 32", args)
+            return rows, [dict(row) for row in recent]
 
     def get_setting(self, key: str) -> str | None:
         with _LOCK:
@@ -1078,6 +1110,7 @@ class TaskStore:
                 "SUM(status='processing') AS active, "
                 "SUM(status='queued') AS queued "
                 "FROM tasks WHERE api_key_hash=? AND COALESCE(task_type, 'video') != 'image' "
+                "AND COALESCE(failure_code,'')!='content_duplicate' "
                 "AND date(created_at,'unixepoch','localtime')=?",
                 (api_key_hash, day),
             ).fetchone()

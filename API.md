@@ -385,9 +385,9 @@ Authorization: Bearer <API_KEY>
 | `videos` | 多条视频时的列表，每项含地址和实际时长；单条时可忽略，以 `video_url` 为准 |
 | `progress` | 排队与进度，见「排队与进度」 |
 | `resolution` / `upscale_note` | 服务端识别出的分辨率档位与超分说明，见 2.2.1 |
-| `error` | 确认版权限制后提示「视频可能涉及版权或第三方权利限制，请调整参考素材或分镜后重试。」其他失败统一为「视频生成失败」。后台取回时提示稍后查看 |
+| `error` | 版权、内容审核、参考图和重复拦截提供可展示的固定建议。其他失败统一为「视频生成失败」。后台取回时提示稍后查看 |
 | `execution_mode` | 实际执行方式 `chat` / `work`；豆包 `auto` 任务派到账号之前为 `auto` |
-| `failure_code` | 仅确认版权限制后返回 `content_copyright`，其他情况为 `null` |
+| `failure_code` | `content_copyright` 版权限制、`content_rejected` 内容审核未通过、`content_input_rejected` 参考图审核未通过、`content_duplicate` 原样重提已拦截。其他情况为 `null` |
 | `upstream_error` | 兼容字段，固定为 `null`。原始错误码和诊断仅供管理员排查 |
 | `video_url_hd` | 这条视频超分后的高清地址（`/v/<id>-1080p.mp4`，2K / 4K 为 `-2k` / `-4k`）；没有超分时为 `null`。见 [UPSCALE.md](UPSCALE.md) |
 | `delivery_policy` | 任务创建时冻结的交付策略快照：`download` / `link` / `link_only` |
@@ -403,6 +403,12 @@ Authorization: Bearer <API_KEY>
 | `video_bitrate_estimated` | 码率是否由 `size * 8 / duration` 估算而来（估算时为 `true`，上游直报时为 `false`） |
 
 任务号查询和业务请求号找回使用相同的错误提示。请勿根据错误文案判断是否已经受理或结算。
+豆包 Fast 视频在生成前检查同一客户近 2 小时内已明确拒绝的任务。有效提示词、模型、时长、画幅、清晰度、生成方式、参考图原始内容和顺序均相同才会拦截。更换临时图片链接不会改变图片内容。拦截后返回 `status=failed`、`failure_stage=generation_failed`、`failure_code=content_duplicate`，未提交上游生成。拦截不会延长时间窗口。仅相似的请求正常处理，不封禁用户。
+
+上述四种内容失败均应停止自动重提，请用户核对授权、调整素材或提示词后再用新请求号创建。相同幂等号只会返回原任务。超时或处于取回中时只查询原单。
+
+部署共享 Relay 时，先在 Dola 的 `DOLA_RELAY_KEY_HASHES` 中配置每把 Relay 专用密钥的完整 SHA-256 十六进制摘要，多个用逗号分隔。摘要不赋予调用权限。普通直连密钥按自身隔离，传入内部客户标识会返回 422。共享密钥缺少客户标识时兼容旧版请求，跳过重复检查和相似记录，避免不同客户互相影响。升级前核对所有实际渠道的服务密钥，切换版本后用隔离订单验证客户边界。不要把客户自己的直连密钥加入共享列表。
+
 确认参数阶段出现的非零 `ai_creation_res_code`（如 `710082041`）不代表失败；含义未公开的错误码也不要当成风控或额度不足。
 
 **只能查到自己 Key 创建的任务**；别人的 task_id 一律 `404 task not found`。
@@ -969,7 +975,7 @@ v3 用一条普通对话消息发送原图、原分镜和单列的生成参数�
 
 `GET /v1/videos/{task_id}` 与管理员任务列表为失败的 Fast 聊天视频提供可选 `failure_stage`，原有 `status` 和 `reference_binding` 语义不变。证据不足或不适用时为空。
 
-查询接口将下表中的明确失败阶段（`rate_limited`、`upstream_refused`、`plan_blocked`、`pre_submission`、`quota_exhausted`、`generation_failed`）统一返回为 `generation_failed`。只有版权限制提供固定的失败建议。仍在核对、取回或交付的阶段保留原标识和等待指引。下表列出管理员可以查看的内部阶段。
+查询接口将下表中的明确失败阶段（`rate_limited`、`upstream_refused`、`plan_blocked`、`pre_submission`、`quota_exhausted`、`generation_failed`）统一返回为 `generation_failed`。版权限制和内容审核未通过时，`failure_hint` 提供与 `error` 一致的固定建议。仍在核对、取回或交付的阶段保留原标识和等待指引。下表列出管理员可以查看的内部阶段。
 
 | failure_stage | 含义 |
 | --- | --- |

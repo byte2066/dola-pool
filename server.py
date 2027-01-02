@@ -136,7 +136,7 @@ from dola_pool.automation.stress_test import run_stress
 from dola_pool.core import runtime_settings, service_state, updater
 from dola_pool.dialogue import dola_responder, doubao_plan, failure_text, upstream_error, work_reply
 from dola_pool.dialogue.prompt_context import dispatch_prompt, reference_supplement
-from dola_pool.generation import doubao_handoff, doubao_receipts, doubao_threads, request_audit, sites, video_trace
+from dola_pool.generation import content_guard, doubao_handoff, doubao_receipts, doubao_threads, request_audit, sites, video_trace
 from dola_pool.generation.doubao_gen import DoubaoHandoffTimeout
 from dola_pool.media import metadata, object_storage, upscale, video_link
 from dola_pool.media.metadata import RATIO_TO_DIMENSIONS as RATIO_TO_DIMENSIONS
@@ -649,6 +649,9 @@ async def _run_task_once(task_id, model, prompt, ratio, duration, reference_imag
 
         def on_account_try(account, attempt, *, input_group=None):
             nonlocal current_attempt
+            if material and not tried_accs:
+                # A sibling could have returned a final rejection while we queued.
+                content_guard.check(store, task_id, material, prompt, observe=False)
             if chat_plan:
                 active = store.get(task_id) or {}
                 if (active.get("status") not in ("queued", "processing")
@@ -688,12 +691,23 @@ async def _run_task_once(task_id, model, prompt, ratio, duration, reference_imag
             [] if pair_context.get("first") else reference_images or [], task_id)
         if chat_plan and len(reference_paths) != task_row.get("reference_count"):
             raise ValueError("参考图下载数量不符，未提交")
-        if reference_paths:
-            # 趁原图还在（终态会被清理）先存一份缩略图，供面板回看
-            thumbs = await asyncio.to_thread(
-                save_reference_thumbnails, reference_paths, task_id)
-            if thumbs:
-                store.update(task_id, reference_thumbs=json.dumps(thumbs))
+        material = None
+
+        async def references_ready(paths):
+            nonlocal material
+            if model == doubao_receipts.FAST_ID and task_row.get("api_key_hash"):
+                material = await asyncio.to_thread(content_guard.prepare, store, task_row, paths, prompt)
+            if paths:
+                thumbs = await asyncio.to_thread(save_reference_thumbnails, paths, task_id)
+                if thumbs:
+                    store.update(task_id, reference_thumbs=json.dumps(thumbs))
+
+        # On proxy-only installations remote bytes arrive after account selection,
+        # before on_account_try. Never hash the deferred download descriptor.
+        if hasattr(reference_paths, "on_ready"):
+            reference_paths.on_ready = references_ready
+        else:
+            await references_ready(reference_paths)
         # 任务总时限内持续换号；到点不再派发新尝试。兜底超时额外留一次完整出片的等待时间，
         # 避免把已经在 Dola 端生成中的那一次强行中断（会白扣额度）。
         # 兜底总超时要容得下「最后一次出片」的完整等待：纯 API 会跟着上游「预计等待」
@@ -775,6 +789,10 @@ async def _run_task_once(task_id, model, prompt, ratio, duration, reference_imag
         # 出片目录超限就从旧到新删，避免磁盘被撑满（同样是同步目录遍历）
         if result.get("delivery") != "link":
             await asyncio.to_thread(_prune_downloads)
+    except content_guard.DuplicateContent:
+        store.update(task_id, status="failed", finished_at=time.time(), queue_note="",
+                     error=upstream_error.DUPLICATE_MESSAGE, failure_code=upstream_error.DUPLICATE_CODE,
+                     content_observed=0)
     except (AllAccountsLimitedError, AllAccountsQuotaBlockedError) as e:
         store.update(task_id, status="failed", error=failure_text.summarize(str(e)),
                      **{**upstream_error.failure_fields(e), "failure_code": "429"},
@@ -1861,6 +1879,16 @@ async def create_video(request: Request, authorization: str | None = Header(defa
         print(f"[api] 收到参考图 {len(refs)} 张", flush=True)
     resolution, prompt, source = _request_resolution(raw, req.prompt)
     _log_request_fields(raw, "openai", resolution, source)
+    # This field is attached by the authenticated Relay worker, never by its public client.
+    # It is included in the durable idempotency digest above and always scoped to the Dola key.
+    subject = raw.get("relay_subject")
+    if subject is not None:
+        if client["api_key_hash"] not in config.RELAY_KEY_HASHES:
+            raise HTTPException(422, "Relay subject not allowed for this key")
+        if (not isinstance(subject, str) or not re.fullmatch(r"[a-f0-9]{64}", subject)
+                or not re.fullmatch(r"vid_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", request_id or "")):
+            raise HTTPException(422, "invalid Relay subject")
+        client = {**client, "relay_subject": subject}
     return await _submit_task(client, req.model, prompt, ratio, duration, refs,
                               original_refs=req.reference_images,
                               video_request=video_request,
@@ -2004,6 +2032,7 @@ async def _submit_task(client, model, prompt, ratio, duration, reference_images,
             source_strategy=resolved_src_strategy,
             allow_source_fallback=int(resolved_allow_fb),
             doubao_chat_plan=doubao_plan.PUBLIC_PLAN if use_dplus else "",
+            **({"relay_subject": client["relay_subject"]} if client.get("relay_subject") else {}),
             **({"video_request": video_request} if video_request else {}),
         )
         if video_request and previous_id:
@@ -2397,7 +2426,8 @@ def _sanitize_task_public(item: dict) -> dict:
     item["can_recover_delivery"] = _can_recover_delivery(item)
     item["can_admin_preview"] = _can_admin_preview(item)
     item["quota_claim_state"] = item.get("quota_claim_state") or ("completed" if item.get("quota_claimed") else "unclaimed")
-    for secret in ("video_link", "doubao_download_vid", "video_model", "upscale_job", "reference_images"):
+    for secret in ("video_link", "doubao_download_vid", "video_model", "upscale_job", "reference_images",
+                   "risk_material", "relay_subject"):
         item.pop(secret, None)
     return item
 
@@ -3433,6 +3463,7 @@ async def get_video(task_id: str, authorization: str | None = Header(default=Non
         id=row["id"], status=status, model=row["model"],
         reference_binding=binding if binding in ("verified", "unknown") else None,
         failure_stage=failed_at,
+        content_observed=bool(row.get("relay_subject") and row.get("content_observed")),
         failure_hint=(failure["error"] if failure.get("failure_code") else
                       doubao_receipts.failure_hint(row, failed_at) if failed_at == "recovering" else None),
         execution_stage=stage,
@@ -4958,6 +4989,10 @@ def _retry_block(row: dict) -> str:
         return "生图任务暂不支持从面板重试"
     if row.get("status") != "failed":
         return "只有失败的任务可以重试"
+    if row.get("failure_code") == upstream_error.DUPLICATE_CODE:
+        return "重复请求未提交生成，请从原客户入口调整后新建任务"
+    if (row.get("finished_at") or 0) > time.time() - content_guard.WINDOW_SECONDS and content_guard.confirmed(row):
+        return upstream_error.DUPLICATE_MESSAGE
     if doubao_receipts.latest(row).get("has_video"):
         return "原会话已经出片，请核对原片及其模型和参考图回执，不重复生成"
     if str(row.get("id") or "").startswith(doubao_plan.PREFIX):

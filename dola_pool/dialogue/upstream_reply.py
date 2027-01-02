@@ -85,7 +85,9 @@ def final_generation_failure(latest, has_video):
         return None
     text = latest.get('text') or ''
     category = reply_failure(text)
-    retryable = codes[0] not in CONTENT_CODES and category not in ('内容拒绝', '需要补充信息', '额度不足')
+    from dola_pool.dialogue.upstream_error import CONTENT_CODES as video_content_codes
+    retryable = (not any(str(code) in video_content_codes for code in codes)
+                 and category not in ('内容拒绝', '需要补充信息', '额度不足'))
     return {'code': codes[0], 'text': text, 'retryable': retryable,
             'not_charged': bool(NOT_CHARGED_RE.search(text)),
             'category': category or '上游生成失败'}

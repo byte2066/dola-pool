@@ -32,6 +32,9 @@ PORT = int(os.getenv("DOLA_PORT", "8000"))
 # 为空时只接受面板签发的有效 Key。旧模板占位值不能用于鉴权。
 API_KEYS = [key for key in map(str.strip, os.getenv("DOLA_API_KEYS", "").split(","))
             if key and key not in {"sk-dola-REPLACE_ME", "sk-your-key"}]
+# These are fingerprints of existing shared service keys, never extra credentials.
+RELAY_KEY_HASHES = frozenset(value.strip().lower() for value in
+                             os.getenv("DOLA_RELAY_KEY_HASHES", "").split(",") if value.strip())
 # 仅给明确列出的浏览器前端开放客户接口。旧版通配符按未配置处理。
 CORS_ORIGINS = [origin.rstrip("/") for origin in map(str.strip, os.getenv("DOLA_CORS_ORIGINS", "").split(","))
                 if origin.startswith(("https://", "http://")) and "*" not in origin]
